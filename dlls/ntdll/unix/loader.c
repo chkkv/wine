@@ -25,6 +25,7 @@
 #include "config.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -384,11 +385,134 @@ void prepend_dll_path(const char *path)
         dll_path_maxlen = path_len;
 }
 
+static char *read_prefix_gfx_backend(void)
+{
+    char *filename = build_path( config_dir, "WINE_GFX_BACKEND" );
+    char line[PATH_MAX], *p, *ret = NULL;
+    FILE *f;
+
+    if (!(f = fopen( filename, "r" )))
+    {
+        free( filename );
+        return NULL;
+    }
+
+    if (fgets( line, sizeof(line), f ))
+    {
+        p = line;
+        while (isspace( (unsigned char)*p )) p++;
+        ret = strdup( p );
+        p = ret + strlen( ret );
+        while (p > ret && isspace( (unsigned char)p[-1] )) *--p = 0;
+        if (!*ret)
+        {
+            free( ret );
+            ret = NULL;
+        }
+    }
+
+    fclose( f );
+    free( filename );
+    return ret;
+}
+
+static char *gfx_backend_overlay( const char *backend )
+{
+    char *lib_dir;
+
+    if (!dll_dir || !(lib_dir = remove_tail( dll_dir, "/wine" ))) return NULL;
+    if (!strcmp( backend, "d3dmetal" ) || !strcmp( backend, "gptk" ))
+        return build_path( lib_dir, "backends/d3dmetal" );
+    if (!strcmp( backend, "dxmt" ))
+        return build_path( lib_dir, "backends/dxmt" );
+    return NULL;
+}
+
+static void set_prefix_gfx_env( const char *backend, const char *overlay )
+{
+    const char *base;
+    const char *old = getenv( "WINEDLLOVERRIDES" );
+    char *overrides, *file;
+
+    if (!strcmp( backend, "d3dmetal" ) || !strcmp( backend, "gptk" ))
+    {
+        setenv( "CX_ACTIVE_GRAPHICS_BACKEND", "d3dmetal", 1 );
+        base = "d3d10,d3d10_1,d3d11,d3d12,d3d12core,dxgi=b";
+        if (overlay)
+        {
+            file = build_path( overlay, "external/libd3dshared.dylib" );
+            if (!access( file, R_OK ))
+                setenv( "CX_APPLEGPTK_LIBD3DSHARED_PATH", file, 1 );
+            free( file );
+            file = build_path( overlay, "external/D3DMetal.framework/D3DMetal" );
+            if (!access( file, R_OK ))
+                setenv( "D3DMETAL_FRAMEWORK_PATH", file, 1 );
+            free( file );
+        }
+    }
+    else if (!strcmp( backend, "dxmt" ))
+    {
+        setenv( "CX_ACTIVE_GRAPHICS_BACKEND", "dxmt", 1 );
+        base = "d3d10,d3d10_1,d3d10core,d3d11,dxgi=b";
+    }
+    else
+    {
+        setenv( "CX_ACTIVE_GRAPHICS_BACKEND", "wined3d", 1 );
+        base = "d3d10,d3d10_1,d3d10core,d3d11,d3d12,d3d12core,dxgi=b";
+    }
+
+    if (old && *old)
+    {
+        if (asprintf( &overrides, "%s;%s", base, old ) == -1) return;
+    }
+    else overrides = strdup( base );
+
+    if (overrides)
+    {
+        setenv( "WINEDLLOVERRIDES", overrides, 1 );
+        free( overrides );
+    }
+}
+
 static void set_dll_path(void)
 {
     char *p, *path = getenv( "WINEDLLPATH" );
     const char *gfx_path = getenv( "WINE_GFX_DLLPATH" );
+    const char *env_backend = getenv( "WINE_GFX_BACKEND" );
+    char *prefix_backend = NULL;
+    const char *backend = NULL;
+    char *overlay_path = NULL;
     int i, count = 0, gfx_count = 0;
+
+    /* Environment wins over the per-prefix file. */
+    if (env_backend && *env_backend) backend = env_backend;
+    else
+    {
+        prefix_backend = read_prefix_gfx_backend();
+        backend = prefix_backend;
+    }
+
+    if (backend)
+    {
+        if (!strcmp( backend, "wined3d" ) || !strcmp( backend, "wine" ) ||
+            !strcmp( backend, "auto" ))
+        {
+            gfx_path = NULL;
+            set_prefix_gfx_env( "wined3d", NULL );
+        }
+        else if ((overlay_path = gfx_backend_overlay( backend )))
+        {
+            gfx_path = overlay_path;
+            set_prefix_gfx_env( backend, overlay_path );
+        }
+        else
+        {
+            ERR( "unknown WINE_GFX_BACKEND '%s', using wined3d\n", backend );
+            gfx_path = NULL;
+            set_prefix_gfx_env( "wined3d", NULL );
+        }
+        free( prefix_backend );
+    }
 
     if (path) for (p = path, count = 1; *p; p++) if (*p == ':') count++;
     if (gfx_path) for (p = (char *)gfx_path, gfx_count = 1; *p; p++) if (*p == ':') gfx_count++;
@@ -415,6 +539,7 @@ static void set_dll_path(void)
 
     for (i = 0; i < count; i++) dll_path_maxlen = max( dll_path_maxlen, strlen(dll_paths[i]) );
     dll_paths[count] = NULL;
+    free( overlay_path );
 }
 
 
@@ -502,10 +627,10 @@ static void init_paths(void)
         wineloader = build_path( ntdll_dir, "wine" );
     }
 
-    set_dll_path();
-    set_system_dll_path();
     set_home_dir();
     set_config_dir();
+    set_dll_path();
+    set_system_dll_path();
 }
 
 

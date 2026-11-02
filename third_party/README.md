@@ -64,6 +64,11 @@ DXMT's `winemetal.dll` is a shared dependency imported by its `d3d11.dll` and
 `system32`/`syswow64` rather than from the builtin overlay, the launcher
 installs the matching `winemetal.dll` into the prefix when DXMT is selected.
 
+A prefix-level `<WINEPREFIX>/WINE_GFX_BACKEND` file is used only when the
+`WINE_GFX_BACKEND` environment variable is not set.  The environment takes
+precedence for both the launcher and direct `bin/wine` launches.  File values
+are one of `wined3d`, `d3dmetal`/`gptk`, or `dxmt`.
+
 `gptk/` is not built from source.  It provides an installer that finds a
 user-supplied Apple GPTK DMG and copies its D3DMetal/Wine redistributables
 into a portable Wine tree.  See `gptk/README.md`.

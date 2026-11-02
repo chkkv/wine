@@ -57,6 +57,19 @@ third_party/gptk/install.sh \
 Use `--system` only for the legacy behavior of replacing Wine's default
 64-bit D3D DLLs.
 
+## Per-prefix backend file
+
+A prefix can choose its backend without changing the environment:
+
+```sh
+printf '%s\n' dxmt > "$WINEPREFIX/WINE_GFX_BACKEND"
+```
+
+Accepted values are `wined3d`, `d3dmetal` (or `gptk`), and `dxmt`.  The file is
+read by both the installed launcher and `ntdll` itself, so it also works when
+starting `bin/wine` directly.  The `WINE_GFX_BACKEND` environment variable takes
+precedence when it is set; the prefix file is the fallback.
+
 Default image search paths:
 
 ```text

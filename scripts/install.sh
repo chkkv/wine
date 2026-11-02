@@ -98,7 +98,17 @@ export DYLD_FALLBACK_LIBRARY_PATH="$here/lib:$here/lib/backends/d3dmetal/externa
 
 # The default is Wine's builtin D3D implementation (wined3d, OpenGL by
 # default).  GPTK and DXMT are isolated overlays selected per process.
-backend="${WINE_GFX_BACKEND:-auto}"
+# The environment wins over the per-prefix WINE_GFX_BACKEND file; ntdll uses
+# the same priority for direct bin/wine launches.
+backend_file="$WINEPREFIX/WINE_GFX_BACKEND"
+if [ -n "${WINE_GFX_BACKEND:-}" ]; then
+    backend="$WINE_GFX_BACKEND"
+elif [ -f "$backend_file" ]; then
+    backend=$(sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q;}' "$backend_file" | tr -d '\r')
+else
+    backend=auto
+fi
+backend="${backend:-auto}"
 case "$backend" in
     ""|auto|wine|wined3d) backend=wined3d ;;
     d3dmetal|gptk)        backend=d3dmetal ;;
@@ -108,6 +118,7 @@ case "$backend" in
         exit 1
         ;;
 esac
+export WINE_GFX_BACKEND="$backend"
 
 wine_dll_path="$here/lib/wine"
 gptk_dll_path="$here/lib/backends/d3dmetal"
@@ -174,3 +185,4 @@ echo "    run: $DEST/wine"
 echo "    default graphics: WineD3D (OpenGL)"
 echo "    select GPTK:      WINE_GFX_BACKEND=d3dmetal $DEST/wine <program>"
 echo "    select DXMT:      WINE_GFX_BACKEND=dxmt $DEST/wine <program>"
+echo "    per-prefix file:  echo dxmt > \"\$WINEPREFIX/WINE_GFX_BACKEND\""
