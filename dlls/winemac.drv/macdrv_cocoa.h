@@ -272,6 +272,7 @@ enum {
     APP_ACTIVATED,
     APP_DEACTIVATED,
     APP_QUIT_REQUESTED,
+    CLIENT_SURFACE_PRESENTED, /* GPTK */
     DISPLAYS_CHANGED,
     HOTKEY_PRESS,
     IM_SET_TEXT,
@@ -323,6 +324,9 @@ typedef struct macdrv_event {
         struct {
             int reason;
         }                                           app_quit_requested;
+        struct {
+            void           *client_surface;
+        }                                           client_surface_presented;
         struct {
             bool activating;
         }                                           displays_changed;
@@ -527,6 +531,8 @@ extern void macdrv_release_metal_device(macdrv_metal_device d);
 extern macdrv_metal_view macdrv_view_create_metal_view(macdrv_view v, macdrv_metal_device d);
 extern macdrv_metal_layer macdrv_view_get_metal_layer(macdrv_metal_view v);
 extern void macdrv_view_release_metal_view(macdrv_metal_view v);
+extern void *macdrv_get_view_d3dmetal_client_surface(macdrv_view v);
+extern void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface);
 extern bool macdrv_get_view_backing_size(macdrv_view v, int backing_size[2]);
 extern void macdrv_set_view_backing_size(macdrv_view v, const int backing_size[2]);
 extern uint32_t macdrv_window_background_color(void);
