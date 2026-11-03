@@ -94,7 +94,7 @@ cat > "$TMP_DEST/wine" <<'LAUNCHER'
 set -e
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 export WINEPREFIX="${WINEPREFIX:-$here/prefix}"
-export DYLD_FALLBACK_LIBRARY_PATH="$here/lib:$here/lib/backends/d3dmetal/external:$here/lib/external${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+export DYLD_FALLBACK_LIBRARY_PATH="$here/lib/wine/x86_64-unix:$here/lib:$here/lib/backends/d3dmetal/external:$here/lib/external${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
 
 # The default is Wine's builtin D3D implementation (wined3d, OpenGL by
 # default).  GPTK and DXMT are isolated overlays selected per process.

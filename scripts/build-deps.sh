@@ -65,8 +65,12 @@ BUILD_SCRIPT="$REF_DIR/build.sh"
 source "$REF"
 
 : "${DEP_NAME:?DEP_NAME is required}"
-: "${DEP_REPO:?DEP_REPO is required}"
-: "${DEP_COMMIT:?DEP_COMMIT is required}"
+if [ -n "${DEP_TARBALL_URL:-}" ]; then
+    : "${DEP_TARBALL_SHA256:?DEP_TARBALL_SHA256 is required for tarball dependencies}"
+else
+    : "${DEP_REPO:?DEP_REPO is required}"
+    : "${DEP_COMMIT:?DEP_COMMIT is required}"
+fi
 
 TOOLCHAIN_DIR=$(normalize_dir "$TOOLCHAIN_DIR")
 if [ -f "$TOOLCHAIN_DIR/toolchain.env" ]; then
@@ -96,42 +100,90 @@ artifacts_present() {
 
 STAMP_DIR="$WORK/.stamps"
 STAMP="$STAMP_DIR/$DEP_NAME"
-BUILD_KEY="$DEP_REPO:$DEP_COMMIT:$(shasum -a 256 "$BUILD_SCRIPT" | awk '{print $1}'):$(shasum -a 256 "$REF" | awk '{print $1}')"
+if [ -n "${DEP_TARBALL_URL:-}" ]; then
+    SOURCE_KEY="$DEP_TARBALL_URL:$DEP_TARBALL_SHA256"
+    SOURCE_DESC="$DEP_TARBALL_URL"
+else
+    SOURCE_KEY="$DEP_REPO:$DEP_COMMIT"
+    SOURCE_DESC="$DEP_REPO at $DEP_COMMIT"
+fi
+BUILD_KEY="$SOURCE_KEY:$(shasum -a 256 "$BUILD_SCRIPT" | awk '{print $1}'):$(shasum -a 256 "$REF" | awk '{print $1}')"
 mkdir -p "$STAMP_DIR"
 
 if [ "$FORCE" -eq 0 ] && [ -f "$STAMP" ] && \
    [ "$(cat "$STAMP")" = "$BUILD_KEY" ] && artifacts_present; then
-    log "$DEP_NAME already built at $DEP_COMMIT"
+    log "$DEP_NAME already built from $SOURCE_DESC"
     exit 0
 fi
 rm -f "$STAMP"
 
 SRC="$WORK/$DEP_NAME"
-REMOTE_URL=$(git -C "$SRC" remote get-url origin 2>/dev/null || true)
-if [ -d "$SRC/.git" ] && [ "$REMOTE_URL" = "$DEP_REPO" ]; then
-    log "reusing $DEP_NAME source at $SRC"
-else
-    log "fetching $DEP_NAME at $DEP_COMMIT"
-    rm -rf "$SRC"
-    git clone --depth 1 "$DEP_REPO" "$SRC"
-fi
 
-if ! git -C "$SRC" cat-file -e "$DEP_COMMIT^{commit}" 2>/dev/null; then
-    log "fetching $DEP_NAME commit $DEP_COMMIT"
-    if ! git -C "$SRC" fetch --depth 1 origin "$DEP_COMMIT"; then
-        warn "shallow fetch failed, fetching full history for $DEP_NAME"
-        git -C "$SRC" fetch --unshallow || git -C "$SRC" fetch origin
+if [ -n "${DEP_TARBALL_URL:-}" ]; then
+    require_cmd curl
+    require_cmd tar
+    require_cmd shasum
+
+    TARBALL="$WORK/downloads/$(basename "${DEP_TARBALL_URL%%\?*}")"
+    SOURCE_STAMP="$SRC/.dep-tarball-sha256"
+    mkdir -p "$WORK/downloads"
+
+    if [ -f "$TARBALL" ] && \
+       [ "$(shasum -a 256 "$TARBALL" | awk '{print $1}')" = "$DEP_TARBALL_SHA256" ]; then
+        log "reusing $DEP_NAME tarball $TARBALL"
+    else
+        log "fetching $DEP_NAME tarball"
+        rm -f "$TARBALL"
+        curl -L --fail --retry 3 --retry-delay 2 -o "$TARBALL" "$DEP_TARBALL_URL"
     fi
-fi
-git -C "$SRC" checkout --detach "$DEP_COMMIT" 2>/dev/null || \
-    git -C "$SRC" checkout --detach --force "$DEP_COMMIT"
 
-if [ "${DEP_RECURSIVE:-0}" = "1" ]; then
-    git -C "$SRC" submodule update --init --recursive
+    ACTUAL_SHA=$(shasum -a 256 "$TARBALL" | awk '{print $1}')
+    [ "$ACTUAL_SHA" = "$DEP_TARBALL_SHA256" ] || \
+        die "checksum mismatch for $DEP_NAME: expected $DEP_TARBALL_SHA256, got $ACTUAL_SHA"
+
+    if [ -f "$SOURCE_STAMP" ] && [ "$(cat "$SOURCE_STAMP")" = "$DEP_TARBALL_SHA256" ]; then
+        log "reusing $DEP_NAME source at $SRC"
+    else
+        log "extracting $DEP_NAME"
+        EXTRACT_DIR="$WORK/.extract-$DEP_NAME"
+        rm -rf "$EXTRACT_DIR" "$SRC"
+        mkdir -p "$EXTRACT_DIR"
+        tar -xf "$TARBALL" -C "$EXTRACT_DIR"
+        TOP_DIR=$(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+        [ -n "$TOP_DIR" ] || die "tarball for $DEP_NAME does not contain a source directory"
+        mv "$TOP_DIR" "$SRC"
+        rm -rf "$EXTRACT_DIR"
+        printf '%s\n' "$DEP_TARBALL_SHA256" > "$SOURCE_STAMP"
+    fi
+else
+    REMOTE_URL=$(git -C "$SRC" remote get-url origin 2>/dev/null || true)
+    if [ -d "$SRC/.git" ] && [ "$REMOTE_URL" = "$DEP_REPO" ]; then
+        log "reusing $DEP_NAME source at $SRC"
+    else
+        log "fetching $DEP_NAME at $DEP_COMMIT"
+        rm -rf "$SRC"
+        git clone --depth 1 "$DEP_REPO" "$SRC"
+    fi
+
+    if ! git -C "$SRC" cat-file -e "$DEP_COMMIT^{commit}" 2>/dev/null; then
+        log "fetching $DEP_NAME commit $DEP_COMMIT"
+        if ! git -C "$SRC" fetch --depth 1 origin "$DEP_COMMIT"; then
+            warn "shallow fetch failed, fetching full history for $DEP_NAME"
+            git -C "$SRC" fetch --unshallow || git -C "$SRC" fetch origin
+        fi
+    fi
+    git -C "$SRC" checkout --detach "$DEP_COMMIT" 2>/dev/null || \
+        git -C "$SRC" checkout --detach --force "$DEP_COMMIT"
+
+    if [ "${DEP_RECURSIVE:-0}" = "1" ]; then
+        git -C "$SRC" submodule update --init --recursive
+    fi
 fi
 
 log "building $DEP_NAME"
-export DEP_NAME DEP_SRC="$SRC" DEP_INSTALL="$SRC/install"
+# Do not use $SRC/install here: some upstream tarballs (Nettle) contain a
+# top-level file named "install".
+export DEP_NAME DEP_SRC="$SRC" DEP_INSTALL="$SRC/.dep-install" DEP_DEST="$DEST"
 export TOOLCHAIN_DIR JOBS LLVM_DIR DXMT_WINE_DIR
 (
     cd "$SRC"
@@ -155,6 +207,17 @@ for mapping in "${DEP_ARTIFACTS[@]}"; do
         cp -f "${matches[0]}" "$DEST/$to"
     fi
 done
+
+# pkg-config files are generated with the build-time install prefix.  Point
+# them at the shared destination so later dependencies can consume them.
+if [ -d "$DEST/lib/pkgconfig" ]; then
+    for pc in "$DEST/lib/pkgconfig"/*.pc; do
+        [ -f "$pc" ] || continue
+        if grep -q "$DEP_INSTALL" "$pc"; then
+            sed -i '' "s|$DEP_INSTALL|$DEST|g" "$pc"
+        fi
+    done
+fi
 
 printf '%s\n' "$BUILD_KEY" > "$STAMP"
 log "$DEP_NAME installed to $DEST"

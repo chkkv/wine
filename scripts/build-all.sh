@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build Wine, MoltenVK and DXMT into one installation root.
+# Build Wine, MoltenVK, DXMT, Nettle and GnuTLS into one installation root.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
@@ -49,6 +49,8 @@ WORK_DIR="$OUT/work"
 
 [ -d "$ROOT_DIR/third_party/moltenvk" ] || die "third_party/moltenvk is missing"
 [ -d "$ROOT_DIR/third_party/dxmt" ] || die "third_party/dxmt is missing"
+[ -d "$ROOT_DIR/third_party/nettle" ] || die "third_party/nettle is missing"
+[ -d "$ROOT_DIR/third_party/gnutls" ] || die "third_party/gnutls is missing"
 
 log "preparing toolchains in $TOOLCHAIN_DIR"
 "$SCRIPT_DIR/prepare-tools.sh" --prefix="$TOOLCHAIN_DIR" --jobs="$JOBS"
@@ -64,6 +66,26 @@ log "building MoltenVK"
     --toolchain "$TOOLCHAIN_DIR" \
     --jobs "$JOBS"
 
+# GnuTLS is a build-time dependency of Wine (headers + link flags) and a
+# runtime dlopen() dependency of secur32.  Build it into the toolchain so
+# build-wine.sh can find it before Wine is configured.
+GNUTLS_PREFIX="$TOOLCHAIN_DIR/gnutls-x64"
+log "building Nettle"
+"$SCRIPT_DIR/build-deps.sh" \
+    --ref "$ROOT_DIR/third_party/nettle" \
+    --dest "$GNUTLS_PREFIX" \
+    --work "$WORK_DIR" \
+    --toolchain "$TOOLCHAIN_DIR" \
+    --jobs "$JOBS"
+
+log "building GnuTLS"
+"$SCRIPT_DIR/build-deps.sh" \
+    --ref "$ROOT_DIR/third_party/gnutls" \
+    --dest "$GNUTLS_PREFIX" \
+    --work "$WORK_DIR" \
+    --toolchain "$TOOLCHAIN_DIR" \
+    --jobs "$JOBS"
+
 log "building Wine"
 TOOLCHAIN_DIR="$TOOLCHAIN_DIR" \
 WINE_BUILD_DIR="$OUT/build-wine" \
@@ -71,6 +93,7 @@ WINE_BUILD_DIR="$OUT/build-wine" \
     --prefix "$WINE_DIR" \
     --toolchain "$TOOLCHAIN_DIR" \
     --moltenvk "$DEPS_DIR/moltenvk" \
+    --gnutls "$GNUTLS_PREFIX" \
     --jobs "$JOBS"
 
 log "building full DXMT into isolated overlay"

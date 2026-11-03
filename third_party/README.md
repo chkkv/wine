@@ -4,19 +4,22 @@ Dependency references for the portable Wine build.
 
 Each dependency directory contains:
 
-- `ref.sh` — source repository, pinned commit, recursive-submodule flag and
-  artifact mappings.
+- `ref.sh` — source location, pinned commit or tarball checksum,
+  recursive-submodule flag and artifact mappings.
 - `build.sh` — dependency-specific build commands. It receives:
   - `DEP_NAME`
-  - `DEP_SRC` (checked-out source directory)
+  - `DEP_SRC` (checked-out or extracted source directory)
   - `DEP_INSTALL`
+  - `DEP_DEST` (shared artifact installation root)
   - `TOOLCHAIN_DIR`
   - `LLVM_DIR`
   - `DXMT_WINE_DIR`
   - `JOBS`
 
-`scripts/build-deps.sh` clones the repository, checks out the pinned commit,
-runs `build.sh`, then copies artifacts according to `DEP_ARTIFACTS`.
+`scripts/build-deps.sh` clones the repository (or downloads and verifies a
+release tarball), runs `build.sh`, then copies artifacts according to
+`DEP_ARTIFACTS`. Tarball dependencies set `DEP_TARBALL_URL` and
+`DEP_TARBALL_SHA256` instead of `DEP_REPO`/`DEP_COMMIT`.
 
 Artifact mapping format:
 
@@ -28,13 +31,15 @@ DEP_ARTIFACTS=(
 ```
 
 - The left side is relative to `DEP_SRC`.
-- The right side is relative to the Wine installation root.
+- The right side is relative to the `--dest` installation root (the Wine
+  tree for runtime overlays, or the toolchain for build-time dependencies).
 - A trailing `/` means the destination is a directory.
 - A missing artifact aborts the build.
 
 ## Updating a dependency
 
-1. Change `DEP_COMMIT` in `ref.sh` to the desired commit.
+1. Change `DEP_COMMIT` (or `DEP_TARBALL_URL`/`DEP_TARBALL_SHA256`) in
+   `ref.sh` to the desired version.
 2. Update `build.sh` if the upstream build system changed.
 3. Update `DEP_ARTIFACTS` if output paths changed.
 4. Run `scripts/build-deps.sh --ref third_party/<name>` to verify.
@@ -46,6 +51,14 @@ DEP_ARTIFACTS=(
 | `moltenvk/` | KhronosGroup/MoltenVK | Vulkan backend (Metal) |
 | `dxmt/` | 3Shain/dxmt | Full D3D10/D3D11 backend (Metal, `lib/backends/dxmt` overlay) |
 | `gptk/` | Apple Game Porting Toolkit | D3DMetal evaluation runtime (user-supplied DMG) |
+| `nettle/` | Nettle 3.10.2 | GnuTLS crypto dependency, built with mini-gmp |
+| `gnutls/` | GnuTLS 3.8.13 | schannel/TLS and bcrypt crypto backend, built for x86_64 |
+
+Nettle and GnuTLS are built into `<toolchain>/gnutls-x64` before Wine is
+configured.  GnuTLS uses its bundled libtasn1 and unistring, so the runtime
+dylibs are limited to `libgnutls`, `libnettle` and `libhogweed`.  Their
+install names are rewritten to `@loader_path` so they can be copied into
+`<wine>/lib/wine/x86_64-unix` as a portable bundle.
 
 MoltenVK is built from source at the pinned commit; its external dependency
 revisions are controlled by MoltenVK's `fetchDependencies`/`ExternalRevisions`.

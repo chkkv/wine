@@ -9,6 +9,8 @@ source "$SCRIPT_DIR/common.sh"
 PREFIX="$DEFAULT_BUILD_ROOT/wine"
 TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-$DEFAULT_BUILD_ROOT/toolchain}"
 MOLTENVK_DIR="${MOLTENVK_DIR:-}"
+GNUTLS_DIR="${GNUTLS_DIR:-}"
+WITH_GNUTLS=1
 WINE_BUILD_DIR="${WINE_BUILD_DIR:-$DEFAULT_BUILD_ROOT/wine-build}"
 JOBS_ARG=""
 LDFLAGS_EXTRA="${LDFLAGS:-}"
@@ -24,12 +26,16 @@ Options:
   --toolchain=DIR  toolchain directory from prepare-tools.sh
                    (default: $TOOLCHAIN_DIR)
   --moltenvk=DIR   directory containing libMoltenVK.dylib (optional)
+  --gnutls=DIR     GnuTLS installation directory
+                   (default: <toolchain>/gnutls-x64)
+  --without-gnutls build without schannel/GnuTLS support
   --jobs=N         parallel build jobs (default: $JOBS)
   -h, --help       show this help
 
 Environment:
   WINE_BUILD_DIR   out-of-tree build directory
   FREETYPE_DIR     FreeType installation directory
+  GNUTLS_DIR       GnuTLS installation directory
 EOF
 }
 
@@ -41,6 +47,9 @@ while [ $# -gt 0 ]; do
         --toolchain)   require_value "$@"; TOOLCHAIN_DIR=$2; shift 2 ;;
         --moltenvk=*)  MOLTENVK_DIR=${1#*=}; shift ;;
         --moltenvk)    require_value "$@"; MOLTENVK_DIR=$2; shift 2 ;;
+        --gnutls=*)    GNUTLS_DIR=${1#*=}; shift ;;
+        --gnutls)      require_value "$@"; GNUTLS_DIR=$2; shift 2 ;;
+        --without-gnutls) WITH_GNUTLS=0; shift ;;
         --jobs=*)      JOBS_ARG=${1#*=}; shift ;;
         --jobs)        require_value "$@"; JOBS_ARG=$2; shift 2 ;;
         -h|--help)     usage; exit 0 ;;
@@ -59,6 +68,7 @@ fi
 
 WINE_TOOLS_DIR=${WINE_TOOLS_DIR:-$TOOLCHAIN_DIR/wine-tools}
 FREETYPE_DIR=${FREETYPE_DIR:-$TOOLCHAIN_DIR/freetype-x64}
+GNUTLS_DIR=${GNUTLS_DIR:-$TOOLCHAIN_DIR/gnutls-x64}
 
 require_cmd clang
 require_cmd make
@@ -66,6 +76,10 @@ require_cmd make
     die "Wine tools not found in $WINE_TOOLS_DIR; run scripts/prepare-tools.sh first"
 [ -f "$FREETYPE_DIR/lib/libfreetype.6.dylib" ] || \
     die "FreeType not found in $FREETYPE_DIR; run scripts/prepare-tools.sh first"
+if [ "$WITH_GNUTLS" -eq 1 ]; then
+    [ -f "$GNUTLS_DIR/lib/libgnutls.dylib" ] || \
+        die "GnuTLS not found in $GNUTLS_DIR; run scripts/build-all.sh or build third_party/nettle and third_party/gnutls first"
+fi
 [ -x "$ROOT_DIR/configure" ] || die "Wine configure not found in $ROOT_DIR"
 
 BREW_PREFIX=$(brew --prefix 2>/dev/null || true)
@@ -84,16 +98,31 @@ fi
 BUILD_ARCH="$(uname -m)"
 [ "$BUILD_ARCH" = "arm64" ] && BUILD_ARCH="aarch64"
 
+GNUTLS_CONFIGURE_ARGS=()
+GNUTLS_CONFIGURE_ENV=()
+if [ "$WITH_GNUTLS" -eq 1 ]; then
+    log "using GnuTLS from $GNUTLS_DIR"
+    GNUTLS_CONFIGURE_ARGS=(--with-gnutls)
+    GNUTLS_CONFIGURE_ENV=(
+        "GNUTLS_CFLAGS=-I$GNUTLS_DIR/include"
+        "GNUTLS_LIBS=-L$GNUTLS_DIR/lib -lgnutls"
+    )
+else
+    GNUTLS_CONFIGURE_ARGS=(--without-gnutls)
+fi
+
 mkdir -p "$WINE_BUILD_DIR"
 log "configuring Wine (x86_64 + i386 PE)"
 (
     cd "$WINE_BUILD_DIR"
+    env "${GNUTLS_CONFIGURE_ENV[@]}" \
     "$ROOT_DIR/configure" \
         --build="$BUILD_ARCH-apple-darwin" \
         --host=x86_64-apple-darwin \
         --with-wine-tools="$WINE_TOOLS_DIR" \
         --enable-archs=i386,x86_64 \
         --prefix="$PREFIX" \
+        "${GNUTLS_CONFIGURE_ARGS[@]}" \
         CC="clang -arch x86_64" \
         CXX="clang++ -arch x86_64" \
         LDFLAGS="$LDFLAGS_EXTRA $MVK_LDFLAGS" \
@@ -121,6 +150,19 @@ ln -sfn libfreetype.6.dylib "$PREFIX/lib/libfreetype.dylib"
 if [ -n "$MVK_DYLIB" ]; then
     cp -f "$MVK_DYLIB" "$UNIXLIB_DIR/"
     ln -sfn wine/x86_64-unix/libMoltenVK.dylib "$PREFIX/lib/libMoltenVK.dylib"
+fi
+
+if [ "$WITH_GNUTLS" -eq 1 ]; then
+    # GnuTLS is loaded with dlopen() by secur32.  Keep it and its nettle
+    # dependencies next to Wine's other unix libraries, and expose them
+    # under lib/ for the portable launcher's DYLD_FALLBACK_LIBRARY_PATH.
+    for lib in "$GNUTLS_DIR"/lib/libgnutls*.dylib \
+               "$GNUTLS_DIR"/lib/libnettle*.dylib \
+               "$GNUTLS_DIR"/lib/libhogweed*.dylib; do
+        [ -f "$lib" ] || continue
+        cp -f "$lib" "$UNIXLIB_DIR/"
+        ln -sfn "wine/x86_64-unix/$(basename "$lib")" "$PREFIX/lib/$(basename "$lib")"
+    done
 fi
 
 log "Wine installed: $PREFIX"
