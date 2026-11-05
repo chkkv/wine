@@ -49,6 +49,14 @@ jobs:
           path: out/toolchain/llvm-darwin
           key: llvm-15.0.7-darwin-x86_64-v1
 
+      - name: Cache SDL2
+        uses: actions/cache@v4
+        with:
+          path: |
+            out/toolchain/sdl2-x64
+            out/work/.stamps/sdl2
+          key: sdl2-2.32.10-darwin-x86_64-v1
+
       - name: Build all components
         run: |
           chmod +x scripts/*.sh third_party/*/build.sh
@@ -81,6 +89,7 @@ jobs:
           - MoltenVK: native Vulkan backend
           - FreeType bundled
           - GnuTLS: schannel/TLS support
+          - SDL2: game controller mappings
 
           Requirements
           ------------

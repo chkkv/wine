@@ -3109,12 +3109,29 @@ static int pre_exec(void)
 
 static int pre_exec(void)
 {
+    char *path;
+
     if (build_dir)
     {
-        char *path = getenv( "DYLD_LIBRARY_PATH" );
+        path = getenv( "DYLD_LIBRARY_PATH" );
         if (path) asprintf( &path, "%s/dlls/ntdll:%s/dlls/win32u:%s", build_dir, build_dir, path );
         else asprintf( &path, "%s/dlls/ntdll:%s/dlls/win32u", build_dir, build_dir );
         setenv( "DYLD_LIBRARY_PATH", path, 1 );
+        return 1;
+    }
+    if (ntdll_dir)
+    {
+        /* Installed tree: make dlopen() find the bundled dylibs (SDL2,
+         * GnuTLS) even when bin/wine is launched without the wrapper. */
+        path = getenv( "DYLD_LIBRARY_PATH" );
+        if (path && strstr( path, ntdll_dir )) return 0;
+        if (path) asprintf( &path, "%s:%s", ntdll_dir, path );
+        else path = strdup( ntdll_dir );
+        if (path)
+        {
+            setenv( "DYLD_LIBRARY_PATH", path, 1 );
+            free( path );
+        }
         return 1;
     }
 #ifdef HAVE_WINE_PRELOADER

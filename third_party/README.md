@@ -53,12 +53,19 @@ DEP_ARTIFACTS=(
 | `gptk/` | Apple Game Porting Toolkit | D3DMetal evaluation runtime (user-supplied DMG) |
 | `nettle/` | Nettle 3.10.2 | GnuTLS crypto dependency, built with mini-gmp |
 | `gnutls/` | GnuTLS 3.8.13 | schannel/TLS and bcrypt crypto backend, built for x86_64 |
+| `sdl2/` | SDL 2.32.10 | Game controller mappings, loaded with dlopen() by winebus |
 
 Nettle and GnuTLS are built into `<toolchain>/gnutls-x64` before Wine is
 configured.  GnuTLS uses its bundled libtasn1 and unistring, so the runtime
 dylibs are limited to `libgnutls`, `libnettle` and `libhogweed`.  Their
 install names are rewritten to `@loader_path` so they can be copied into
 `<wine>/lib/wine/x86_64-unix` as a portable bundle.
+
+SDL2 is built from the release tarball for x86_64 and installed into
+`<toolchain>/sdl2-x64`; `winebus` dlopen()s `libSDL2-2.0.0.dylib` at runtime,
+so the dylib is copied into `<wine>/lib/wine/x86_64-unix` with the rest of the
+portable bundle.  This is what supplies controller mappings for non-Xbox
+gamepads (PS4/PS5/Switch); the native IOHID backend remains the fallback.
 
 MoltenVK is built from source at the pinned commit; its external dependency
 revisions are controlled by MoltenVK's `fetchDependencies`/`ExternalRevisions`.

@@ -11,6 +11,8 @@ TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-$DEFAULT_BUILD_ROOT/toolchain}"
 MOLTENVK_DIR="${MOLTENVK_DIR:-}"
 GNUTLS_DIR="${GNUTLS_DIR:-}"
 WITH_GNUTLS=1
+SDL2_DIR="${SDL2_DIR:-}"
+WITH_SDL2=1
 WINE_BUILD_DIR="${WINE_BUILD_DIR:-$DEFAULT_BUILD_ROOT/wine-build}"
 JOBS_ARG=""
 LDFLAGS_EXTRA="${LDFLAGS:-}"
@@ -28,7 +30,10 @@ Options:
   --moltenvk=DIR   directory containing libMoltenVK.dylib (optional)
   --gnutls=DIR     GnuTLS installation directory
                    (default: <toolchain>/gnutls-x64)
+  --sdl2=DIR       SDL2 installation directory
+                   (default: <toolchain>/sdl2-x64)
   --without-gnutls build without schannel/GnuTLS support
+  --without-sdl2   build without SDL2 controller support
   --jobs=N         parallel build jobs (default: $JOBS)
   -h, --help       show this help
 
@@ -36,6 +41,7 @@ Environment:
   WINE_BUILD_DIR   out-of-tree build directory
   FREETYPE_DIR     FreeType installation directory
   GNUTLS_DIR       GnuTLS installation directory
+  SDL2_DIR         SDL2 installation directory
 EOF
 }
 
@@ -49,7 +55,10 @@ while [ $# -gt 0 ]; do
         --moltenvk)    require_value "$@"; MOLTENVK_DIR=$2; shift 2 ;;
         --gnutls=*)    GNUTLS_DIR=${1#*=}; shift ;;
         --gnutls)      require_value "$@"; GNUTLS_DIR=$2; shift 2 ;;
+        --sdl2=*)      SDL2_DIR=${1#*=}; shift ;;
+        --sdl2)        require_value "$@"; SDL2_DIR=$2; shift 2 ;;
         --without-gnutls) WITH_GNUTLS=0; shift ;;
+        --without-sdl2) WITH_SDL2=0; shift ;;
         --jobs=*)      JOBS_ARG=${1#*=}; shift ;;
         --jobs)        require_value "$@"; JOBS_ARG=$2; shift 2 ;;
         -h|--help)     usage; exit 0 ;;
@@ -69,6 +78,21 @@ fi
 WINE_TOOLS_DIR=${WINE_TOOLS_DIR:-$TOOLCHAIN_DIR/wine-tools}
 FREETYPE_DIR=${FREETYPE_DIR:-$TOOLCHAIN_DIR/freetype-x64}
 GNUTLS_DIR=${GNUTLS_DIR:-$TOOLCHAIN_DIR/gnutls-x64}
+
+if [ "$WITH_SDL2" -eq 1 ]; then
+    if [ -z "$SDL2_DIR" ] && [ -f "$TOOLCHAIN_DIR/sdl2-x64/lib/libSDL2-2.0.0.dylib" ]; then
+        SDL2_DIR="$TOOLCHAIN_DIR/sdl2-x64"
+    fi
+    if [ -n "$SDL2_DIR" ]; then
+        [ -f "$SDL2_DIR/lib/libSDL2-2.0.0.dylib" ] || \
+            die "SDL2 not found in $SDL2_DIR; run scripts/build-all.sh or build third_party/sdl2 first"
+        [ -f "$SDL2_DIR/include/SDL2/SDL.h" ] || \
+            die "SDL2 headers not found in $SDL2_DIR/include/SDL2"
+    else
+        # No SDL2 available: keep the build working without controller mappings.
+        WITH_SDL2=0
+    fi
+fi
 
 require_cmd clang
 require_cmd make
@@ -98,6 +122,19 @@ fi
 BUILD_ARCH="$(uname -m)"
 [ "$BUILD_ARCH" = "arm64" ] && BUILD_ARCH="aarch64"
 
+SDL2_CONFIGURE_ARGS=()
+SDL2_CONFIGURE_ENV=()
+if [ "$WITH_SDL2" -eq 1 ]; then
+    log "using SDL2 from $SDL2_DIR"
+    SDL2_CONFIGURE_ENV=(
+        "SDL2_CFLAGS=-I$SDL2_DIR/include/SDL2"
+        "SDL2_LIBS=-L$SDL2_DIR/lib -lSDL2"
+        "PKG_CONFIG_PATH=$SDL2_DIR/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    )
+else
+    SDL2_CONFIGURE_ARGS=(--without-sdl)
+fi
+
 GNUTLS_CONFIGURE_ARGS=()
 GNUTLS_CONFIGURE_ENV=()
 if [ "$WITH_GNUTLS" -eq 1 ]; then
@@ -115,14 +152,16 @@ mkdir -p "$WINE_BUILD_DIR"
 log "configuring Wine (x86_64 + i386 PE)"
 (
     cd "$WINE_BUILD_DIR"
-    env "${GNUTLS_CONFIGURE_ENV[@]}" \
+    env ${GNUTLS_CONFIGURE_ENV[@]+"${GNUTLS_CONFIGURE_ENV[@]}"} \
+        ${SDL2_CONFIGURE_ENV[@]+"${SDL2_CONFIGURE_ENV[@]}"} \
     "$ROOT_DIR/configure" \
         --build="$BUILD_ARCH-apple-darwin" \
         --host=x86_64-apple-darwin \
         --with-wine-tools="$WINE_TOOLS_DIR" \
         --enable-archs=i386,x86_64 \
         --prefix="$PREFIX" \
-        "${GNUTLS_CONFIGURE_ARGS[@]}" \
+        ${GNUTLS_CONFIGURE_ARGS[@]+"${GNUTLS_CONFIGURE_ARGS[@]}"} \
+        ${SDL2_CONFIGURE_ARGS[@]+"${SDL2_CONFIGURE_ARGS[@]}"} \
         CC="clang -arch x86_64" \
         CXX="clang++ -arch x86_64" \
         LDFLAGS="$LDFLAGS_EXTRA $MVK_LDFLAGS" \
@@ -163,6 +202,13 @@ if [ "$WITH_GNUTLS" -eq 1 ]; then
         cp -f "$lib" "$UNIXLIB_DIR/"
         ln -sfn "wine/x86_64-unix/$(basename "$lib")" "$PREFIX/lib/$(basename "$lib")"
     done
+fi
+
+if [ "$WITH_SDL2" -eq 1 ]; then
+    # winebus dlopen()s SDL2 at runtime for controller mappings.
+    cp -f "$SDL2_DIR/lib/libSDL2-2.0.0.dylib" "$UNIXLIB_DIR/"
+    ln -sfn "wine/x86_64-unix/libSDL2-2.0.0.dylib" "$PREFIX/lib/libSDL2-2.0.0.dylib"
+    ln -sfn "libSDL2-2.0.0.dylib" "$PREFIX/lib/libSDL2.dylib"
 fi
 
 log "Wine installed: $PREFIX"

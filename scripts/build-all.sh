@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build Wine, MoltenVK, DXMT, Nettle and GnuTLS into one installation root.
+# Build Wine, MoltenVK, DXMT, Nettle, GnuTLS and SDL2 into one installation root.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
@@ -51,6 +51,7 @@ WORK_DIR="$OUT/work"
 [ -d "$ROOT_DIR/third_party/dxmt" ] || die "third_party/dxmt is missing"
 [ -d "$ROOT_DIR/third_party/nettle" ] || die "third_party/nettle is missing"
 [ -d "$ROOT_DIR/third_party/gnutls" ] || die "third_party/gnutls is missing"
+[ -d "$ROOT_DIR/third_party/sdl2" ] || die "third_party/sdl2 is missing"
 
 log "preparing toolchains in $TOOLCHAIN_DIR"
 "$SCRIPT_DIR/prepare-tools.sh" --prefix="$TOOLCHAIN_DIR" --jobs="$JOBS"
@@ -86,6 +87,17 @@ log "building GnuTLS"
     --toolchain "$TOOLCHAIN_DIR" \
     --jobs "$JOBS"
 
+# SDL2 is a runtime dlopen() dependency of winebus.  It must be built for
+# x86_64, matching Wine, so it cannot come from the Homebrew (arm64) prefix.
+SDL2_PREFIX="$TOOLCHAIN_DIR/sdl2-x64"
+log "building SDL2"
+"$SCRIPT_DIR/build-deps.sh" \
+    --ref "$ROOT_DIR/third_party/sdl2" \
+    --dest "$SDL2_PREFIX" \
+    --work "$WORK_DIR" \
+    --toolchain "$TOOLCHAIN_DIR" \
+    --jobs "$JOBS"
+
 log "building Wine"
 TOOLCHAIN_DIR="$TOOLCHAIN_DIR" \
 WINE_BUILD_DIR="$OUT/build-wine" \
@@ -94,6 +106,7 @@ WINE_BUILD_DIR="$OUT/build-wine" \
     --toolchain "$TOOLCHAIN_DIR" \
     --moltenvk "$DEPS_DIR/moltenvk" \
     --gnutls "$GNUTLS_PREFIX" \
+    --sdl2 "$SDL2_PREFIX" \
     --jobs "$JOBS"
 
 log "building full DXMT into isolated overlay"
