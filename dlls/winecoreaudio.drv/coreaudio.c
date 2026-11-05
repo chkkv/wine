@@ -48,6 +48,8 @@
 #include <AudioToolbox/AudioConverter.h>
 #include <AudioUnit/AudioUnit.h>
 #include <os/lock.h>
+#include <pthread/qos.h>
+#include <dispatch/dispatch.h>
 
 #undef LoadResource
 #undef CompareString
@@ -1424,12 +1426,30 @@ static NTSTATUS unix_reset(void *args)
     return STATUS_SUCCESS;
 }
 
+static void timer_fire(void *ctx)
+{
+    dispatch_semaphore_signal((dispatch_semaphore_t)ctx);
+}
+
 static NTSTATUS unix_timer_loop(void *args)
 {
     struct timer_loop_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
     LARGE_INTEGER delay, next, last;
+    dispatch_semaphore_t sem;
+    dispatch_source_t timer;
+    dispatch_queue_t queue;
+    uint64_t ns;
     int adjust;
+
+    queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    sem = dispatch_semaphore_create(0);
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0,
+                                   DISPATCH_TIMER_STRICT, queue);
+    dispatch_set_context(timer, sem);
+    dispatch_source_set_event_handler_f(timer, timer_fire);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+    dispatch_resume(timer);
 
     delay.QuadPart = -stream->period;
     NtQueryPerformanceCounter(&last, NULL);
@@ -1437,7 +1457,13 @@ static NTSTATUS unix_timer_loop(void *args)
 
     while(!stream->please_quit){
         NtSetEvent(stream->event, NULL);
-        NtDelayExecution(FALSE, &delay);
+
+        /* NtDelayExecution() ends up in select(), whose timeout is subject to
+         * background timer coalescing.  A strict dispatch timer is not. */
+        ns = (uint64_t)(-delay.QuadPart) * 100;
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
+                                  DISPATCH_TIME_FOREVER, 0);
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
         NtQueryPerformanceCounter(&last, NULL);
 
         adjust = next.QuadPart - last.QuadPart;
@@ -1449,6 +1475,12 @@ static NTSTATUS unix_timer_loop(void *args)
         delay.QuadPart = -(stream->period + adjust);
         next.QuadPart += stream->period;
     }
+
+    dispatch_source_cancel(timer);
+#if !OS_OBJECT_USE_OBJC
+    dispatch_release(timer);
+    dispatch_release(sem);
+#endif
 
     return STATUS_SUCCESS;
 }
