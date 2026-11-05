@@ -377,6 +377,20 @@ struct msync_shm
 static unsigned int last_allocated_idx = 1;
 static unsigned int last_destroyed_idx = UINT32_MAX;
 
+static inline void clear_tid_list( unsigned int shm_idx )
+{
+    struct tid_list *list = get_tid_list( shm_idx );
+    struct tid_node *current = list->head, *next;
+
+    list->head = NULL;
+    while (current)
+    {
+        next = current->next;
+        pool_free( current );
+        current = next;
+    }
+}
+
 static inline void destroy_all_internal( unsigned int shm_idx )
 {
     struct msync_shm *obj = get_shm( shm_idx );
@@ -390,7 +404,13 @@ static inline void destroy_all_internal( unsigned int shm_idx )
 
     refcount = __atomic_sub_fetch( &obj->refcount, 1, __ATOMIC_SEQ_CST );
 
-    if (!refcount) last_destroyed_idx = shm_idx;
+    if (!refcount)
+    {
+        /* Any wait registration that outlived the object would otherwise
+         * leak its tid_node when the shared-memory index is reused. */
+        clear_tid_list( shm_idx );
+        last_destroyed_idx = shm_idx;
+    }
 }
 
 /*
