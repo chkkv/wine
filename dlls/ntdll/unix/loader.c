@@ -664,16 +664,402 @@ char *get_alternate_wineloader( WORD machine )
 
 /* CW HACK 22144 */
 #ifdef __APPLE__
-/* This is the same "exe path to display name" algorithm used in
- * loader/main.c to determine the name used for the application menu (CW hack 13438).
- *
- * TODO: this could do something more complicated, like getting strings out of the
- * version resource.
- */
+/* Display name for the Dock and application menu.  Prefer the executable's
+ * version resource (FileDescription/ProductName), which is what Windows shows
+ * in its task manager and shortcuts, and fall back to the file name. */
+
+static unsigned int pe_get16( const unsigned char *p )
+{
+    return p[0] | (p[1] << 8);
+}
+
+static unsigned int pe_get32( const unsigned char *p )
+{
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+static const unsigned char *rva_to_ptr( const unsigned char *base, size_t size,
+                                        const unsigned char *sections, unsigned int count,
+                                        unsigned int rva, unsigned int *available )
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++)
+    {
+        const unsigned char *section = sections + i * 40;
+        unsigned int vsize = pe_get32( section + 8 );
+        unsigned int vaddr = pe_get32( section + 12 );
+        unsigned int rawsize = pe_get32( section + 16 );
+        unsigned int rawptr = pe_get32( section + 20 );
+        unsigned int span = vsize > rawsize ? vsize : rawsize;
+
+        if (rva >= vaddr && rva - vaddr < span)
+        {
+            unsigned int offset = rva - vaddr;
+
+            if (offset >= rawsize || (size_t)rawptr + offset >= size) return NULL;
+            if (available) *available = rawsize - offset;
+            return base + rawptr + offset;
+        }
+    }
+    return NULL;
+}
+
+static const unsigned char *find_resource( const unsigned char *base, size_t size,
+                                           const unsigned char *sections, unsigned int count,
+                                           unsigned int rsrc_rva, unsigned int type,
+                                           unsigned int *blob_size )
+{
+    const unsigned char *dir, *entry, *data;
+    unsigned int avail, total, i, offset, data_rva, data_size;
+
+    if (!(dir = rva_to_ptr( base, size, sections, count, rsrc_rva, &avail ))) return NULL;
+    if (avail < 16) return NULL;
+    total = pe_get16( dir + 12 ) + pe_get16( dir + 14 );
+    if (16 + (size_t)total * 8 > avail) return NULL;
+
+    for (i = 0; i < total; i++)
+    {
+        entry = dir + 16 + i * 8;
+        if (pe_get32( entry ) != type) continue;
+        offset = pe_get32( entry + 4 );
+        if (!(offset & 0x80000000)) continue;
+
+        /* First name entry, then first language entry. */
+        if (!(dir = rva_to_ptr( base, size, sections, count,
+                                rsrc_rva + (offset & 0x7fffffff), &avail ))) return NULL;
+        if (avail < 16) return NULL;
+        total = pe_get16( dir + 12 ) + pe_get16( dir + 14 );
+        if (!total || 16 + (size_t)total * 8 > avail) return NULL;
+        offset = pe_get32( dir + 16 + 4 );
+        if (!(offset & 0x80000000)) continue;
+
+        if (!(dir = rva_to_ptr( base, size, sections, count,
+                                rsrc_rva + (offset & 0x7fffffff), &avail ))) return NULL;
+        if (avail < 16) return NULL;
+        total = pe_get16( dir + 12 ) + pe_get16( dir + 14 );
+        if (!total || 16 + (size_t)total * 8 > avail) return NULL;
+        offset = pe_get32( dir + 16 + 4 );
+        if (offset & 0x80000000) continue;
+
+        if (!(data = rva_to_ptr( base, size, sections, count, rsrc_rva + offset, &avail ))) return NULL;
+        if (avail < 16) return NULL;
+        data_rva = pe_get32( data );
+        data_size = pe_get32( data + 4 );
+        data = rva_to_ptr( base, size, sections, count, data_rva, &avail );
+        if (!data || data_size > avail) return NULL;
+        *blob_size = data_size;
+        return data;
+    }
+    return NULL;
+}
+
+static int version_key_equals( const unsigned char *key, const char *name )
+{
+    while (*name)
+    {
+        if (pe_get16( key ) != (unsigned char)*name) return 0;
+        key += 2;
+        name++;
+    }
+    return pe_get16( key ) == 0;
+}
+
+static const unsigned char *version_lookup( const unsigned char *blob, size_t size,
+                                            unsigned int offset, const char *name,
+                                            unsigned int *value_size )
+{
+    while (offset + 6 <= size)
+    {
+        unsigned int length = pe_get16( blob + offset );
+        unsigned int value_length = pe_get16( blob + offset + 2 );
+        unsigned int type = pe_get16( blob + offset + 4 );
+        unsigned int key_end = offset + 6, value_offset, child_offset;
+        const unsigned char *result;
+
+        if (length < 6 || (size_t)offset + length > size) return NULL;
+        while (key_end + 2 <= offset + length && pe_get16( blob + key_end )) key_end += 2;
+        if (key_end + 2 > offset + length) return NULL;
+
+        value_offset = (key_end + 2 + 3) & ~3u;
+        if (value_offset > (size_t)offset + length) return NULL;
+
+        if (version_key_equals( blob + offset + 6, name ) && type == 1 && value_length)
+        {
+            if ((size_t)value_offset + (size_t)value_length * 2 > size) return NULL;
+            *value_size = value_length * 2;
+            return blob + value_offset;
+        }
+
+        child_offset = (value_offset + value_length * (type == 1 ? 2 : 1) + 3) & ~3u;
+        if (child_offset < offset + length)
+        {
+            result = version_lookup( blob, size, child_offset, name, value_size );
+            if (result) return result;
+        }
+
+        offset = (offset + length + 3) & ~3u;
+    }
+    return NULL;
+}
+
+static char *utf16le_to_utf8( const unsigned char *str, unsigned int size )
+{
+    unsigned int i, count = size / 2;
+    char *ret = malloc( (size_t)count * 3 + 1 ), *p = ret;
+
+    if (!ret) return NULL;
+
+    for (i = 0; i < count; i++)
+    {
+        unsigned int c = pe_get16( str + i * 2 );
+
+        if (c >= 0xd800 && c <= 0xdbff && i + 1 < count)
+        {
+            unsigned int c2 = pe_get16( str + (i + 1) * 2 );
+
+            if (c2 >= 0xdc00 && c2 <= 0xdfff)
+            {
+                c = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+                i++;
+            }
+        }
+
+        if (c < 0x80) *p++ = c;
+        else if (c < 0x800)
+        {
+            *p++ = 0xc0 | (c >> 6);
+            *p++ = 0x80 | (c & 0x3f);
+        }
+        else if (c < 0x10000)
+        {
+            *p++ = 0xe0 | (c >> 12);
+            *p++ = 0x80 | ((c >> 6) & 0x3f);
+            *p++ = 0x80 | (c & 0x3f);
+        }
+        else
+        {
+            *p++ = 0xf0 | (c >> 18);
+            *p++ = 0x80 | ((c >> 12) & 0x3f);
+            *p++ = 0x80 | ((c >> 6) & 0x3f);
+            *p++ = 0x80 | (c & 0x3f);
+        }
+    }
+
+    *p = 0;
+    return ret;
+}
+
+static void sanitize_display_name( char *name )
+{
+    char *src = name, *dst = name;
+    size_t len;
+
+    while (*src)
+    {
+        unsigned char c = *src++;
+
+        if (c < 0x20 || c == '/' || c == '\\' || c == ':') c = ' ';
+        *dst++ = c;
+    }
+    *dst = 0;
+
+    src = name;
+    while (*src == ' ' || *src == '.') src++;
+    if (src != name) memmove( name, src, strlen( src ) + 1 );
+
+    len = strlen( name );
+    while (len && (name[len - 1] == ' ' || name[len - 1] == '.')) name[--len] = 0;
+    if (len > 200)
+    {
+        len = 200;
+        while (len && (name[len] & 0xc0) == 0x80) len--;
+        name[len] = 0;
+    }
+}
+
+/* The image path given to the Unix loader is a DOS path.  Resolve its drive
+ * through the prefix's dosdevices links so the executable can be opened. */
+static char *windows_path_to_unix( const char *path )
+{
+    char drive[3], resolved[PATH_MAX];
+    char *dosdevices, *link, *unix_path, *p;
+    const char *rest;
+
+    if (!config_dir || !path || strlen( path ) < 3 ||
+        !isalpha( (unsigned char)path[0] ) || path[1] != ':')
+        return NULL;
+
+    drive[0] = tolower( (unsigned char)path[0] );
+    drive[1] = ':';
+    drive[2] = 0;
+
+    dosdevices = build_path( config_dir, "dosdevices" );
+    link = build_path( dosdevices, drive );
+    free( dosdevices );
+    if (!realpath( link, resolved ))
+    {
+        free( link );
+        return NULL;
+    }
+    free( link );
+
+    rest = path + 2;
+    while (*rest == '\\' || *rest == '/') rest++;
+    if (!(unix_path = malloc( strlen( resolved ) + strlen( rest ) + 2 ))) return NULL;
+    strcpy( unix_path, resolved );
+    if (unix_path[0] && unix_path[strlen( unix_path ) - 1] != '/') strcat( unix_path, "/" );
+    strcat( unix_path, rest );
+    for (p = unix_path; *p; p++) if (*p == '\\') *p = '/';
+
+    return unix_path;
+}
+
+/* Unity games usually have no useful version resource.  The player stores
+ * "<company>\n<product>" in <exe>_Data/app.info, which is the name the game is
+ * normally shown under. */
+static char *read_unity_app_info( const char *exe_path )
+{
+    char *dir, *stem, *info_path, *dot, *p, *ret = NULL;
+    char line[512], product[512] = "";
+    FILE *f;
+    int line_no = 0;
+
+    if (!exe_path || !(p = strrchr( exe_path, '/' ))) return NULL;
+
+    dir = malloc( p - exe_path + 1 );
+    if (!dir) return NULL;
+    memcpy( dir, exe_path, p - exe_path );
+    dir[p - exe_path] = 0;
+
+    if (!(stem = strdup( p + 1 )))
+    {
+        free( dir );
+        return NULL;
+    }
+    if ((dot = strrchr( stem, '.' ))) *dot = 0;
+
+    if (asprintf( &info_path, "%s/%s_Data/app.info", dir, stem ) == -1)
+    {
+        free( dir );
+        free( stem );
+        return NULL;
+    }
+    free( dir );
+    free( stem );
+
+    if ((f = fopen( info_path, "r" )))
+    {
+        while (fgets( line, sizeof(line), f ))
+        {
+            char *end;
+            size_t line_len;
+
+            while (*line == ' ' || *line == '\t') memmove( line, line + 1, strlen( line ) );
+            end = line + strlen( line );
+            while (end > line && (end[-1] == '\n' || end[-1] == '\r' ||
+                                  end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+            if (!*line) continue;
+            if (++line_no == 2)
+            {
+                line_len = strlen( line );
+                if (line_len >= sizeof(product)) line_len = sizeof(product) - 1;
+                memcpy( product, line, line_len );
+                product[line_len] = 0;
+                break;
+            }
+        }
+        fclose( f );
+    }
+    free( info_path );
+
+    if (product[0])
+    {
+        sanitize_display_name( product );
+        if (product[0]) ret = strdup( product );
+    }
+    return ret;
+}
+
+static char *get_exe_display_name( const char *exe_path )
+{
+    int fd;
+    struct stat st;
+    const unsigned char *base, *sections, *blob, *value;
+    size_t size;
+    unsigned int pe_offset, nsections, opt_size, opt_offset, magic, dirs_offset;
+    unsigned int rsrc_rva, blob_size, value_size;
+    char *name = NULL, *unix_path, *open_path;
+
+    unix_path = windows_path_to_unix( exe_path );
+    open_path = unix_path ? unix_path : (char *)exe_path;
+    fd = open( open_path, O_RDONLY );
+    if (fd == -1)
+    {
+        name = read_unity_app_info( open_path );
+        free( unix_path );
+        return name;
+    }
+    if (fstat( fd, &st ) || st.st_size < 0x40)
+    {
+        close( fd );
+        name = read_unity_app_info( open_path );
+        free( unix_path );
+        return name;
+    }
+    size = st.st_size;
+    base = mmap( NULL, size, PROT_READ, MAP_PRIVATE, fd, 0 );
+    close( fd );
+    if (base == MAP_FAILED)
+    {
+        name = read_unity_app_info( open_path );
+        free( unix_path );
+        return name;
+    }
+
+    pe_offset = pe_get32( base + 0x3c );
+    if ((size_t)pe_offset + 24 > size || memcmp( base + pe_offset, "PE\0\0", 4 )) goto done;
+    nsections = pe_get16( base + pe_offset + 6 );
+    opt_size = pe_get16( base + pe_offset + 20 );
+    opt_offset = pe_offset + 24;
+    if ((size_t)opt_offset + opt_size > size) goto done;
+    magic = pe_get16( base + opt_offset );
+    if (magic == 0x10b) dirs_offset = 96;
+    else if (magic == 0x20b) dirs_offset = 112;
+    else goto done;
+    if (dirs_offset + 3 * 8 > opt_size) goto done;
+    rsrc_rva = pe_get32( base + opt_offset + dirs_offset + 2 * 8 );
+    if (!rsrc_rva) goto done;
+    sections = base + opt_offset + opt_size;
+    if ((size_t)(sections - base) + (size_t)nsections * 40 > size) goto done;
+
+    if (!(blob = find_resource( base, size, sections, nsections, rsrc_rva, 16, &blob_size )))
+        goto done;
+    if (!(value = version_lookup( blob, blob_size, 0, "FileDescription", &value_size )) &&
+        !(value = version_lookup( blob, blob_size, 0, "ProductName", &value_size )))
+        goto done;
+
+    name = utf16le_to_utf8( value, value_size );
+    if (name) sanitize_display_name( name );
+    if (name && !*name)
+    {
+        free( name );
+        name = NULL;
+    }
+
+done:
+    munmap( (void *)base, size );
+    if (!name) name = read_unity_app_info( open_path );
+    free( unix_path );
+    return name;
+}
+
 static char *extract_exe_name(const char *exe_path)
 {
-    char *exe_name, *exe_path_copy, *p, *ret;
+    char *exe_name, *exe_path_copy, *p, *ret, *display_name;
     size_t exe_name_len;
+
+    if ((display_name = get_exe_display_name( exe_path ))) return display_name;
 
     exe_path_copy = strdup(exe_path);
     exe_name = exe_path_copy;
@@ -812,8 +1198,21 @@ static void preloader_exec( char **argv, const char *image_path )
     /* CW HACK 22144: Create and exec a more descriptively-named link to the loader,
      * which will show up as the icon name in the Dock.
      * When the preloader is not being used, WINEDLLPATH needs to be set correctly for
-     * the loader to find ntdll.so, so don't even attempt this unless WINEDLLPATH is set.
+     * the loader to find ntdll.so.  Derive it from the loader path when the caller
+     * (for example a direct bin/wine launch) didn't provide it.
      */
+    if (!getenv("WINEDLLPATH"))
+    {
+        char *path = strdup( argv[1] ), *p;
+
+        if (path)
+        {
+            if ((p = strrchr( path, '/' ))) *p = 0;  /* strip /wine */
+            if ((p = strrchr( path, '/' ))) *p = 0;  /* strip /x86_64-unix */
+            setenv( "WINEDLLPATH", path, 0 );
+            free( path );
+        }
+    }
     if (getenv("WINEDLLPATH"))
         replace_wineloader_path_with_link( &(argv[1]), image_path );
 #endif
