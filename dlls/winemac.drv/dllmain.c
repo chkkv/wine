@@ -246,6 +246,146 @@ static BOOL CALLBACK get_first_resource(HMODULE module, LPCWSTR type, LPWSTR nam
 
 
 /***********************************************************************
+ *              sidecar icon support
+ *
+ * Some games only embed a tiny icon in the executable (Genshin Impact
+ * ships a single 16x16 icon), which looks very blurry in the Dock.  If a
+ * "<exe>.ico" file exists next to the executable or under
+ * "%LOCALAPPDATA%\\wine\\icons", use its largest image when it is bigger
+ * than anything embedded in the executable.
+ */
+
+static BYTE *sidecar_icon_data;
+static BOOL sidecar_icon_loaded;
+
+static unsigned int ico_get16( const BYTE *p )
+{
+    return p[0] | (p[1] << 8);
+}
+
+static unsigned int ico_get32( const BYTE *p )
+{
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+static BYTE *read_ico_file( const WCHAR *path, DWORD *size )
+{
+    HANDLE file;
+    LARGE_INTEGER file_size;
+    DWORD read;
+    BYTE *data;
+
+    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                        OPEN_EXISTING, 0, 0 );
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    if (!GetFileSizeEx( file, &file_size ) || file_size.QuadPart <= 0 ||
+        file_size.QuadPart > 16 * 1024 * 1024)
+    {
+        CloseHandle( file );
+        return NULL;
+    }
+
+    *size = file_size.QuadPart;
+    data = HeapAlloc( GetProcessHeap(), 0, *size );
+    if (!data || !ReadFile( file, data, *size, &read, NULL ) || read != *size)
+    {
+        HeapFree( GetProcessHeap(), 0, data );
+        data = NULL;
+    }
+    CloseHandle( file );
+    return data;
+}
+
+static void add_sidecar_icon( struct app_icon_entry *entries, unsigned int *count,
+                              unsigned int embedded_size )
+{
+    static const BYTE png_magic[] = { 0x89, 0x50, 0x4e, 0x47 };
+    WCHAR exe[MAX_PATH], path[MAX_PATH], local[MAX_PATH];
+    WCHAR *name, *dot;
+    BYTE *data, *best = NULL;
+    DWORD size;
+    unsigned int num, i, width, height, image_size, image_offset;
+    unsigned int best_width = 0, best_height = 0;
+    HICON icon;
+
+    if (sidecar_icon_loaded) return;
+    sidecar_icon_loaded = TRUE;
+
+    if (!GetModuleFileNameW( NULL, exe, MAX_PATH )) return;
+    if (!(name = wcsrchr( exe, L'\\' ))) return;
+    *name++ = 0;
+    if ((dot = wcsrchr( name, L'.' ))) *dot = 0;
+
+    if (swprintf( path, ARRAY_SIZE(path), L"%s\\%s.ico", exe, name ) < 0) return;
+    if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES)
+    {
+        if (!GetEnvironmentVariableW( L"LOCALAPPDATA", local, ARRAY_SIZE(local) )) return;
+        if (swprintf( path, ARRAY_SIZE(path), L"%s\\wine\\icons\\%s.ico", local, name ) < 0) return;
+        if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) return;
+    }
+
+    if (!(data = read_ico_file( path, &size ))) return;
+
+    if (size < 6 || ico_get16( data ) != 0 || ico_get16( data + 2 ) != 1) goto done;
+    num = ico_get16( data + 4 );
+    if (!num || 6 + (size_t)num * 16 > size) goto done;
+
+    for (i = 0; i < num; i++)
+    {
+        BYTE *entry = data + 6 + i * 16;
+
+        width = entry[0] ? entry[0] : 256;
+        height = entry[1] ? entry[1] : 256;
+        image_size = ico_get32( entry + 8 );
+        image_offset = ico_get32( entry + 12 );
+        if (!image_size || (size_t)image_offset + image_size > size) continue;
+        if (width > best_width)
+        {
+            best = entry;
+            best_width = width;
+            best_height = height;
+        }
+    }
+
+    if (!best || best_width <= embedded_size || *count >= ARRAY_SIZE(entries)) goto done;
+
+    image_size = ico_get32( best + 8 );
+    image_offset = ico_get32( best + 12 );
+
+    if (image_size >= 8 && !memcmp( data + image_offset, png_magic, sizeof(png_magic) ))
+    {
+        sidecar_icon_data = data;
+        data = NULL;
+        entries[*count].width = best_width;
+        entries[*count].height = best_height;
+        entries[*count].size = image_size;
+        entries[*count].icon = 0;
+        entries[*count].png = (UINT_PTR)(sidecar_icon_data + image_offset);
+        (*count)++;
+        return;
+    }
+
+    icon = CreateIconFromResourceEx( data + image_offset, image_size, TRUE, 0x00030000,
+                                     best_width, best_height, 0 );
+    if (icon)
+    {
+        sidecar_icon_data = data;
+        data = NULL;
+        entries[*count].width = best_width;
+        entries[*count].height = best_height;
+        entries[*count].size = image_size;
+        entries[*count].icon = HandleToUlong( icon );
+        entries[*count].png = 0;
+        (*count)++;
+        return;
+    }
+
+done:
+    if (data) HeapFree( GetProcessHeap(), 0, data );
+}
+
+
+/***********************************************************************
  *              macdrv_app_icon
  */
 static NTSTATUS WINAPI macdrv_app_icon(void *arg, ULONG size)
@@ -254,7 +394,7 @@ static NTSTATUS WINAPI macdrv_app_icon(void *arg, ULONG size)
     HRSRC res_info;
     HGLOBAL res_data;
     GRPICONDIR *icon_dir;
-    unsigned count;
+    unsigned count, max_size = 0;
     int i;
 
     TRACE("()\n");
@@ -294,6 +434,7 @@ static NTSTATUS WINAPI macdrv_app_icon(void *arg, ULONG size)
 
         if (!width) width = 256;
         if (!height) height = 256;
+        if ((unsigned int)width > max_size) max_size = width;
 
         /* If there's another icon at the same size but with better
            color depth, skip this one.  We end up making CGImages that
@@ -366,6 +507,8 @@ static NTSTATUS WINAPI macdrv_app_icon(void *arg, ULONG size)
 
         FreeResource(icon_res_data);
     }
+
+    if (count) add_sidecar_icon( entries, &count, max_size );
 
 cleanup:
     FreeResource(res_data);
