@@ -2415,6 +2415,11 @@ static NTSTATUS alsa_get_prop_value(void *args)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS alsa_wait_default_device_change(void *args)
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     alsa_process_attach,
@@ -2454,6 +2459,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     alsa_midi_in_message,
     alsa_midi_notify_wait,
     alsa_not_implemented,
+    alsa_wait_default_device_change,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
@@ -2911,6 +2917,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     alsa_wow64_midi_in_message,
     alsa_wow64_midi_notify_wait,
     alsa_not_implemented,
+    alsa_wait_default_device_change,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == funcs_count);

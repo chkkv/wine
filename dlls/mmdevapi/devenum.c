@@ -1285,7 +1285,12 @@ static BOOL notify_if_changed(EDataFlow flow, ERole role, HKEY key,
     if(RegQueryValueExW(key, val_name, 0, NULL,
                 (BYTE*)new_val, &size) != ERROR_SUCCESS){
         if(old_val[0] != 0){
-            /* set by user -> system default */
+            /* set by user -> system default: refresh the cached default first */
+            load_driver_devices(flow);
+            if(flow == eRender)
+                def_dev = MMDevice_def_play ? &MMDevice_def_play->IMMDevice_iface : NULL;
+            else
+                def_dev = MMDevice_def_rec ? &MMDevice_def_rec->IMMDevice_iface : NULL;
             if(def_dev){
                 hr = IMMDevice_GetId(def_dev, &id);
                 if(FAILED(hr)){
@@ -1333,6 +1338,82 @@ static BOOL notify_if_changed(EDataFlow flow, ERole role, HKEY key,
     CoTaskMemFree(id);
 
     return TRUE;
+}
+
+static HANDLE default_device_thread;
+
+static void notify_system_default(EDataFlow flow, ERole role, const WCHAR *value_name,
+                                  IMMDevice *def_dev)
+{
+    WCHAR reg_key[256], value[64], *id;
+    DWORD size = sizeof(value);
+    HKEY key;
+
+    if (!def_dev) return;
+
+    lstrcpyW(reg_key, drv_keyW);
+    lstrcatW(reg_key, L"\\");
+    lstrcatW(reg_key, drvs.module_name);
+
+    if (RegOpenKeyW(HKEY_CURRENT_USER, reg_key, &key) == ERROR_SUCCESS)
+    {
+        if (RegQueryValueExW(key, value_name, 0, NULL, (BYTE *)value, &size) == ERROR_SUCCESS && value[0])
+        {
+            /* a fixed device is configured; leave it alone */
+            RegCloseKey(key);
+            return;
+        }
+        RegCloseKey(key);
+    }
+
+    if (SUCCEEDED(IMMDevice_GetId(def_dev, &id)))
+    {
+        notify_clients(flow, role, id);
+        CoTaskMemFree(id);
+    }
+}
+
+static DWORD WINAPI default_device_thread_proc(void *arg)
+{
+    GUID last_render = GUID_NULL, last_capture = GUID_NULL;
+
+    if (MMDevice_def_play) last_render = MMDevice_def_play->devguid;
+    if (MMDevice_def_rec) last_capture = MMDevice_def_rec->devguid;
+
+    while (!__wine_unix_call(drvs.module_unixlib, wait_default_device_change, NULL))
+    {
+        EnterCriticalSection(&g_notif_lock);
+
+        load_driver_devices(eRender);
+        load_driver_devices(eCapture);
+
+        if (MMDevice_def_play && !IsEqualGUID(&last_render, &MMDevice_def_play->devguid))
+        {
+            last_render = MMDevice_def_play->devguid;
+            notify_system_default(eRender, eConsole, L"DefaultOutput",
+                                  &MMDevice_def_play->IMMDevice_iface);
+            notify_system_default(eRender, eCommunications, L"DefaultVoiceOutput",
+                                  &MMDevice_def_play->IMMDevice_iface);
+        }
+        if (MMDevice_def_rec && !IsEqualGUID(&last_capture, &MMDevice_def_rec->devguid))
+        {
+            last_capture = MMDevice_def_rec->devguid;
+            notify_system_default(eCapture, eConsole, L"DefaultInput",
+                                  &MMDevice_def_rec->IMMDevice_iface);
+            notify_system_default(eCapture, eCommunications, L"DefaultVoiceInput",
+                                  &MMDevice_def_rec->IMMDevice_iface);
+        }
+
+        LeaveCriticalSection(&g_notif_lock);
+    }
+
+    return 0;
+}
+
+void MMDevEnum_StartDefaultDeviceThread(void)
+{
+    if (default_device_thread || !drvs.module_unixlib) return;
+    default_device_thread = CreateThread(NULL, 0, default_device_thread_proc, NULL, 0, NULL);
 }
 
 static DWORD WINAPI notif_thread_proc(void *user)

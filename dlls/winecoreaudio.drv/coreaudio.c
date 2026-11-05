@@ -109,6 +109,45 @@ static const REFERENCE_TIME min_period = 50000;
 
 static ULONG_PTR zero_bits = 0;
 
+static dispatch_semaphore_t default_device_sem;
+static BOOL default_device_listener_registered;
+
+static OSStatus default_device_changed(AudioObjectID object, UInt32 address_count,
+                                       const AudioObjectPropertyAddress *addresses, void *context)
+{
+    if (default_device_sem) dispatch_semaphore_signal(default_device_sem);
+    return noErr;
+}
+
+static void init_default_device_listener(void)
+{
+    AudioObjectPropertyAddress addr =
+    {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+
+    if (default_device_sem) return;
+    if (!(default_device_sem = dispatch_semaphore_create(0))) return;
+
+    if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr,
+                                       default_device_changed, NULL) == noErr)
+        default_device_listener_registered = TRUE;
+
+    addr.mSelector = kAudioHardwarePropertyDefaultInputDevice;
+    if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr,
+                                       default_device_changed, NULL) == noErr)
+        default_device_listener_registered = TRUE;
+}
+
+static NTSTATUS unix_wait_default_device_change(void *args)
+{
+    if (!default_device_listener_registered) return STATUS_NOT_SUPPORTED;
+    dispatch_semaphore_wait(default_device_sem, DISPATCH_TIME_FOREVER);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS unix_not_implemented(void *args)
 {
     return STATUS_SUCCESS;
@@ -204,6 +243,7 @@ static BOOL device_has_channels(AudioDeviceID device, EDataFlow flow)
 
 static NTSTATUS unix_process_attach(void *args)
 {
+    init_default_device_listener();
 #ifdef _WIN64
     if (NtCurrentTeb()->WowTebOffset)
     {
@@ -1849,6 +1889,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     unix_midi_in_message,
     unix_midi_notify_wait,
     unix_not_implemented,
+    unix_wait_default_device_change,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
@@ -2305,6 +2346,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     unix_wow64_midi_in_message,
     unix_wow64_midi_notify_wait,
     unix_not_implemented,
+    unix_wait_default_device_change,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == funcs_count);
