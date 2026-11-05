@@ -33,6 +33,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -607,6 +608,87 @@ static void set_config_dir(void)
     }
 }
 
+/* Optional per-prefix msync configuration: <prefix>/WINEMSYNC.  The
+ * environment variable keeps precedence over the file. */
+static int parse_msync_value( const char *value )
+{
+    if (!strcasecmp( value, "1" ) || !strcasecmp( value, "yes" ) ||
+        !strcasecmp( value, "on" ) || !strcasecmp( value, "true" ) ||
+        !strcasecmp( value, "enable" ) || !strcasecmp( value, "enabled" ))
+        return 1;
+    if (!strcasecmp( value, "0" ) || !strcasecmp( value, "no" ) ||
+        !strcasecmp( value, "off" ) || !strcasecmp( value, "false" ) ||
+        !strcasecmp( value, "disable" ) || !strcasecmp( value, "disabled" ))
+        return 0;
+    return -1;
+}
+
+static void apply_prefix_msync_config(void)
+{
+    char line[64], *value, *end, *path;
+    FILE *file;
+    int enabled;
+
+    if (!config_dir || getenv( "WINEMSYNC" )) return;
+
+    if (!(path = build_path( config_dir, "WINEMSYNC" ))) return;
+    if (!(file = fopen( path, "r" )))
+    {
+        free( path );
+        return;
+    }
+    if (!fgets( line, sizeof(line), file ))
+    {
+        fclose( file );
+        free( path );
+        return;
+    }
+    fclose( file );
+    free( path );
+
+    value = line;
+    while (*value == ' ' || *value == '\t') value++;
+    end = value + strlen( value );
+    while (end > value && (end[-1] == '\n' || end[-1] == '\r' ||
+                           end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+
+    if ((enabled = parse_msync_value( value )) != -1)
+        setenv( "WINEMSYNC", enabled ? "1" : "0", 1 );
+}
+
+/* Optional per-prefix WINEDEBUG configuration: <prefix>/WINEDEBUG.  The
+ * environment variable keeps precedence over the file. */
+static void apply_prefix_winedebug_config(void)
+{
+    char line[1024], *value, *end, *path;
+    FILE *file;
+
+    if (!config_dir || getenv( "WINEDEBUG" )) return;
+
+    if (!(path = build_path( config_dir, "WINEDEBUG" ))) return;
+    if (!(file = fopen( path, "r" )))
+    {
+        free( path );
+        return;
+    }
+    if (!fgets( line, sizeof(line), file ))
+    {
+        fclose( file );
+        free( path );
+        return;
+    }
+    fclose( file );
+    free( path );
+
+    value = line;
+    while (*value == ' ' || *value == '\t') value++;
+    end = value + strlen( value );
+    while (end > value && (end[-1] == '\n' || end[-1] == '\r' ||
+                           end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+
+    if (*value) setenv( "WINEDEBUG", value, 1 );
+}
+
 static void init_paths(void)
 {
     Dl_info info;
@@ -629,6 +711,8 @@ static void init_paths(void)
 
     set_home_dir();
     set_config_dir();
+    apply_prefix_winedebug_config();
+    apply_prefix_msync_config();
     set_dll_path();
     set_system_dll_path();
 }
