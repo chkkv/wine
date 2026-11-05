@@ -23,6 +23,10 @@
 #import "cocoa_event.h"
 #import "cocoa_window.h"
 
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <strings.h>
+
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
 
@@ -70,6 +74,264 @@ bool macdrv_err_on;
 static NSString* WineLocalizedString(unsigned int stringID)
 {
     return ((NSDictionary*)localized_strings)[@(stringID)];
+}
+
+
+/* Windows icons come in two flavours that don't match macOS: square images
+ * without the transparent margin used by native icons, and logos drawn on a
+ * transparent background.  The former are clipped to a rounded rectangle,
+ * the latter are placed on a rounded card.  Icons that already are rounded
+ * cards are left untouched. */
+
+#define ICON_CONTENT_SCALE   0.805
+#define ICON_CORNER_RADIUS   0.225
+#define ICON_ARTWORK_SCALE   0.75
+#define ICON_MIN_CANVAS      256
+
+enum icon_style
+{
+    ICON_STYLE_CARD,      /* already a rounded card with native padding */
+    ICON_STYLE_OVERSIZED, /* rounded card that fills the whole canvas */
+    ICON_STYLE_OPAQUE,    /* opaque square, clip to a rounded rectangle */
+    ICON_STYLE_ARTWORK,   /* logo on a transparent background, add a card */
+};
+
+struct icon_analysis
+{
+    enum icon_style style;
+    CGFloat red, green, blue, luminance;
+};
+
+static BOOL use_rounded_icons(void)
+{
+    static int rounded = -1;
+
+    if (rounded == -1)
+    {
+        const char *style = getenv("WINE_MAC_ICON_STYLE");
+
+        rounded = !style || !*style ||
+                  (strcasecmp(style, "native") && strcasecmp(style, "off") &&
+                   strcasecmp(style, "none"));
+    }
+    return rounded;
+}
+
+typedef CGPathRef (*continuous_rounded_rect_func)(CGRect rect, CGFloat corner_width,
+                                                  CGFloat corner_height,
+                                                  const CGAffineTransform *transform);
+
+CGPathRef macdrv_create_rounded_rect_path(CGRect rect, CGFloat radius)
+{
+    static continuous_rounded_rect_func continuous_rounded_rect;
+    static dispatch_once_t once;
+
+    /* CGPathCreateWithContinuousRoundedRect() only exists on macOS 13 and
+     * later, but it produces the squircle shape used by native icons.  Look
+     * it up at runtime and fall back to a plain rounded rectangle. */
+    dispatch_once(&once, ^{
+        void *handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+                              RTLD_LAZY | RTLD_LOCAL);
+        if (handle)
+            continuous_rounded_rect = (continuous_rounded_rect_func)dlsym(handle,
+                                                    "CGPathCreateWithContinuousRoundedRect");
+    });
+
+    if (continuous_rounded_rect)
+        return continuous_rounded_rect(rect, radius, radius, NULL);
+    return CGPathCreateWithRoundedRect(rect, radius, radius, NULL);
+}
+
+/* Classify an icon by looking at its alpha channel and average colour. */
+static BOOL analyze_icon(CGImageRef image, struct icon_analysis *analysis)
+{
+    size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    size_t sample_width, sample_height, stride, x, y;
+    size_t opaque = 0, edge_total, edge_opaque = 0;
+    size_t min_x, min_y, max_x = 0, max_y = 0;
+    unsigned long long rsum = 0, gsum = 0, bsum = 0, asum = 0;
+    BOOL corner_opaque[4];
+    CGColorSpaceRef color_space;
+    CGContextRef context;
+    unsigned char *data, *pixel;
+    CGFloat coverage;
+
+    if (width < 4 || height < 4) return NO;
+
+    sample_width = MIN(width, (size_t)128);
+    sample_height = MIN(height, (size_t)128);
+    stride = sample_width * 4;
+    min_x = sample_width;
+    min_y = sample_height;
+
+    if (!(data = calloc(sample_height, stride))) return NO;
+    if (!(color_space = CGColorSpaceCreateDeviceRGB())) { free(data); return NO; }
+
+    context = CGBitmapContextCreate(data, sample_width, sample_height, 8, stride, color_space,
+                                    kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(color_space);
+    if (!context)
+    {
+        free(data);
+        return NO;
+    }
+
+    CGContextSetInterpolationQuality(context, kCGInterpolationNone);
+    CGContextDrawImage(context, CGRectMake(0, 0, sample_width, sample_height), image);
+    CGContextRelease(context);
+
+    for (y = 0; y < sample_height; y++)
+    {
+        for (x = 0; x < sample_width; x++)
+        {
+            pixel = data + (y * sample_width + x) * 4;
+            if (pixel[3] < 16) continue;
+
+            opaque++;
+            if (x < min_x) min_x = x;
+            if (x > max_x) max_x = x;
+            if (y < min_y) min_y = y;
+            if (y > max_y) max_y = y;
+            /* pixel[] is premultiplied alpha, so summing it and dividing
+             * by the total alpha gives the alpha-weighted average colour. */
+            rsum += pixel[0];
+            gsum += pixel[1];
+            bsum += pixel[2];
+            asum += pixel[3];
+
+            if (y == 0 || y == sample_height - 1 || x == 0 || x == sample_width - 1)
+                edge_opaque++;
+        }
+    }
+
+    corner_opaque[0] = data[3] >= 16;
+    corner_opaque[1] = data[(sample_width - 1) * 4 + 3] >= 16;
+    corner_opaque[2] = data[(sample_height - 1) * stride + 3] >= 16;
+    corner_opaque[3] = data[(sample_height - 1) * stride + (sample_width - 1) * 4 + 3] >= 16;
+
+    free(data);
+
+    if (!opaque || !asum) return NO;
+
+    analysis->red = (CGFloat)rsum / asum;
+    analysis->green = (CGFloat)gsum / asum;
+    analysis->blue = (CGFloat)bsum / asum;
+    analysis->luminance = 0.2126 * analysis->red + 0.7152 * analysis->green +
+                          0.0722 * analysis->blue;
+
+    edge_total = 2 * sample_width + 2 * sample_height;
+    coverage = (CGFloat)edge_opaque / (CGFloat)edge_total;
+
+    if (corner_opaque[0] && corner_opaque[1] && corner_opaque[2] && corner_opaque[3])
+        analysis->style = ICON_STYLE_OPAQUE;
+    else if (coverage > 0.6 &&
+             max_x - min_x + 1 > sample_width * 0.9 &&
+             max_y - min_y + 1 > sample_height * 0.9)
+    {
+        /* Native icons leave about 10% transparent padding around the card.
+         * Windows icons often fill the canvas completely, which makes them
+         * look oversized next to native apps. */
+        if (max_x - min_x + 1 > sample_width * 0.94 ||
+            max_y - min_y + 1 > sample_height * 0.94)
+            analysis->style = ICON_STYLE_OVERSIZED;
+        else
+            analysis->style = ICON_STYLE_CARD;
+    }
+    else
+        analysis->style = ICON_STYLE_ARTWORK;
+
+    return YES;
+}
+
+static CGImageRef create_styled_icon_image(CGImageRef image,
+                                           const struct icon_analysis *analysis)
+{
+    size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    size_t canvas;
+    CGFloat inset, radius, scale;
+    CGRect content, dest;
+    CGColorSpaceRef color_space;
+    CGContextRef context;
+    CGPathRef path;
+    CGImageRef result;
+
+    if (!width || !height) return CGImageRetain(image);
+
+    /* Render small icons at a canonical size so the rounded corners stay
+     * crisp when the Dock scales them up. */
+    canvas = MAX(MAX(width, height), (size_t)ICON_MIN_CANVAS);
+
+    inset = (CGFloat)canvas * (1.0 - ICON_CONTENT_SCALE) / 2.0;
+    content = CGRectMake(inset, inset, (CGFloat)canvas - 2.0 * inset,
+                         (CGFloat)canvas - 2.0 * inset);
+    radius = CGRectGetWidth(content) * ICON_CORNER_RADIUS;
+
+    color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!color_space) color_space = CGColorSpaceCreateDeviceRGB();
+    if (!color_space) return CGImageRetain(image);
+
+    context = CGBitmapContextCreate(NULL, canvas, canvas, 8, 0, color_space,
+                                    kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(color_space);
+    if (!context) return CGImageRetain(image);
+
+    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+    CGContextSetShouldAntialias(context, true);
+
+    if (analysis->style == ICON_STYLE_ARTWORK)
+    {
+        /* Logos with a transparent background get a light card, or a dark one
+         * when the artwork itself is nearly white. */
+        if (analysis->luminance > 0.82)
+            CGContextSetRGBFillColor(context, 0.13, 0.13, 0.14, 1.0);
+        else
+            CGContextSetRGBFillColor(context,
+                                     analysis->red * 0.12 + 0.88,
+                                     analysis->green * 0.12 + 0.88,
+                                     analysis->blue * 0.12 + 0.88, 1.0);
+
+        path = macdrv_create_rounded_rect_path(content, radius);
+        if (path)
+        {
+            CGContextAddPath(context, path);
+            CGContextFillPath(context);
+            CGPathRelease(path);
+        }
+
+        scale = MIN(CGRectGetWidth(content), CGRectGetHeight(content)) * ICON_ARTWORK_SCALE;
+        scale = MIN(scale / (CGFloat)width, scale / (CGFloat)height);
+        dest = CGRectMake(CGRectGetMidX(content) - (CGFloat)width * scale / 2.0,
+                          CGRectGetMidY(content) - (CGFloat)height * scale / 2.0,
+                          (CGFloat)width * scale, (CGFloat)height * scale);
+    }
+    else
+    {
+        /* Opaque squares need clipping, oversized cards already have their
+         * own rounded alpha shape; both are scaled into the content box. */
+        if (analysis->style == ICON_STYLE_OPAQUE)
+        {
+            path = macdrv_create_rounded_rect_path(content, radius);
+            if (path)
+            {
+                CGContextAddPath(context, path);
+                CGContextClip(context);
+                CGPathRelease(path);
+            }
+        }
+
+        scale = MIN(CGRectGetWidth(content) / (CGFloat)width,
+                    CGRectGetHeight(content) / (CGFloat)height);
+        dest = CGRectMake(CGRectGetMidX(content) - (CGFloat)width * scale / 2.0,
+                          CGRectGetMidY(content) - (CGFloat)height * scale / 2.0,
+                          (CGFloat)width * scale, (CGFloat)height * scale);
+    }
+
+    CGContextDrawImage(context, dest, image);
+
+    result = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+
+    return result ? result : CGImageRetain(image);
 }
 
 
@@ -1060,34 +1322,58 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         if ([images count])
         {
-            NSSize bestSize = NSZeroSize;
+            CGImageRef best = NULL;
+            size_t best_area = 0;
+            BOOL rounded = use_rounded_icons();
             id image;
 
-            nsimage = [[[NSImage alloc] initWithSize:NSZeroSize] autorelease];
-
+            /* Windows executables carry the same icon at many sizes.  Keep
+             * only the largest one: scaling it down preserves detail, while
+             * adding every size (especially upscaled small ones) lets Cocoa
+             * pick a blurry representation for the Dock. */
             for (image in images)
             {
                 CGImageRef cgimage = (CGImageRef)image;
-                NSBitmapImageRep* imageRep = [[NSBitmapImageRep alloc] initWithCGImage:cgimage];
+                size_t area = CGImageGetWidth(cgimage) * CGImageGetHeight(cgimage);
+
+                if (area > best_area)
+                {
+                    best = cgimage;
+                    best_area = area;
+                }
+            }
+
+            if (best)
+            {
+                CGImageRef rounded_image = NULL;
+                NSBitmapImageRep* imageRep;
+                struct icon_analysis analysis;
+
+                if (rounded && analyze_icon(best, &analysis) &&
+                    analysis.style != ICON_STYLE_CARD)
+                {
+                    rounded_image = create_styled_icon_image(best, &analysis);
+                    if (rounded_image) best = rounded_image;
+                }
+
+                imageRep = [[NSBitmapImageRep alloc] initWithCGImage:best];
                 if (imageRep)
                 {
                     NSSize size = [imageRep size];
 
+                    nsimage = [[[NSImage alloc] initWithSize:size] autorelease];
                     [nsimage addRepresentation:imageRep];
                     [imageRep release];
-
-                    if (MIN(size.width, size.height) > MIN(bestSize.width, bestSize.height))
-                        bestSize = size;
                 }
-            }
 
-            if ([[nsimage representations] count] && bestSize.width && bestSize.height)
-                [nsimage setSize:bestSize];
-            else
-                nsimage = nil;
+                if (rounded_image) CGImageRelease(rounded_image);
+            }
         }
 
         self.applicationIcon = nsimage;
+        /* The icon may arrive after the application was transformed to a
+         * foreground app, in which case nothing else refreshes the Dock. */
+        [NSApp setApplicationIconImage:nsimage];
     }
 
     - (void) handleCommandTab

@@ -2399,7 +2399,17 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
             rect.origin.x += (CGRectGetHeight(rect) - CGRectGetWidth(rect)) / 2;
         }
 
+        /* Match the rounded corners of native minimized-window tiles. */
+        CGPathRef rounded = macdrv_create_rounded_rect_path(rect, CGRectGetWidth(rect) * 0.08);
+        CGContextSaveGState(cgcontext);
+        if (rounded)
+        {
+            CGContextAddPath(cgcontext, rounded);
+            CGContextClip(cgcontext);
+            CGPathRelease(rounded);
+        }
         CGContextDrawImage(cgcontext, rect, windowImage);
+        CGContextRestoreGState(cgcontext);
         [appImage drawInRect:NSMakeRect(156, 4, 96, 96)
                     fromRect:NSZeroRect
                    operation:NSCompositingOperationSourceOver
