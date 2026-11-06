@@ -623,6 +623,45 @@ static int parse_msync_value( const char *value )
     return -1;
 }
 
+/* Optional per-prefix WOA emulation configuration: <prefix>/WINE_WOA_EMU.
+ * The environment variable keeps precedence over the file. */
+static BOOL parse_woa_emu_value( const char *value )
+{
+    int enabled = parse_msync_value( value );
+
+    if (enabled != -1) return enabled;
+    return *value != 0;
+}
+
+BOOL woa_emu_enabled(void)
+{
+    const char *env = getenv( "WINE_WOA_EMU" );
+    char line[64], *value, *end, *path;
+    FILE *file;
+    BOOL enabled = FALSE;
+
+    if (env) return parse_woa_emu_value( env );
+    if (!config_dir) return FALSE;
+    if (!(path = build_path( config_dir, "WINE_WOA_EMU" ))) return FALSE;
+    if (!(file = fopen( path, "r" )))
+    {
+        free( path );
+        return FALSE;
+    }
+    if (fgets( line, sizeof(line), file ))
+    {
+        value = line;
+        while (*value == ' ' || *value == '\t') value++;
+        end = value + strlen( value );
+        while (end > value && (end[-1] == '\n' || end[-1] == '\r' ||
+                               end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+        enabled = parse_woa_emu_value( value );
+    }
+    fclose( file );
+    free( path );
+    return enabled;
+}
+
 static void apply_prefix_msync_config(void)
 {
     char line[64], *value, *end, *path;

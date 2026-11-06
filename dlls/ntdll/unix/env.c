@@ -883,6 +883,9 @@ static WCHAR *get_initial_environment( SIZE_T *pos, SIZE_T *size )
     {
         char *str = *e;
 
+        /* internal WOA emulation setting, not visible to Windows apps */
+        if (STARTS_WITH( str, "WINE_WOA_EMU=" )) continue;
+
         /* skip Unix special variables and use the Wine variants instead */
         if (STARTS_WITH( str, "WINE" ))
         {
