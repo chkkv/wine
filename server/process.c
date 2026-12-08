@@ -635,11 +635,13 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->winstation      = 0;
     process->desktop         = 0;
     process->token           = NULL;
-    process->trace_data      = 0;
+    process->process_port    = 0;
+    process->message_port    = 0;
     process->rawinput_devices = NULL;
     process->rawinput_device_count = 0;
     process->rawinput_mouse  = NULL;
     process->rawinput_kbd    = NULL;
+    process->views_tree.root = NULL;
     memset( &process->image_info, 0, sizeof(process->image_info) );
     list_init( &process->rawinput_entry );
     list_init( &process->kernel_object );
@@ -1458,6 +1460,7 @@ DECL_HANDLER(open_process)
 /* terminate a process */
 DECL_HANDLER(terminate_process)
 {
+    int exit_code = req->exit_code;
     struct process *process;
 
     if (req->handle)
@@ -1465,10 +1468,15 @@ DECL_HANDLER(terminate_process)
         process = get_process_from_handle( req->handle, PROCESS_TERMINATE );
         if (!process) return;
     }
-    else process = (struct process *)grab_object( current->process );
+    else
+    {
+        process = (struct process *)grab_object( current->process );
+        if (process->is_terminating) exit_code = 0; /* use stored exit code */
+    }
 
+    terminate_process( process, current, exit_code );
     reply->self = (current->process == process);
-    terminate_process( process, current, req->exit_code );
+    if (reply->self) reply->exit_code = current->exit_code;
     release_object( process );
 }
 

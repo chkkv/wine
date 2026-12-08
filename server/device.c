@@ -66,11 +66,34 @@ static const struct object_ops irp_call_ops =
 };
 
 
+/* device manager device (the device used to open a new device manager) */
+
+struct device_manager_device
+{
+    struct object          obj;           /* object header */
+};
+
+static void device_manager_device_dump( struct object *obj, int verbose );
+static struct object *device_manager_device_lookup_name( struct object *obj, struct unicode_str *name,
+                                                         unsigned int attr, struct object *root );
+static struct object *device_manager_device_open_file( struct object *obj, unsigned int access,
+                                                       unsigned int sharing, unsigned int options );
+
+static const struct object_ops device_manager_device_ops =
+{
+    .size          = sizeof(struct device_manager_device),
+    .type          = &device_type,
+    .dump          = device_manager_device_dump,
+    .lookup_name   = device_manager_device_lookup_name,
+    .open_file     = device_manager_device_open_file,
+};
+
 /* device manager (a list of devices managed by the same client process) */
 
 struct device_manager
 {
     struct object          obj;            /* object header */
+    struct fd             *fd;             /* manager file descriptor */
     struct object         *sync;           /* sync object for wait/signal */
     struct list            devices;        /* list of devices */
     struct list            requests;       /* list of pending irps across all devices */
@@ -79,18 +102,32 @@ struct device_manager
 };
 
 static void device_manager_dump( struct object *obj, int verbose );
+static struct fd *device_manager_get_fd( struct object *obj );
 static struct object *device_manager_get_sync( struct object *obj );
 static void device_manager_destroy( struct object *obj );
+
+static int device_manager_get_poll_events( struct fd *fd );
+static enum server_fd_type device_manager_get_fd_type( struct fd *fd );
+static void device_manager_ioctl( struct fd *fd, ioctl_code_t code, struct async *async );
 
 static const struct object_ops device_manager_ops =
 {
     .size     = sizeof(struct device_manager),
     .type     = &no_type,
     .dump     = device_manager_dump,
+    .get_fd   = device_manager_get_fd,
     .get_sync = device_manager_get_sync,
     .destroy  = device_manager_destroy,
 };
 
+static const struct fd_ops device_manager_fd_ops =
+{
+    .get_poll_events = device_manager_get_poll_events,
+    .get_fd_type     = device_manager_get_fd_type,
+    .get_file_info   = default_fd_get_file_info,
+    .ioctl           = device_manager_ioctl,
+    .queue_async     = default_fd_queue_async,
+};
 
 /* device (a single device object) */
 
@@ -170,6 +207,7 @@ static void device_file_write( struct fd *fd, struct async *async, file_pos_t po
 static void device_file_flush( struct fd *fd, struct async *async );
 static void device_file_ioctl( struct fd *fd, ioctl_code_t code, struct async *async );
 static void device_file_cancel_async( struct fd *fd, struct async *async );
+static void device_file_set_file_info( struct fd *fd, struct async *async, unsigned int info_class );
 static void device_file_get_volume_info( struct fd *fd, struct async *async, unsigned int info_class );
 
 static const struct object_ops device_file_ops =
@@ -193,6 +231,7 @@ static const struct fd_ops device_file_fd_ops =
     .write           = device_file_write,
     .flush           = device_file_flush,
     .get_file_info   = default_fd_get_file_info,
+    .set_file_info   = device_file_set_file_info,
     .get_volume_info = device_file_get_volume_info,
     .ioctl           = device_file_ioctl,
     .cancel_async    = device_file_cancel_async,
@@ -346,6 +385,54 @@ static void set_irp_result( struct irp_call *irp, unsigned int status,
 }
 
 
+static void device_manager_device_dump( struct object *obj, int verbose )
+{
+    fputs( "Device manager device\n", stderr );
+}
+
+static struct object *device_manager_device_lookup_name( struct object *obj, struct unicode_str *name,
+                                                         unsigned int attr, struct object *root )
+{
+    if (name) name->len = 0;
+    return NULL;
+}
+
+static struct object *device_manager_device_open_file( struct object *obj, unsigned int access,
+                                                       unsigned int sharing, unsigned int options )
+{
+    struct device_manager *manager;
+
+    if ((manager = alloc_object( &device_manager_ops )))
+    {
+        manager->sync         = NULL;
+        manager->current_call = NULL;
+        list_init( &manager->devices );
+        list_init( &manager->requests );
+        wine_rb_init( &manager->kernel_objects, compare_kernel_object );
+        if (!(manager->sync = create_internal_sync( 1, 0 )))
+        {
+            release_object( manager );
+            return NULL;
+        }
+        if (!(manager->fd = alloc_pseudo_fd( &device_manager_fd_ops, &manager->obj, options )))
+        {
+            release_object( manager );
+            return NULL;
+        }
+    }
+    return &manager->obj;
+}
+
+struct object *create_device_manager_device( struct object *root, struct unicode_str name,
+                                             unsigned int attr, const struct security_descriptor *sd )
+{
+    struct object_params params = { .ops = &device_manager_device_ops, .root = root,
+                                    .name = name, .attr = attr, .sd = sd };
+
+    return create_named_object( &params );
+}
+
+
 static void device_dump( struct object *obj, int verbose )
 {
     fputs( "Device\n", stderr );
@@ -409,7 +496,7 @@ static struct object *device_open_file( struct object *obj, unsigned int access,
             mode_t mode = 0666;
             access = map_obj_access( &file->obj, access );
             nt_name.str = fullname;
-            file->fd = open_fd( NULL, device->unix_path, nt_name, O_NONBLOCK, &mode, access, sharing, options );
+            file->fd = open_fd( NULL, device->unix_path, nt_name, &mode, access, sharing, FILE_OPEN, options );
             if (file->fd) set_fd_user( file->fd, &device_file_fd_ops, &file->obj );
             free( fullname );
         }
@@ -521,6 +608,9 @@ static int fill_irp_params( struct device_manager *manager, struct irp_call *irp
     case IRP_CALL_WRITE:
         irp->params.write.file     = get_kernel_object_ptr( manager, &irp->file->obj );
         break;
+    case IRP_CALL_SET_INFO:
+        irp->params.set_info.file  = get_kernel_object_ptr( manager, &irp->file->obj );
+        break;
     case IRP_CALL_FLUSH:
         irp->params.flush.file     = get_kernel_object_ptr( manager, &irp->file->obj );
         break;
@@ -566,6 +656,20 @@ static void queue_irp( struct device_file *file, const union irp_params *params,
 static enum server_fd_type device_file_get_fd_type( struct fd *fd )
 {
     return FD_TYPE_DEVICE;
+}
+
+static void device_file_set_file_info( struct fd *fd, struct async *async, unsigned int class )
+{
+    struct device_file *file = get_fd_user( fd );
+    union irp_params params;
+
+    if (class == FileIoCompletionNotificationInformation)
+        return default_fd_set_file_info( fd, async, class );
+
+    memset( &params, 0, sizeof(params) );
+    params.set_info.type = IRP_CALL_SET_INFO;
+    params.set_info.class = class;
+    queue_irp( file, &params, async );
 }
 
 static void device_file_get_volume_info( struct fd *fd, struct async *async, unsigned int info_class )
@@ -727,6 +831,13 @@ static void device_manager_dump( struct object *obj, int verbose )
     fprintf( stderr, "Device manager\n" );
 }
 
+static struct fd *device_manager_get_fd( struct object *obj )
+{
+    struct device_manager *manager = (struct device_manager *)obj;
+    assert( obj->ops == &device_manager_ops );
+    return (struct fd *)grab_object( manager->fd );
+}
+
 static struct object *device_manager_get_sync( struct object *obj )
 {
     struct device_manager *manager = (struct device_manager *)obj;
@@ -770,27 +881,29 @@ static void device_manager_destroy( struct object *obj )
     }
 
     if (manager->sync) release_object( manager->sync );
+    release_object( manager->fd );
 }
 
-static struct device_manager *create_device_manager(void)
+static int device_manager_get_poll_events( struct fd *fd )
 {
-    struct device_manager *manager;
+    return 0;
+}
 
-    if ((manager = alloc_object( &device_manager_ops )))
+static enum server_fd_type device_manager_get_fd_type( struct fd *fd )
+{
+    return FD_TYPE_DEVICE;
+}
+
+static void device_manager_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+{
+    struct device_manager *manager = get_fd_user( fd );
+    assert( manager->obj.ops == &device_manager_ops );
+
+    switch (code)
     {
-        manager->sync         = NULL;
-        manager->current_call = NULL;
-        list_init( &manager->devices );
-        list_init( &manager->requests );
-        wine_rb_init( &manager->kernel_objects, compare_kernel_object );
-
-        if (!(manager->sync = create_internal_sync( 1, 0 )))
-        {
-            release_object( manager );
-            return NULL;
-        }
+    default:
+        set_error( STATUS_NOT_SUPPORTED );
     }
-    return manager;
 }
 
 void free_kernel_objects( struct object *obj )
@@ -821,19 +934,6 @@ void free_kernel_objects( struct object *obj )
         list_remove( &kernel_object->list_entry );
         wine_rb_remove( &kernel_object->manager->kernel_objects, &kernel_object->rb_entry );
         free( kernel_object );
-    }
-}
-
-
-/* create a device manager */
-DECL_HANDLER(create_device_manager)
-{
-    struct device_manager *manager = create_device_manager();
-
-    if (manager)
-    {
-        reply->handle = alloc_handle( current->process, manager, req->access, req->attributes );
-        release_object( manager );
     }
 }
 

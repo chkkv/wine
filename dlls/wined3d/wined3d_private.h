@@ -2331,6 +2331,7 @@ enum wined3d_pci_device
     CARD_NVIDIA_AMPERE_A10          = 0x2236,
     CARD_NVIDIA_AMPERE_A10G         = 0x2237,
     CARD_NVIDIA_L4                  = 0x27b8,
+    CARD_NVIDIA_RTX_PRO_4500SERVER  = 0x2c3a,
     CARD_NVIDIA_GEFORCE_RTX4060     = 0x2882,
     CARD_NVIDIA_GEFORCE_RTX4060M    = 0x28a0,
     CARD_NVIDIA_GEFORCE_RTX4060TI8G = 0x2803,
@@ -3739,7 +3740,7 @@ void wined3d_cs_emit_decode(struct wined3d_decoder *decoder, struct wined3d_deco
 void wined3d_device_context_emit_clear_uav(struct wined3d_device_context *context,
         struct wined3d_unordered_access_view *view, const struct wined3d_uvec4 *clear_value, bool fp);
 void wined3d_cs_emit_preload_resource(struct wined3d_cs *cs, struct wined3d_resource *resource);
-void wined3d_cs_emit_present(struct wined3d_cs *cs, struct wined3d_swapchain *swapchain, const RECT *src_rect,
+HRESULT wined3d_cs_emit_present(struct wined3d_cs *cs, struct wined3d_swapchain *swapchain, const RECT *src_rect,
         const RECT *dst_rect, HWND dst_window_override, unsigned int swap_interval, uint32_t flags);
 void wined3d_cs_emit_set_color_key(struct wined3d_cs *cs, struct wined3d_texture *texture,
         WORD flags, const struct wined3d_color_key *color_key);
@@ -4121,6 +4122,7 @@ struct wined3d_swapchain
     unsigned int swap_interval;
     unsigned int max_frame_latency;
     HANDLE frame_latency_semaphore;
+    unsigned int current_buffer_index;
 
     /* Performance tracking */
     LARGE_INTEGER last_present_time;
@@ -4452,7 +4454,7 @@ static inline void shader_get_position_fixup(const struct wined3d_context *conte
     /* See get_projection_matrix() in glsl_shader.c for a discussion of the position fixup.
      * This function here also applies to d3d10+ which does not need adjustment for
      * integer pixel centers, but it may need the filling convention offset. */
-    if (context->d3d_info->wined3d_creation_flags & WINED3D_PIXEL_CENTER_INTEGER)
+    if (context->d3d_info->wined3d_creation_flags & WINED3D_LEGACY)
         center_offset = 1.0f;
     else
         center_offset = 0.0f;

@@ -151,9 +151,6 @@ static BOOL macdrv_CreateDC(PHYSDEV *pdev, LPCWSTR device, LPCWSTR output, const
 {
     MACDRV_PDEVICE *physDev = create_mac_physdev();
 
-    TRACE("pdev %p hdc %p device %s output %s initData %p\n", pdev,
-          (*pdev)->hdc, debugstr_w(device), debugstr_w(output), initData);
-
     if (!physDev) return FALSE;
 
     push_dc_driver(pdev, &physDev->dev, &macdrv_funcs.dc_funcs);
@@ -167,9 +164,6 @@ static BOOL macdrv_CreateDC(PHYSDEV *pdev, LPCWSTR device, LPCWSTR output, const
 static BOOL macdrv_CreateCompatibleDC(PHYSDEV orig, PHYSDEV *pdev)
 {
     MACDRV_PDEVICE *physDev = create_mac_physdev();
-
-    TRACE("orig %p orig->hdc %p pdev %p pdev->hdc %p\n", orig, (orig ? orig->hdc : NULL), pdev,
-          ((pdev && *pdev) ? (*pdev)->hdc : NULL));
 
     if (!physDev) return FALSE;
 
@@ -185,8 +179,6 @@ static BOOL macdrv_DeleteDC(PHYSDEV dev)
 {
     MACDRV_PDEVICE *physDev = get_macdrv_dev(dev);
 
-    TRACE("hdc %p\n", dev->hdc);
-
     free(physDev);
     return TRUE;
 }
@@ -199,33 +191,22 @@ static INT macdrv_GetDeviceCaps(PHYSDEV dev, INT cap)
 {
     INT ret;
 
-    pthread_mutex_lock(&device_data_mutex);
-
-    if (!device_data_valid) device_init();
-
     switch(cap)
     {
     case HORZSIZE:
-        ret = horz_size;
-        break;
     case VERTSIZE:
-        ret = vert_size;
-        break;
-    case HORZRES:
-    case VERTRES:
-    default:
+        pthread_mutex_lock(&device_data_mutex);
+
+        if (!device_data_valid) device_init();
+        ret = cap == HORZSIZE ? horz_size : vert_size;
+
         pthread_mutex_unlock(&device_data_mutex);
-        dev = GET_NEXT_PHYSDEV( dev, pGetDeviceCaps );
-        ret = dev->funcs->pGetDeviceCaps( dev, cap );
-        if ((cap == HORZRES || cap == VERTRES) && retina_on)
-            ret *= 2;
+        TRACE("cap %d -> %d\n", cap, ret);
         return ret;
+    default:
+        dev = GET_NEXT_PHYSDEV( dev, pGetDeviceCaps );
+        return dev->funcs->pGetDeviceCaps( dev, cap );
     }
-
-    TRACE("cap %d -> %d\n", cap, ret);
-
-    pthread_mutex_unlock(&device_data_mutex);
-    return ret;
 }
 
 
@@ -283,6 +264,7 @@ static const struct user_driver_funcs macdrv_funcs =
     .pWindowPosChanging = macdrv_WindowPosChanging,
     .pGetWindowStyleMasks = macdrv_GetWindowStyleMasks,
     .pCreateClientSurface = macdrv_CreateClientSurface,
+    .pCreateD3DKMTResource = macdrv_CreateD3DKMTResource,
     .pCreateWindowSurface = macdrv_CreateWindowSurface,
     .pVulkanInit = macdrv_VulkanInit,
     .pOpenGLInit = macdrv_OpenGLInit,

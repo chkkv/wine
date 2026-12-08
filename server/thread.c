@@ -41,9 +41,7 @@
 #include <sys/resource.h>
 #endif
 #ifdef __APPLE__
-#include <mach/mach_init.h>
 #include <mach/mach_time.h>
-#include <mach/mach_port.h>
 #include <mach/thread_act.h>
 #endif
 
@@ -247,7 +245,7 @@ static void apply_thread_priority( struct thread *thread )
     int throughput_qos, latency_qos;
     struct thread_extended_policy thread_extended_policy;
     struct thread_precedence_policy thread_precedence_policy;
-    mach_port_t thread_port, process_port = thread->process->trace_data;
+    mach_port_t thread_port, process_port = thread->process->process_port;
     int effective_priority = get_effective_thread_priority( thread );
 
     if (!process_port) return;
@@ -390,6 +388,7 @@ static inline void init_thread_structure( struct thread *thread )
 
     for (i = 0; i < MAX_INFLIGHT_FDS; i++)
         thread->inflight[i].server = thread->inflight[i].client = -1;
+    thread_clear_mach_ports( thread );
 }
 
 static inline int is_thread_suspended( struct thread *thread )
@@ -587,6 +586,7 @@ static void cleanup_thread( struct thread *thread )
             thread->inflight[i].client = thread->inflight[i].server = -1;
         }
     }
+    thread_clear_mach_ports( thread );
     free( thread->desc );
     thread->req_data = NULL;
     thread->reply_data = NULL;
@@ -1572,6 +1572,7 @@ int thread_get_inflight_fd( struct thread *thread, int client )
             {
                 ret = thread->inflight[i].server;
                 thread->inflight[i].server = thread->inflight[i].client = -1;
+                clear_error();
                 return ret;
             }
         }
@@ -1615,7 +1616,7 @@ static void copy_context( struct context_data *to, const struct context_data *fr
     if (flags & SERVER_CTX_FLOATING_POINT) to->fp = from->fp;
     if (flags & SERVER_CTX_DEBUG_REGISTERS) to->debug = from->debug;
     if (flags & SERVER_CTX_EXTENDED_REGISTERS) to->ext = from->ext;
-    if (flags & SERVER_CTX_YMM_REGISTERS) to->ymm = from->ymm;
+    if (flags & SERVER_CTX_VECTOR_REGISTERS) to->vector = from->vector;
     if (flags & SERVER_CTX_EXEC_SPACE) to->exec_space = from->exec_space;
     if (flags & SERVER_CTX_TLS) to->tls = from->tls;
 }

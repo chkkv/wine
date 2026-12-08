@@ -34,8 +34,10 @@
 #define LoadResource MacLoadResource
 #define Polygon MacPolygon
 
+#include <Accelerate/Accelerate.h>
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
+#include <IOSurface/IOSurface.h>
 
 #undef GetCurrentProcess
 #undef GetCurrentThread
@@ -94,6 +96,7 @@ DECLARE_CLASS(WineStatusItem);
 DECLARE_CLASS(WineWindow);
 DECLARE_CLASS(CAMetalLayer);
 DECLARE_PROTO(MTLDevice);
+DECLARE_PROTO(MTLTexture);
 DECLARE_PROTO(WineMetalSwapChain);
 #undef DECLARE_INTERFACE
 
@@ -187,8 +190,7 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
     return point;
 }
 
-extern int macdrv_start_cocoa_app(unsigned long long tickcount);
-extern void macdrv_window_rejected_focus(const struct macdrv_event *event);
+extern bool macdrv_start_cocoa_app(unsigned long long tickcount);
 extern void macdrv_beep(void);
 extern void macdrv_set_application_icon(CFArrayRef images);
 extern void macdrv_quit_reply(int reply);
@@ -237,8 +239,6 @@ struct macdrv_monitor
     CGRect rc_monitor;
     /* as RcWork in MONITORINFO struct after conversion by rect_from_cgrect */
     CGRect rc_work;
-    unsigned char *edid;
-    uint32_t edid_len;
     bool hdr_enabled;
 };
 
@@ -248,13 +248,11 @@ extern void macdrv_free_gpus(struct macdrv_gpu* gpus);
 extern int macdrv_get_adapters(uint64_t gpu_id, struct macdrv_adapter** adapters, int* count);
 extern void macdrv_free_adapters(struct macdrv_adapter* adapters);
 extern int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** monitors, int* count);
-extern void macdrv_free_monitors(struct macdrv_monitor* monitors, int monitor_count);
+extern CFDataRef macdrv_copy_display_edid(CGDirectDisplayID display_id);
 
 
 /* event */
 enum {
-    APP_ACTIVATED,
-    APP_DEACTIVATED,
     APP_QUIT_REQUESTED,
     DISPLAYS_CHANGED,
     HOTKEY_PRESS,
@@ -262,10 +260,6 @@ enum {
     KEY_RELEASE,
     KEYBOARD_CHANGED,
     LOST_PASTEBOARD_OWNERSHIP,
-    MOUSE_BUTTON,
-    MOUSE_MOVED_RELATIVE,
-    MOUSE_MOVED_ABSOLUTE,
-    MOUSE_SCROLL,
     QUERY_EVENT,
     QUERY_EVENT_NO_PREEMPT_WAIT,
     REASSERT_WINDOW_POSITION,
@@ -274,15 +268,10 @@ enum {
     STATUS_ITEM_MOUSE_MOVE,
     WINDOW_BROUGHT_FORWARD,
     WINDOW_CLOSE_REQUESTED,
-    WINDOW_DID_MINIMIZE,
     WINDOW_DID_UNMINIMIZE,
     WINDOW_DRAG_BEGIN,
     WINDOW_DRAG_END,
     WINDOW_FRAME_CHANGED,
-    WINDOW_GOT_FOCUS,
-    WINDOW_LOST_FOCUS,
-    WINDOW_MAXIMIZE_REQUESTED,
-    WINDOW_MINIMIZE_REQUESTED,
     WINDOW_RESIZE_ENDED,
     WINDOW_RESTORE_REQUESTED,
     NUM_EVENT_TYPES
@@ -327,26 +316,6 @@ typedef struct macdrv_event {
             TISInputSourceRef           input_source;
         }                                           keyboard_changed;
         struct {
-            int             button;
-            bool            pressed;
-            int             x;
-            int             y;
-            unsigned long   time_ms;
-        }                                           mouse_button;
-        struct {
-            int             x;
-            int             y;
-            bool            drag;
-            unsigned long   time_ms;
-        }                                           mouse_moved;
-        struct {
-            int             x_scroll;
-            int             y_scroll;
-            int             x;
-            int             y;
-            unsigned long   time_ms;
-        }                                           mouse_scroll;
-        struct {
             struct macdrv_query *query;
         }                                           query_event;
         struct {
@@ -371,10 +340,6 @@ typedef struct macdrv_event {
             bool    in_resize;
             bool    skip_size_move_loop;
         }                                           window_frame_changed;
-        struct {
-            unsigned long   serial;
-            void           *tried_windows;
-        }                                           window_got_focus;
         struct {
             bool    keep_frame;
             CGRect  frame;
@@ -440,6 +405,8 @@ extern void macdrv_set_query_done(macdrv_query *query);
 extern int macdrv_register_hot_key(WineEventQueue *queue, unsigned int vkey, unsigned int mod_flags,
                                    unsigned int keycode, unsigned int modifiers);
 extern void macdrv_unregister_hot_key(WineEventQueue *queue, unsigned int vkey, unsigned int mod_flags);
+extern void macdrv_start_gcmouse_input(void);
+extern bool macdrv_gcmouse_input_active(void);
 
 
 /* window */
@@ -483,8 +450,8 @@ extern void macdrv_hide_cocoa_window(WineWindow *window);
 extern void macdrv_set_cocoa_window_frame(WineWindow *window, const CGRect* new_frame);
 extern void macdrv_get_cocoa_window_frame(WineWindow *window, CGRect* out_frame);
 extern void macdrv_set_cocoa_parent_window(WineWindow *window, WineWindow *parent);
-extern void macdrv_window_set_color_image(WineWindow *window, CGImageRef image, CGRect rect, CGRect dirty);
-extern void macdrv_window_set_shape_image(WineWindow *window, CGImageRef image);
+extern void macdrv_window_set_io_surface(WineWindow *window, IOSurfaceRef s, CGRect rect, CGRect dirty);
+extern void macdrv_window_shape_changed(WineWindow *window, bool has_shape);
 extern void macdrv_set_window_shape(WineWindow *window, const CGRect *rects, int count);
 extern void macdrv_set_window_alpha(WineWindow *window, CGFloat alpha);
 extern void macdrv_window_use_per_pixel_alpha(WineWindow *window, bool use_per_pixel_alpha);
@@ -516,7 +483,6 @@ extern void macdrv_set_view_backing_size(WineContentView *view, const int backin
 extern uint32_t macdrv_window_background_color(void);
 extern bool macdrv_send_keydown_to_input_source(int keyc, unsigned int flags, int repeat, void *update);
 extern void macdrv_clear_ime_text(void);
-extern bool macdrv_is_any_wine_window_visible(void);
 
 
 /* keyboard */

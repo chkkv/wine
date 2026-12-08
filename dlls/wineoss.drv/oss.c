@@ -1068,9 +1068,9 @@ static NTSTATUS oss_get_capture_buffer(void *args)
     if(devpos)
        *devpos = stream->written_frames;
     if(qpcpos){
-        LARGE_INTEGER stamp, freq;
-        NtQueryPerformanceCounter(&stamp, &freq);
-        *qpcpos = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+        LARGE_INTEGER stamp;
+        NtQueryPerformanceCounter(&stamp, NULL);
+        *qpcpos = stamp.QuadPart;
     }
 
     return oss_unlock_result(stream, &params->result, *frames ? S_OK : AUDCLNT_S_BUFFER_EMPTY);
@@ -1126,7 +1126,7 @@ static NTSTATUS oss_get_mix_format(void *args)
     struct get_mix_format_params *params = args;
     WAVEFORMATEXTENSIBLE *fmt = params->fmt;
     oss_audioinfo ai;
-    int formats, fd;
+    int formats, getfmts, fd;
 
     if(params->flow != eRender && params->flow != eCapture){
         params->result = E_UNEXPECTED;
@@ -1147,22 +1147,31 @@ static NTSTATUS oss_get_mix_format(void *args)
         params->result = E_FAIL;
         return STATUS_SUCCESS;
     }
+    /* ENGINEINFO only lists the formats of the engine itself (on FreeBSD,
+     * the virtual channel format); GETFMTS also lists those the driver
+     * converts from. */
+    if(ioctl(fd, SNDCTL_DSP_GETFMTS, &getfmts) < 0)
+        getfmts = 0;
     close(fd);
 
     if(params->flow == eRender)
-        formats = ai.oformats;
+        formats = ai.oformats | getfmts;
     else
-        formats = ai.iformats;
+        formats = ai.iformats | getfmts;
 
+    /* Windows always reports 32-bit float as the shared mode mix format, and
+     * some applications (e.g. Wwise) write float samples whatever format
+     * they initialized the stream with. */
     fmt->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+#ifdef AFMT_FLOAT
+    if(formats & AFMT_FLOAT){
+        fmt->Format.wBitsPerSample = 32;
+        fmt->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    }else
+#endif
     if(formats & AFMT_S16_LE){
         fmt->Format.wBitsPerSample = 16;
         fmt->SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
-#ifdef AFMT_FLOAT
-    }else if(formats & AFMT_FLOAT){
-        fmt->Format.wBitsPerSample = 32;
-        fmt->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-#endif
     }else if(formats & AFMT_U8){
         fmt->Format.wBitsPerSample = 8;
         fmt->SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
@@ -1344,9 +1353,9 @@ static NTSTATUS oss_get_position(void *args)
         *pos *= stream->fmt->nBlockAlign;
 
     if(qpctime){
-        LARGE_INTEGER stamp, freq;
-        NtQueryPerformanceCounter(&stamp, &freq);
-        *qpctime = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+        LARGE_INTEGER stamp;
+        NtQueryPerformanceCounter(&stamp, NULL);
+        *qpctime = stamp.QuadPart;
     }
 
     return oss_unlock_result(stream, &params->result, S_OK);

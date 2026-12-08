@@ -3033,7 +3033,7 @@ GpStatus WINGDIPAPI GdipDrawCurve3(GpGraphics *graphics, GpPen *pen,
 {
     TRACE("(%p, %p, %p, %d, %d, %d, %.2f)\n", graphics, pen, points, count, offset, numberOfSegments, tension);
 
-    if(offset >= count || numberOfSegments > count - offset - 1 || numberOfSegments <= 0){
+    if(offset < 0 || offset >= count || numberOfSegments > count - offset - 1 || numberOfSegments <= 0){
         return InvalidParameter;
     }
 
@@ -3050,7 +3050,7 @@ GpStatus WINGDIPAPI GdipDrawCurve3I(GpGraphics *graphics, GpPen *pen,
         return OutOfMemory;
     }
 
-    if(offset >= count || numberOfSegments > count - offset - 1 || numberOfSegments <= 0){
+    if(offset < 0 || offset >= count || numberOfSegments > count - offset - 1 || numberOfSegments <= 0){
         return InvalidParameter;
     }
 
@@ -3824,7 +3824,7 @@ end:
 static GpStatus SOFTWARE_GdipDrawThinPath(GpGraphics *graphics, GpPen *pen, GpPath *path)
 {
     GpStatus stat;
-    GpPath *flat_path, *anchor_path;
+    GpPath *flat_path, *anchor_path = NULL;
     GpRegion *anchor_region;
     GpMatrix* transform;
     GpRectF gp_bound_rect;
@@ -4648,20 +4648,51 @@ static void bitmap_scanline_span_fill(GpBitmap *dst_bitmap, const DWORD *src_row
     }
 }
 
+static inline DWORD premul_pixel_with_coverage(DWORD px, BYTE coverage, UINT shift)
+{
+    DWORD a = ((px >> 24) * (DWORD)coverage + (1u << (shift - 1))) >> shift,
+          b = ((px & 0xff) * a + 127) / 255, g = (((px >> 8) & 0xff) * a + 127) / 255,
+          r = (((px >> 16) & 0xff) * a + 127) / 255;
+    return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
+static inline void apply_coverage_premul(DWORD *pixels, const BYTE *coverage, INT n, UINT shift)
+{
+    INT i = 0;
+
+    for (i = 0; i <= n - 4; i+= 4)
+    {
+        pixels[i] = premul_pixel_with_coverage(pixels[i], coverage[i], shift);
+        pixels[i + 1] = premul_pixel_with_coverage(pixels[i + 1], coverage[i + 1], shift);
+        pixels[i + 2] = premul_pixel_with_coverage(pixels[i + 2], coverage[i + 2], shift);
+        pixels[i + 3] = premul_pixel_with_coverage(pixels[i + 3], coverage[i + 3], shift);
+    }
+
+    for (; i < n; i++)
+        pixels[i] = premul_pixel_with_coverage(pixels[i], coverage[i], shift);
+}
+
 static GpStatus SOFTWARE_GdipFillPathAntialiased(GpGraphics *graphics, GpBrush *brush, GpPath *path)
 {
-    INT ss_x = 8, ss_y = graphics->smoothing == SmoothingModeAntiAlias8x8 ? 8 : 4;
+    const INT ss_x = 8, ss_y = graphics->smoothing == SmoothingModeAntiAlias8x8 ? 8 : 4;
+    const UINT shift = (graphics->smoothing == SmoothingModeAntiAlias8x8) ? 6 : 5;
     struct region_element element = { RegionDataPath };
     struct span_list spans = { 0 };
+    const BOOL is_image = !!graphics->image;
     REAL offset, left, top, right, bottom;
     GpRectF bounds, device_bounds;
-    INT *coverage = NULL, *row, x, next;
-    DWORD *pixels = NULL;
+    BYTE *coverage, *buf = NULL;
+    DWORD *pixels;
     GpMatrix transform;
     GpStatus stat;
     RECT sample_rect;
     GpRect rect;
     size_t i;
+    INT hdc_level = 0;
+    /* Difference array to calculate final pixel coverage from the high resolution spans */
+    INT8 *diff;
+    HDC hdc = NULL, hdc_dib = NULL;
+    HBITMAP hbitmap = NULL;
 
     stat = gdi_transform_acquire(graphics);
     if (stat != Ok)
@@ -4695,13 +4726,67 @@ static GpStatus SOFTWARE_GdipFillPathAntialiased(GpGraphics *graphics, GpBrush *
     rect.Y = top;
     rect.Width = right - left;
     rect.Height = bottom - top;
-    SetRect(&sample_rect, rect.X * ss_x, rect.Y * ss_y, (rect.X + rect.Width) * ss_x, (rect.Y + rect.Height) * ss_y);
-    GdipSetMatrixElements(&transform, ss_x, 0.0, 0.0, ss_y, 0.0, 0.0);
+    SetRect(&sample_rect, 0, 0, rect.Width * ss_x, rect.Height * ss_y);
+    GdipSetMatrixElements(&transform, ss_x, 0.0, 0.0, ss_y, -rect.X * ss_x, -rect.Y * ss_y);
 
-    pixels = calloc(rect.Width * rect.Height, sizeof(*pixels));
-    coverage = calloc(rect.Width * rect.Height, sizeof(*coverage));
-    if (!pixels || !coverage)
+    if (!is_image)
+    {
+        BITMAPINFOHEADER bih = {0};
+
+        stat = gdi_dc_acquire(graphics, &hdc);
+        if (stat != Ok)
+            goto done;
+
+        hdc_level = SaveDC(hdc);
+        stat = update_clip_hrgn(graphics);
+        if (stat != Ok)
+        {
+            RestoreDC(hdc, hdc_level);
+            gdi_dc_release(graphics, hdc);
+            goto done;
+        }
+
+        ExtSelectClipRgn(hdc, graphics->clip_hrgn, RGN_COPY);
+
+        hdc_dib = CreateCompatibleDC(0);
+        bih.biSize = sizeof(BITMAPINFOHEADER);
+        bih.biWidth = rect.Width;
+        bih.biHeight = -rect.Height;
+        bih.biPlanes = 1;
+        bih.biBitCount = 32;
+        bih.biCompression = BI_RGB;
+        hbitmap = CreateDIBSection(hdc_dib, (BITMAPINFO *)&bih, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
+        if (!hbitmap || !pixels)
+        {
+            DeleteDC(hdc_dib);
+            RestoreDC(hdc, hdc_level);
+            gdi_dc_release(graphics, hdc);
+            goto done;
+        }
+
+        coverage = buf = calloc(rect.Width * rect.Height, sizeof(*coverage) + sizeof(*diff));
+        if (!buf)
+        {
+            DeleteObject(hbitmap);
+            DeleteDC(hdc_dib);
+            RestoreDC(hdc, hdc_level);
+            gdi_dc_release(graphics, hdc);
+        }
+        else
+            SelectObject(hdc_dib, hbitmap);
+    }
+    else
+    {
+        buf = calloc(rect.Width * rect.Height, sizeof(*pixels) + sizeof(*coverage) + sizeof(*diff));
+        pixels = (DWORD *)buf;
+        coverage = (BYTE *)(pixels + (rect.Width * rect.Height));
+    }
+    if (!buf)
+    {
         stat = OutOfMemory;
+        goto done;
+    }
+    diff = (INT8 *)(coverage + (rect.Width * rect.Height));
     if (stat == Ok)
         stat = GdipTransformPath(element.elementdata.path, &transform);
     if (stat == Ok)
@@ -4710,28 +4795,64 @@ static GpStatus SOFTWARE_GdipFillPathAntialiased(GpGraphics *graphics, GpBrush *
         stat = brush_fill_pixels(graphics, brush, pixels, &rect, rect.Width);
     if (stat == Ok)
     {
+        INT x, y, pfx_sum;
+
         for (i = 0; i < spans.length; i++)
         {
-            row = coverage + (spans.spans[i].y / ss_y - rect.Y) * rect.Width;
-            for (x = spans.spans[i].x[0]; x < spans.spans[i].x[1]; x = next)
+            INT span_x0 = spans.spans[i].x[0], span_x1 = spans.spans[i].x[1], pixel_x0, pixel_x1;
+            BYTE *coverage_row;
+
+            pixel_x0 = span_x0 / ss_x;
+            pixel_x1 = (span_x1 - 1) / ss_x;
+            coverage_row = coverage + spans.spans[i].y / ss_y * rect.Width;
+
+            if (pixel_x0 != pixel_x1)
             {
-                next = min((x / ss_x + 1) * ss_x, spans.spans[i].x[1]);
-                row[x / ss_x - rect.X] += next - x;
+                INT8 *diff_row = diff + spans.spans[i].y / ss_y * rect.Width;
+
+                /* Coverage for the left and right-most pixels */
+                coverage_row[pixel_x0] += (pixel_x0 + 1) * ss_x - span_x0;
+                coverage_row[pixel_x1] += span_x1 - pixel_x1 * ss_x;
+                /* Coverage for the remaining pixels between them */
+                diff_row[pixel_x0 + 1]++;
+                diff_row[pixel_x1]--;
             }
+            else
+                coverage_row[pixel_x0] += span_x1 - span_x0;
         }
 
-        for (i = 0; i < rect.Width * rect.Height; i++)
-            pixels[i] = (pixels[i] & 0xffffff) |
-                (((pixels[i] >> 24) * coverage[i] + ss_x * ss_y / 2) / (ss_x * ss_y) << 24);
+        for (y = 0; y < rect.Height; y++)
+        {
+            pfx_sum = 0;
+            for (x = 0; x < rect.Width; x++)
+            {
+                size_t j = y * rect.Width + x;
 
-        stat = alpha_blend_pixels(graphics, rect.X, rect.Y, (BYTE *)pixels, rect.Width, rect.Height,
-            rect.Width * 4, PixelFormat32bppARGB);
+                /* The prefix sum represents how many supersampled scanlines cover each original pixel */
+                pfx_sum += diff[j];
+                coverage[j] += pfx_sum * ss_x;
+            }
+            apply_coverage_premul(pixels + (size_t)y * rect.Width, coverage + (size_t)y * rect.Width, rect.Width,
+                                  shift);
+        }
+
+        if (is_image)
+            stat = alpha_blend_pixels(graphics, rect.X, rect.Y, (BYTE *)pixels, rect.Width, rect.Height, rect.Width * 4,
+                                      PixelFormat32bppPARGB);
+        else
+            gdi_alpha_blend(graphics, rect.X, rect.Y, rect.Width, rect.Height, hdc_dib, 0, 0, rect.Width, rect.Height);
+    }
+    if (!is_image)
+    {
+        DeleteObject(hbitmap);
+        DeleteDC(hdc_dib);
+        RestoreDC(hdc, hdc_level);
+        gdi_dc_release(graphics, hdc);
     }
 
 done:
+    free(buf);
     free(spans.spans);
-    free(coverage);
-    free(pixels);
     GdipDeletePath(element.elementdata.path);
     gdi_transform_release(graphics);
 
@@ -6245,6 +6366,17 @@ GpStatus WINGDIPAPI GdipMeasureCharacterRanges(GpGraphics* graphics,
     if (regionCount < stringFormat->range_count)
         return InvalidParameter;
 
+    /* nothing is laid out in a layout rectangle with a negative width */
+    if (layoutRect->Width < 0.0f)
+        return Ok;
+
+    if (layoutRect->Height < 0.0f && !(stringFormat->attr & StringFormatFlagsNoClip))
+    {
+        for (i = 0; i < stringFormat->range_count; i++)
+            GdipSetEmpty(regions[i]);
+        return Ok;
+    }
+
     if(!has_gdi_dc(graphics))
     {
         hdc = temp_hdc = CreateCompatibleDC(0);
@@ -6676,6 +6808,11 @@ GpStatus WINGDIPAPI GdipDrawString(GpGraphics *graphics, GDIPCONST WCHAR *string
     if(graphics->busy)
         return ObjectBusy;
 
+    /* a layout rectangle with a negative size clips the string away */
+    if ((!format || !(format->attr & StringFormatFlagsNoClip)) && rect->Width && rect->Height &&
+        (rect->Width < 0.0f || rect->Height < 0.0f))
+        return Ok;
+
     if(has_gdi_dc(graphics))
     {
         status = gdi_dc_acquire(graphics, &hdc);
@@ -6746,7 +6883,7 @@ GpStatus WINGDIPAPI GdipDrawString(GpGraphics *graphics, GDIPCONST WCHAR *string
         if (scaled_rect.Height >= 0.5)
         {
             scaled_rect.Height -= margin_x * 2.0 * rel_height;
-            if (scaled_rect.Width < 0.5) /* doesn't fit */
+            if (scaled_rect.Height < 0.5) /* doesn't fit */
                 goto end;
         }
     }
@@ -8611,6 +8748,9 @@ GpStatus WINGDIPAPI GdipIsVisibleClipEmpty(GpGraphics *graphics, BOOL *res)
     GpRegion* rgn;
 
     TRACE("(%p, %p)\n", graphics, res);
+
+    if(!graphics || !res)
+        return InvalidParameter;
 
     if((stat = GdipCreateRegion(&rgn)) != Ok)
         return stat;

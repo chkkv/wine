@@ -1306,7 +1306,7 @@ struct var_axis_record
 
 static const void *table_read_ensure(const struct dwrite_fonttable *table, unsigned int offset, unsigned int size)
 {
-    if (size > table->size || offset > table->size - size)
+    if (!size || size > table->size || offset > table->size - size)
         return NULL;
 
     return table->data + offset;
@@ -1844,8 +1844,8 @@ void dwrite_cmap_init(struct dwrite_cmap *cmap, IDWriteFontFile *file, unsigned 
         { 0, 1 },
         { 0, 0 },
     };
+    unsigned int length, offset, array_offset, format, count, i, num_records;
     const struct cmap_encoding_record *records, *found_record = NULL;
-    unsigned int length, offset, format, count, f, i, num_records;
     struct file_stream_desc stream_desc;
     struct dwrite_fonttable table;
     const UINT16 *pair = NULL;
@@ -1901,23 +1901,44 @@ void dwrite_cmap_init(struct dwrite_cmap *cmap, IDWriteFontFile *file, unsigned 
         case 4:
             length = table_read_be_word(&table, offset + 2);
             cmap->u.format4.seg_count = count = table_read_be_word(&table, offset + 6) / 2;
-            cmap->u.format4.ends = table_read_ensure(&table, offset + 14, count * 2);
+
+            /* The glyph id array section is optional, so make sure that fixed part of
+               the data is accessible, leaving glyph data as a remainder. */
+
+            array_offset = 16 + 8 * count;
+            if (!table_read_ensure(&table, offset, array_offset))
+                break;
+            if (!table_read_ensure(&table, offset, length))
+                break;
+
+            cmap->u.format4.ends = (const UINT16 *)(table.data + offset + 14);
             cmap->u.format4.starts = cmap->u.format4.ends + count + 1;
             cmap->u.format4.id_delta = cmap->u.format4.starts + count;
             cmap->u.format4.id_range_offset = cmap->u.format4.id_delta + count;
-            cmap->u.format4.glyph_id_array = cmap->data = cmap->u.format4.id_range_offset + count;
-            cmap->u.format4.glyph_id_array_len = (length - 16 - 8 * count) / 2;
+
+            if (length > array_offset)
+            {
+                cmap->u.format4.glyph_id_array_len = (length - array_offset) / 2;
+                cmap->u.format4.glyph_id_array = table_read_ensure(&table, offset + array_offset, length - array_offset);
+            }
+            cmap->data = cmap;
+
             cmap->get_glyph = opentype_cmap_format4_get_glyph;
             cmap->get_ranges = opentype_cmap_format4_get_ranges;
             break;
         case 6:
+            cmap->u.format6_10.first = table_read_be_word(&table, offset + 6);
+            count = table_read_be_word(&table, offset + 8);
+            cmap->u.format6_10.last = cmap->u.format6_10.first + count - 1;
+            cmap->data = table_read_ensure(&table, offset + 10, count * 2);
+            cmap->get_glyph = opentype_cmap_format6_10_get_glyph;
+            cmap->get_ranges = opentype_cmap_format6_10_get_ranges;
+            break;
         case 10:
-            /* Format 10 uses 4 byte fields. */
-            f = format == 6 ? 1 : 2;
-            cmap->u.format6_10.first = table_read_be_word(&table, offset + f * 6);
-            count = table_read_be_word(&table, offset + f * 8);
-            cmap->u.format6_10.last = cmap->u.format6_10.first + count;
-            cmap->data = table_read_ensure(&table, offset + f * 10, count * 2);
+            cmap->u.format6_10.first = table_read_be_dword(&table, offset + 12);
+            count = table_read_be_dword(&table, offset + 16);
+            cmap->u.format6_10.last = cmap->u.format6_10.first + count - 1;
+            cmap->data = table_read_ensure(&table, offset + 20, count * 2);
             cmap->get_glyph = opentype_cmap_format6_10_get_glyph;
             cmap->get_ranges = opentype_cmap_format6_10_get_ranges;
             break;
@@ -2392,9 +2413,6 @@ static BOOL opentype_decode_namerecord(const struct dwrite_fonttable *table, uns
     offset = GET_BE_WORD(record->offset);
     encoding = GET_BE_WORD(record->encodingID);
 
-    if (!(name = table_read_ensure(table, string_offset + offset, length)))
-        return FALSE;
-
     if (lang_id < 0x8000)
     {
         WCHAR locale[LOCALE_NAME_MAX_LENGTH];
@@ -2406,6 +2424,9 @@ static BOOL opentype_decode_namerecord(const struct dwrite_fonttable *table, uns
 
         if (length)
         {
+            if (!(name = table_read_ensure(table, string_offset + offset, length)))
+                return FALSE;
+
             if (codepage)
             {
                 DWORD len = MultiByteToWideChar(codepage, 0, name, length, NULL, 0);
@@ -2669,7 +2690,6 @@ HRESULT opentype_get_font_familyname(const struct file_stream_desc *stream_desc,
     BOOL try_wws_name;
     HRESULT hr;
 
-    opentype_get_font_table(stream_desc, MS_OS2_TAG, &os2);
     opentype_get_font_table(stream_desc, MS_NAME_TAG, &name);
 
     *names = NULL;
@@ -2731,6 +2751,8 @@ HRESULT opentype_get_font_facename(struct file_stream_desc *stream_desc, WCHAR *
         hr = opentype_get_font_strings_from_id(&name, OPENTYPE_STRING_TYPOGRAPHIC_SUBFAMILY_NAME, names);
     if (FAILED(hr))
         hr = opentype_get_font_strings_from_id(&name, OPENTYPE_STRING_SUBFAMILY_NAME, names);
+    if (FAILED(hr))
+        hr = opentype_get_font_strings_from_id(&name, OPENTYPE_STRING_FAMILY_NAME, names);
 
     /* User locale is preferred, with fallback to en-us. */
     *lfname = 0;
@@ -5448,8 +5470,10 @@ static BOOL opentype_layout_context_apply_lookup(struct scriptshaping_context *c
 
     for (i = 0; i < lookup_count; ++i)
     {
-        unsigned int idx = GET_BE_WORD(lookup_records[i]);
-        unsigned int orig_len, lookup_index, next;
+        unsigned int idx, orig_len, lookup_index, next;
+
+        idx = GET_BE_WORD(lookup_records[2*i]);
+        lookup_index = GET_BE_WORD(lookup_records[2*i+1]);
 
         if (idx >= count)
             continue;
@@ -5457,8 +5481,6 @@ static BOOL opentype_layout_context_apply_lookup(struct scriptshaping_context *c
         context->cur = match_positions[idx];
 
         orig_len = context->glyph_count;
-
-        lookup_index = GET_BE_WORD(lookup_records[i+1]);
 
         --context->nesting_level_left;
         context->u.buffer.apply_context_lookup(context, lookup_index);
@@ -6721,22 +6743,27 @@ static void opentype_font_var_add_static_axis(struct dwrite_var_axis **axis, uns
     entry->attributes = 0;
 }
 
+float opentype_get_width_axis_value(DWRITE_FONT_STRETCH stretch)
+{
+    static const float values[] =
+    {
+        [DWRITE_FONT_STRETCH_ULTRA_CONDENSED] = 50.0f,
+        [DWRITE_FONT_STRETCH_EXTRA_CONDENSED] = 62.5f,
+        [DWRITE_FONT_STRETCH_CONDENSED] = 75.0f,
+        [DWRITE_FONT_STRETCH_SEMI_CONDENSED] = 87.5f,
+        [DWRITE_FONT_STRETCH_NORMAL] = 100.0f,
+        [DWRITE_FONT_STRETCH_SEMI_EXPANDED] = 112.5f,
+        [DWRITE_FONT_STRETCH_EXPANDED] = 125.0f,
+        [DWRITE_FONT_STRETCH_EXTRA_EXPANDED] = 150.0f,
+        [DWRITE_FONT_STRETCH_ULTRA_EXPANDED] = 200.0f,
+    };
+
+    return values[stretch];
+}
+
 HRESULT opentype_get_font_var_axis(const struct file_stream_desc *stream_desc, struct dwrite_var_axis **axis,
         unsigned int *axis_count)
 {
-    static const float width_axis_values[] =
-    {
-        0.0f, /* DWRITE_FONT_STRETCH_UNDEFINED */
-        50.0f, /* DWRITE_FONT_STRETCH_ULTRA_CONDENSED */
-        62.5f, /* DWRITE_FONT_STRETCH_EXTRA_CONDENSED */
-        75.0f, /* DWRITE_FONT_STRETCH_CONDENSED */
-        87.5f, /* DWRITE_FONT_STRETCH_SEMI_CONDENSED */
-        100.0f, /* DWRITE_FONT_STRETCH_NORMAL */
-        112.5f, /* DWRITE_FONT_STRETCH_SEMI_EXPANDED */
-        125.0f, /* DWRITE_FONT_STRETCH_EXPANDED */
-        150.0f, /* DWRITE_FONT_STRETCH_EXTRA_EXPANDED */
-        200.0f, /* DWRITE_FONT_STRETCH_ULTRA_EXPANDED */
-    };
     BOOL has_wght = FALSE, has_wdth = FALSE, has_slnt = FALSE, has_ital = FALSE;
     const struct var_axis_record *records;
     const struct fvar_header *header;
@@ -6775,7 +6802,7 @@ HRESULT opentype_get_font_var_axis(const struct file_stream_desc *stream_desc, s
         (*axis)[i].default_value = GET_BE_FIXED(records[i].default_value);
         (*axis)[i].min_value = GET_BE_FIXED(records[i].min_value);
         (*axis)[i].max_value = GET_BE_FIXED(records[i].max_value);
-        if (GET_BE_WORD(records[i].flags & 0x1))
+        if (GET_BE_WORD(records[i].flags) & 0x1)
             (*axis)[i].attributes |= DWRITE_FONT_AXIS_ATTRIBUTES_HIDDEN;
         /* FIXME: set DWRITE_FONT_AXIS_ATTRIBUTES_VARIABLE */
 
@@ -6792,7 +6819,7 @@ HRESULT opentype_get_font_var_axis(const struct file_stream_desc *stream_desc, s
         if (!has_ital) opentype_font_var_add_static_axis(axis, &count, DWRITE_FONT_AXIS_TAG_ITALIC,
                 props.style == DWRITE_FONT_STYLE_ITALIC ? 1.0f : 0.0f);
         if (!has_wdth) opentype_font_var_add_static_axis(axis, &count, DWRITE_FONT_AXIS_TAG_WIDTH,
-                width_axis_values[props.stretch]);
+                opentype_get_width_axis_value(props.stretch));
         if (!has_slnt) opentype_font_var_add_static_axis(axis, &count, DWRITE_FONT_AXIS_TAG_SLANT, props.slant_angle);
     }
 

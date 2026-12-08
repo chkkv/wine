@@ -613,10 +613,49 @@ static struct d2d_transform_node * d2d_transform_graph_get_node(const struct d2d
     return NULL;
 }
 
+static HRESULT d2d_effect_render_info_create(struct d2d_render_info **obj);
+
+static HRESULT d2d_effect_transform_graph_node_set_render_info(struct d2d_transform_node *node)
+{
+    ID2D1DrawTransform *draw_transform;
+    IUnknown *object = NULL;
+    HRESULT hr = S_OK;
+
+    if (SUCCEEDED(ID2D1TransformNode_QueryInterface(node->object, &IID_ID2D1DrawTransform,
+            (void **)&draw_transform)))
+    {
+        if (SUCCEEDED(hr = d2d_effect_render_info_create(&node->render_info)))
+        {
+            hr = ID2D1DrawTransform_SetDrawInfo(draw_transform, &node->render_info->ID2D1DrawInfo_iface);
+            if (FAILED(hr))
+                WARN("Failed to set draw info, hr %#lx.\n", hr);
+        }
+        ID2D1DrawTransform_Release(draw_transform);
+    }
+    else if (SUCCEEDED(ID2D1TransformNode_QueryInterface(node->object, &IID_ID2D1SourceTransform,
+            (void **)&object)))
+    {
+        FIXME("Source transform nodes are not supported.\n");
+        hr = E_NOTIMPL;
+    }
+    else if (SUCCEEDED(ID2D1TransformNode_QueryInterface(node->object, &IID_ID2D1ComputeTransform,
+            (void **)&object)))
+    {
+        FIXME("Compute transform nodes are not supported.\n");
+        hr = E_NOTIMPL;
+    }
+
+    if (object)
+        IUnknown_Release(object);
+
+    return hr;
+}
+
 static HRESULT d2d_transform_graph_add_node(struct d2d_transform_graph *graph,
         ID2D1TransformNode *object)
 {
     struct d2d_transform_node *node;
+    HRESULT hr;
 
     if (!(node = calloc(1, sizeof(*node))))
         return E_OUTOFMEMORY;
@@ -629,9 +668,18 @@ static HRESULT d2d_transform_graph_add_node(struct d2d_transform_graph *graph,
 
     node->object = object;
     ID2D1TransformNode_AddRef(node->object);
-    list_add_tail(&graph->nodes, &node->entry);
+    if (SUCCEEDED(hr = d2d_effect_transform_graph_node_set_render_info(node)))
+    {
+        list_add_tail(&graph->nodes, &node->entry);
+    }
+    else
+    {
+        ID2D1TransformNode_Release(node->object);
+        free(node->inputs);
+        free(node);
+    }
 
-    return S_OK;
+    return hr;
 }
 
 static void d2d_transform_node_disconnect(struct d2d_transform_node *node)
@@ -1918,6 +1966,79 @@ static HRESULT __stdcall color_management_factory(IUnknown **effect)
     return d2d_effect_create_impl(effect, &properties, sizeof(properties));
 }
 
+static const WCHAR atlas_description[] =
+L"<?xml version='1.0'?>                                         \
+  <Effect>                                                      \
+    <Property name='DisplayName' type='string' value='Atlas'/>  \
+    <Property name='Author'      type='string' value='The Wine Project'/> \
+    <Property name='Category'    type='string' value='Stub'/>   \
+    <Property name='Description' type='string' value='Atlas'/>  \
+    <Inputs>                                                    \
+      <Input name='Source'/>                                    \
+    </Inputs>                                                   \
+    <Property name='InputRect' type='vector4' />                \
+    <Property name='InputPaddingRect' type='vector4' />         \
+  </Effect>";
+
+struct atlas_properties
+{
+    D2D1_VECTOR_4F input_rect;
+    D2D1_VECTOR_4F input_padding_rect;
+};
+
+EFFECT_PROPERTY_RW(atlas, input_rect, VECTOR4)
+EFFECT_PROPERTY_RW(atlas, input_padding_rect, VECTOR4)
+
+static const D2D1_PROPERTY_BINDING atlas_bindings[] =
+{
+    { L"InputRect", BINDING_RW(atlas, input_rect) },
+    { L"InputPaddingRect", BINDING_RW(atlas, input_padding_rect) },
+};
+
+static HRESULT __stdcall atlas_factory(IUnknown **effect)
+{
+    static const struct atlas_properties properties =
+    {
+        .input_rect = { 0.0f, 0.0f, INFINITY, INFINITY },
+        .input_padding_rect = { 0.0f, 0.0f, INFINITY, INFINITY },
+    };
+    return d2d_effect_create_impl(effect, &properties, sizeof(properties));
+}
+
+static const WCHAR tile_description[] =
+L"<?xml version='1.0'?>                                         \
+  <Effect>                                                      \
+    <Property name='DisplayName' type='string' value='Tile'/>   \
+    <Property name='Author'      type='string' value='The Wine Project'/> \
+    <Property name='Category'    type='string' value='Stub'/>   \
+    <Property name='Description' type='string' value='Tile'/>   \
+    <Inputs>                                                    \
+      <Input name='Source'/>                                    \
+    </Inputs>                                                   \
+    <Property name='Rect' type='vector4' />                     \
+  </Effect>";
+
+struct tile_properties
+{
+    D2D1_VECTOR_4F rect;
+};
+
+EFFECT_PROPERTY_RW(tile, rect, VECTOR4)
+
+static const D2D1_PROPERTY_BINDING tile_bindings[] =
+{
+    { L"Rect", BINDING_RW(tile, rect) },
+};
+
+static HRESULT __stdcall tile_factory(IUnknown **effect)
+{
+    static const struct tile_properties properties =
+    {
+        .rect = { 0.0f, 0.0f, 100.0f, 100.0f },
+    };
+    return d2d_effect_create_impl(effect, &properties, sizeof(properties));
+}
+
 void d2d_effects_init_builtins(struct d2d_factory *factory)
 {
     static const struct builtin_description
@@ -1952,6 +2073,8 @@ void d2d_effects_init_builtins(struct d2d_factory *factory)
         { &CLSID_D2D1Premultiply, X(premultiply) },
         { &CLSID_D2D13DTransform, X2(_3d_transform) },
         { &CLSID_D2D1ColorManagement, X2(color_management) },
+        { &CLSID_D2D1Atlas, X2(atlas) },
+        { &CLSID_D2D1Tile, X2(tile) },
 #undef X2
 #undef X
     };
@@ -2283,7 +2406,6 @@ static HRESULT d2d_effect_property_get_value(const struct d2d_effect_properties 
     switch (prop->type)
     {
         case D2D1_PROPERTY_TYPE_BLOB:
-            memset(value, 0, size);
             break;
         case D2D1_PROPERTY_TYPE_STRING:
             return d2d_effect_return_string(prop->data.ptr, (WCHAR *)value, size / sizeof(WCHAR));
@@ -2592,14 +2714,17 @@ static HRESULT STDMETHODCALLTYPE d2d_effect_context_CreateVertexBuffer(ID2D1Effe
     if (id && d2d_device_get_indexed_object(&context->vertex_buffers, id, (IUnknown **)buffer))
         return S_OK;
 
-    if (SUCCEEDED(hr = d2d_vertex_buffer_create(buffer)))
-    {
-        if (id)
-            hr = d2d_device_add_indexed_object(&context->vertex_buffers, id, (IUnknown *)*buffer);
-    }
+    if (FAILED(hr = d2d_vertex_buffer_create(buffer)))
+        return hr;
+
+    if (id)
+        hr = d2d_device_add_indexed_object(&context->vertex_buffers, id, (IUnknown *)*buffer);
 
     if (FAILED(hr))
+    {
+        ID2D1VertexBuffer_Release(*buffer);
         *buffer = NULL;
+    }
 
     return hr;
 }
@@ -3176,10 +3301,8 @@ static UINT32 STDMETHODCALLTYPE d2d_effect_properties_GetPropertyNameLength(ID2D
 
     TRACE("iface %p, index %u.\n", iface, index);
 
-    if (!(prop = d2d_effect_properties_get_property_by_index(properties, index)))
-        return D2DERR_INVALID_PROPERTY;
-
-    return wcslen(prop->name);
+    prop = d2d_effect_properties_get_property_by_index(properties, index);
+    return prop ? wcslen(prop->name) : 0;
 }
 
 static D2D1_PROPERTY_TYPE STDMETHODCALLTYPE d2d_effect_properties_GetType(ID2D1Properties *iface,
@@ -3476,64 +3599,6 @@ static HRESULT d2d_effect_render_info_create(struct d2d_render_info **obj)
     return S_OK;
 }
 
-static bool d2d_transform_node_needs_render_info(const struct d2d_transform_node *node)
-{
-    static const GUID *iids[] =
-    {
-        &IID_ID2D1SourceTransform,
-        &IID_ID2D1ComputeTransform,
-        &IID_ID2D1DrawTransform,
-    };
-    unsigned int i;
-    IUnknown *obj;
-
-    for (i = 0; i < ARRAY_SIZE(iids); ++i)
-    {
-        if (SUCCEEDED(ID2D1TransformNode_QueryInterface(node->object, iids[i], (void **)&obj)))
-        {
-            IUnknown_Release(obj);
-            return true;
-        }
-    }
-
-    return false;
-}
-
-static HRESULT d2d_effect_transform_graph_initialize_nodes(struct d2d_transform_graph *graph)
-{
-    ID2D1DrawTransform *draw_transform;
-    struct d2d_transform_node *node;
-    HRESULT hr;
-
-    LIST_FOR_EACH_ENTRY(node, &graph->nodes, struct d2d_transform_node, entry)
-    {
-        if (d2d_transform_node_needs_render_info(node))
-        {
-            if (FAILED(hr = d2d_effect_render_info_create(&node->render_info)))
-                return hr;
-        }
-
-        if (SUCCEEDED(ID2D1TransformNode_QueryInterface(node->object, &IID_ID2D1DrawTransform,
-                (void **)&draw_transform)))
-        {
-            hr = ID2D1DrawTransform_SetDrawInfo(draw_transform, &node->render_info->ID2D1DrawInfo_iface);
-            ID2D1DrawTransform_Release(draw_transform);
-            if (FAILED(hr))
-            {
-                WARN("Failed to set draw info, hr %#lx.\n", hr);
-                return hr;
-            }
-        }
-        else
-        {
-            FIXME("Unsupported node %p.\n", node);
-            return E_NOTIMPL;
-        }
-    }
-
-    return S_OK;
-}
-
 HRESULT d2d_effect_create(struct d2d_device_context *context, const CLSID *effect_id,
         ID2D1Effect **effect)
 {
@@ -3579,7 +3644,7 @@ HRESULT d2d_effect_create(struct d2d_device_context *context, const CLSID *effec
 
     if (FAILED(hr = d2d_transform_graph_create(input_count, &object->graph)))
     {
-        ID2D1EffectContext_Release(&effect_context->ID2D1EffectContext_iface);
+        ID2D1Effect_Release(&object->ID2D1Effect_iface);
         return hr;
     }
 
@@ -3594,13 +3659,6 @@ HRESULT d2d_effect_create(struct d2d_device_context *context, const CLSID *effec
             &object->graph->ID2D1TransformGraph_iface)))
     {
         WARN("Failed to initialize effect, hr %#lx.\n", hr);
-        ID2D1Effect_Release(&object->ID2D1Effect_iface);
-        return hr;
-    }
-
-    if (FAILED(hr = d2d_effect_transform_graph_initialize_nodes(object->graph)))
-    {
-        WARN("Failed to initialize graph nodes, hr %#lx.\n", hr);
         ID2D1Effect_Release(&object->ID2D1Effect_iface);
         return hr;
     }

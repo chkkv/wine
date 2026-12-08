@@ -1468,7 +1468,7 @@ GpStatus WINGDIPAPI GdipCreateBitmapFromFile(GDIPCONST WCHAR* filename,
     stat = GdipCreateStreamOnFile(filename, GENERIC_READ, &stream);
 
     if(stat != Ok)
-        return stat;
+        return InvalidParameter;
 
     stat = GdipCreateBitmapFromStream(stream, bitmap);
 
@@ -3007,7 +3007,7 @@ GpStatus WINGDIPAPI GdipLoadImageFromFile(GDIPCONST WCHAR* filename,
     stat = GdipCreateStreamOnFile(filename, GENERIC_READ, &stream);
 
     if (stat != Ok)
-        return stat;
+        return OutOfMemory;
 
     stat = GdipLoadImageFromStream(stream, image);
 
@@ -5479,12 +5479,26 @@ GpStatus WINGDIPAPI GdipGetImageEncoders(UINT numEncoders, UINT size, ImageCodec
     return Ok;
 }
 
+GpStatus WINGDIPAPI GdipGetEncoderParameterList(GpImage *image, const CLSID *encoder, UINT size,
+        EncoderParameters *params)
+{
+    FIXME("(%p, %s, %u, %p): stub\n", image, debugstr_guid(encoder), size, params);
+
+    if (!image || !encoder)
+        return InvalidParameter;
+
+    return NotImplemented;
+}
+
 GpStatus WINGDIPAPI GdipGetEncoderParameterListSize(GpImage *image,
     GDIPCONST CLSID* clsidEncoder, UINT *size)
 {
     static int calls;
 
     TRACE("(%p,%s,%p)\n", image, debugstr_guid(clsidEncoder), size);
+
+    if(!image || !clsidEncoder || !size)
+        return InvalidParameter;
 
     if(!(calls++))
         FIXME("not implemented\n");
