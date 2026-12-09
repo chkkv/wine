@@ -126,6 +126,7 @@ if [ ! -x "$WINE_TOOLS_DIR/tools/winebuild/winebuild" ] || \
             --without-vulkan \
             --prefix="$WINE_TOOLS_DIR/install"
         make -C tools -j "$JOBS"
+        make -C tools/wine -j "$JOBS"
         make -C tools/winebuild -j "$JOBS"
         make -C tools/winegcc -j "$JOBS"
         make -C tools/widl -j "$JOBS"
