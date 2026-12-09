@@ -28,6 +28,20 @@
 
 #import "cocoa_window.h"
 
+typedef uint32_t macdrv_ca_context_id;
+
+@interface CAContext : NSObject
++ (id)contextWithCGSConnection:(uint32_t)connection options:(NSDictionary *)options;
+@property(readonly) macdrv_ca_context_id contextId;
+- (void)setLayer:(CALayer *)layer;
+@end
+
+@interface CALayerHost : CALayer
+- (void)setContextId:(macdrv_ca_context_id)contextId;
+@end
+
+extern uint32_t CGSMainConnectionID(void);
+
 #include "macdrv_cocoa.h"
 #import "cocoa_app.h"
 #import "cocoa_event.h"
@@ -389,6 +403,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     - (void) wine_setBackingSize:(const int*)newBackingSize;
 
     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
+    - (void) addRemoteLayerWithContextId:(macdrv_ca_context_id)contextId frame:(CGRect)frame;
 
 @end
 
@@ -478,6 +493,14 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
 
 @implementation WineContentView
+
+    - (void) addRemoteLayerWithContextId:(macdrv_ca_context_id)contextId frame:(CGRect)frame
+    {
+        CALayerHost* host = [CALayerHost layer];
+        [host setContextId:contextId];
+        host.frame = frame;
+        [self.layer addSublayer:host];
+    }
 
 @synthesize everHadGLContext = _everHadGLContext;
 

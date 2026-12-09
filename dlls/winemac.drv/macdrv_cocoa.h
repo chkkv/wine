@@ -594,5 +594,6 @@ extern CGRect ime_composition_rect;
 extern void macdrv_clear_ime_text(void);
 
 extern void macdrv_edit_menu_command(unsigned int command);
+extern void macdrv_add_remote_layer(void *window, uint32_t context_id, CGRect frame);
 
 #endif  /* __WINE_MACDRV_COCOA_H */
