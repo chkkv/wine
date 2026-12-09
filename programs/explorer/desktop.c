@@ -787,6 +787,199 @@ static DWORD WINAPI display_settings_restorer_thread( void *param )
     return 0;
 }
 
+/* desktop layer registry: begin (extracted verbatim by the standalone self-test) */
+/* -------------------------------------------------------------------------
+ * Virtual desktop child layer bookkeeping
+ *
+ * Kept as the explorer-side mirror of the wineserver layer registry
+ * (set_desktop_layer / get_desktop_layer).  The current integration routes
+ * layer updates through a winemac driver event and updates the CALayerHost
+ * tree inside the winemac unixlib, so this list is intentionally not wired to
+ * a window message or driver call yet.  The entry points are non-static so
+ * that an eventual WM_WINE_DESKTOP_LAYER_UPDATE branch (or an out-of-tree
+ * harness) can use them without triggering unused-function warnings.
+ *
+ * For a future message path: wparam carries context_id in the low 32 bits and
+ * the DESKTOP_LAYER_FLAG_* value in the high 32 bits, lparam carries the child
+ * HWND, and rect/z_order must be fetched with the get_desktop_layer request
+ * before calling desktop_layer_update().
+ *
+ * rect is in virtual-desktop client coordinates (Win32, top-left origin).
+ * Layers are ordered by ascending z_order, so a larger z_order is on top.
+ * Re-registering the same child updates its entry; context_id == 0 or the
+ * DESKTOP_LAYER_FLAG_REMOVE flag removes it.
+ * ------------------------------------------------------------------------- */
+
+struct desktop_layer
+{
+    HWND child;
+    UINT context_id;
+    RECT rect;
+    UINT z_order;
+    BOOL visible;
+    UINT seq;  /* insertion order, keeps equal z_order values stable */
+};
+
+static struct desktop_layer *desktop_layers;
+static unsigned int desktop_layer_count;
+static unsigned int desktop_layer_capacity;
+static UINT desktop_layer_seq;
+
+static struct desktop_layer *desktop_layer_find( HWND child )
+{
+    unsigned int i;
+
+    for (i = 0; i < desktop_layer_count; i++)
+        if (desktop_layers[i].child == child) return &desktop_layers[i];
+    return NULL;
+}
+
+static BOOL desktop_layer_reserve( unsigned int count )
+{
+    struct desktop_layer *layers;
+    unsigned int capacity = desktop_layer_capacity ? desktop_layer_capacity : 8;
+
+    if (count <= desktop_layer_capacity) return TRUE;
+    while (capacity < count) capacity *= 2;
+
+    if (!(layers = realloc( desktop_layers, capacity * sizeof(*layers) )))
+    {
+        ERR( "out of memory growing desktop layer list to %u entries\n", capacity );
+        return FALSE;
+    }
+
+    desktop_layers = layers;
+    desktop_layer_capacity = capacity;
+    return TRUE;
+}
+
+/* stable insertion sort by z_order, then by registration order */
+static void desktop_layer_sort( void )
+{
+    unsigned int i, j;
+
+    for (i = 1; i < desktop_layer_count; i++)
+    {
+        struct desktop_layer layer = desktop_layers[i];
+
+        for (j = i; j > 0; j--)
+        {
+            struct desktop_layer *prev = &desktop_layers[j - 1];
+
+            if (prev->z_order < layer.z_order ||
+                (prev->z_order == layer.z_order && prev->seq <= layer.seq))
+                break;
+            desktop_layers[j] = *prev;
+        }
+        desktop_layers[j] = layer;
+    }
+}
+
+static void desktop_layer_dump( const char *reason )
+{
+    unsigned int i;
+
+    TRACE( "desktop layer list (%s): %u entr%s\n", reason, desktop_layer_count,
+           desktop_layer_count == 1 ? "y" : "ies" );
+
+    for (i = 0; i < desktop_layer_count; i++)
+    {
+        const struct desktop_layer *layer = &desktop_layers[i];
+
+        TRACE( "  [%u] child %p context %u rect %s z %u visible %u\n", i, layer->child,
+               layer->context_id, wine_dbgstr_rect( &layer->rect ), layer->z_order,
+               layer->visible );
+    }
+}
+
+void desktop_layer_remove( HWND child )
+{
+    struct desktop_layer *layer;
+    unsigned int i;
+
+    if (!(layer = desktop_layer_find( child )))
+    {
+        TRACE( "desktop layer remove: no layer registered for child %p\n", child );
+        return;
+    }
+
+    TRACE( "desktop layer remove: child %p context %u\n", child, layer->context_id );
+
+    for (i = layer - desktop_layers; i + 1 < desktop_layer_count; i++)
+        desktop_layers[i] = desktop_layers[i + 1];
+    desktop_layer_count--;
+
+    desktop_layer_dump( "remove" );
+}
+
+/* add or update a child layer; context_id 0 or DESKTOP_LAYER_FLAG_REMOVE removes it */
+void desktop_layer_update( HWND child, UINT context_id, const RECT *rect, UINT z_order, UINT flags )
+{
+    struct desktop_layer *layer;
+
+    if (!child)
+    {
+        WARN( "ignoring desktop layer update without a child window\n" );
+        return;
+    }
+
+    if (!context_id || (flags & DESKTOP_LAYER_FLAG_REMOVE))
+    {
+        desktop_layer_remove( child );
+        return;
+    }
+
+    if (!rect)
+    {
+        WARN( "ignoring desktop layer update for child %p without a rectangle\n", child );
+        return;
+    }
+
+    if ((layer = desktop_layer_find( child )))
+    {
+        TRACE( "desktop layer update: child %p context %u -> %u rect %s -> %s z %u -> %u flags %#x\n",
+               child, layer->context_id, context_id, wine_dbgstr_rect( &layer->rect ),
+               wine_dbgstr_rect( rect ), layer->z_order, z_order, flags );
+        layer->context_id = context_id;
+        layer->rect = *rect;
+        layer->z_order = z_order;
+        layer->visible = !!(flags & DESKTOP_LAYER_FLAG_VISIBLE);
+    }
+    else
+    {
+        if (!desktop_layer_reserve( desktop_layer_count + 1 )) return;
+
+        layer = &desktop_layers[desktop_layer_count++];
+        layer->child = child;
+        layer->context_id = context_id;
+        layer->rect = *rect;
+        layer->z_order = z_order;
+        layer->visible = !!(flags & DESKTOP_LAYER_FLAG_VISIBLE);
+        layer->seq = ++desktop_layer_seq;
+
+        TRACE( "desktop layer add: child %p context %u rect %s z %u flags %#x\n", child,
+               context_id, wine_dbgstr_rect( rect ), z_order, flags );
+    }
+
+    desktop_layer_sort();
+    desktop_layer_dump( "update" );
+}
+
+/* drop every registered layer, e.g. when the desktop window is destroyed */
+void desktop_layer_remove_all( void )
+{
+    unsigned int count = desktop_layer_count;
+
+    free( desktop_layers );
+    desktop_layers = NULL;
+    desktop_layer_count = 0;
+    desktop_layer_capacity = 0;
+    desktop_layer_seq = 0;
+
+    TRACE( "desktop layer list cleared (%u entr%s)\n", count, count == 1 ? "y" : "ies" );
+}
+/* desktop layer registry: end */
+
 static WNDPROC desktop_orig_wndproc;
 
 /* window procedure for the desktop window */
