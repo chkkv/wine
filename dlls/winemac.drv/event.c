@@ -77,6 +77,7 @@ static const char *dbgstr_event(int type)
         "WINDOW_MINIMIZE_REQUESTED",
         "WINDOW_RESIZE_ENDED",
         "WINDOW_RESTORE_REQUESTED",
+        "EDIT_MENU_COMMAND",
     };
     C_ASSERT(ARRAYSIZE(event_names) == NUM_EVENT_TYPES);
 
@@ -99,6 +100,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
 
     if (mask & QS_KEY)
     {
+        event_mask |= event_mask_for_type(EDIT_MENU_COMMAND);
         event_mask |= event_mask_for_type(KEY_PRESS);
         event_mask |= event_mask_for_type(KEY_RELEASE);
         event_mask |= event_mask_for_type(KEYBOARD_CHANGED);
@@ -482,6 +484,9 @@ void macdrv_handle_event(const macdrv_event *event)
         break;
     case WINDOW_RESTORE_REQUESTED:
         macdrv_window_restore_requested(hwnd, event);
+        break;
+    case EDIT_MENU_COMMAND:
+        macdrv_edit_menu_command(event->edit_menu_command.command);
         break;
     default:
         TRACE("    ignoring\n");

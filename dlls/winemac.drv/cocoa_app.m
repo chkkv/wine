@@ -22,6 +22,7 @@
 #import "cocoa_cursorclipping.h"
 #import "cocoa_event.h"
 #import "cocoa_window.h"
+#include "macdrv_cocoa.h"
 
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -377,6 +378,19 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
 
 @implementation WineApplicationController
 
+- (void) editMenuCommand:(id)sender
+{
+    WineWindow *window = (WineWindow *)[NSApp keyWindow];
+    macdrv_event *event;
+
+    if (![window isKindOfClass:NSClassFromString(@"WineWindow")]) return;
+
+    event = macdrv_create_event(EDIT_MENU_COMMAND, window);
+    event->edit_menu_command.command = (unsigned int)[sender tag];
+    [[window queue] postEvent:event];
+    macdrv_release_event(event);
+}
+
     @synthesize keyboardType, lastFlagsChanged;
     @synthesize applicationIcon;
     @synthesize cursorFrames, cursorTimer, cursor;
@@ -534,6 +548,35 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
             [item setKeyEquivalentModifierMask:NSEventModifierFlagCommand | NSEventModifierFlagOption];
             item = [[[NSMenuItem alloc] init] autorelease];
             [item setTitle:WineLocalizedString(STRING_MENU_WINE)];
+            [item setSubmenu:submenu];
+            [mainMenu addItem:item];
+
+            // Edit menu
+            submenu = [[[NSMenu alloc] initWithTitle:@"Edit"] autorelease];
+            item = [submenu addItemWithTitle:@"Undo" action:@selector(editMenuCommand:) keyEquivalent:@"z"];
+            [item setTarget:self];
+            [item setTag:EDIT_COMMAND_UNDO];
+            item = [submenu addItemWithTitle:@"Redo" action:@selector(editMenuCommand:) keyEquivalent:@"Z"];
+            [item setTarget:self];
+            [item setTag:EDIT_COMMAND_REDO];
+            [submenu addItem:[NSMenuItem separatorItem]];
+            item = [submenu addItemWithTitle:@"Cut" action:@selector(editMenuCommand:) keyEquivalent:@"x"];
+            [item setTarget:self];
+            [item setTag:EDIT_COMMAND_CUT];
+            item = [submenu addItemWithTitle:@"Copy" action:@selector(editMenuCommand:) keyEquivalent:@"c"];
+            [item setTarget:self];
+            [item setTag:EDIT_COMMAND_COPY];
+            item = [submenu addItemWithTitle:@"Paste" action:@selector(editMenuCommand:) keyEquivalent:@"v"];
+            [item setTarget:self];
+            [item setTag:EDIT_COMMAND_PASTE];
+            item = [submenu addItemWithTitle:@"Delete" action:@selector(editMenuCommand:) keyEquivalent:@""];
+            [item setTarget:self];
+            [item setTag:EDIT_COMMAND_DELETE];
+            item = [submenu addItemWithTitle:@"Select All" action:@selector(editMenuCommand:) keyEquivalent:@"a"];
+            [item setTarget:self];
+            [item setTag:EDIT_COMMAND_SELECT_ALL];
+            item = [[[NSMenuItem alloc] init] autorelease];
+            [item setTitle:@"Edit"];
             [item setSubmenu:submenu];
             [mainMenu addItem:item];
 
