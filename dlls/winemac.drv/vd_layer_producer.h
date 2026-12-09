@@ -21,6 +21,7 @@
 #ifndef __WINE_VD_LAYER_PRODUCER_H
 #define __WINE_VD_LAYER_PRODUCER_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <CoreGraphics/CoreGraphics.h>
 
@@ -28,10 +29,12 @@
  * Client side (the process which owns a Win32 window) of the cross-process
  * virtual desktop compositor.
  *
- * Every layer context is a CAContext with a single root CALayer.  The context
- * id can be handed to another process (e.g. through the wineserver) and hosted
- * there with a CALayerHost.  Contents are plain CGImages, i.e. this is the CPU
- * compositing path; no IOSurface/Metal is involved yet.
+ * Every layer context is a CAContext with a single root layer.  When Metal is
+ * available the root layer is a CAMetalLayer: window pixels are uploaded
+ * straight into the IOSurface backing the current drawable, so the window
+ * server composites GPU memory instead of decoding a CGImage on every frame.
+ * If Metal is unavailable (or VD_LAYER_CPU=1 is set) the same context uses a
+ * plain CALayer and the legacy CGImage path.
  *
  * All functions must be called from the process' main thread, because they
  * talk to Core Animation.  They are safe to call without an NSApplication
@@ -39,16 +42,44 @@
  * usual macdrv setup (NSApp on the main thread) is of course fine too.
  */
 
-/* Create a CAContext plus its root CALayer.
+/* Create a CAContext plus its root layer.
+ *
+ * @contents_scale is the number of device pixels per layer point (2.0 on a
+ * Retina display).  Layer geometry is expressed in points everywhere, while
+ * the pixel data handed to the update functions is expressed in device
+ * pixels, exactly like the Win32 window surface.
  *
  * Returns the CAContextID (non-zero) on success.  The id uniquely identifies
  * the content within the window server and is what the desktop process passes
  * to -[CALayerHost setContextId:].  Returns 0 on failure.
  */
-uint32_t macdrv_create_layer_context(void);
+uint32_t macdrv_create_layer_context(double contents_scale);
+
+/* True if the context presents through a CAMetalLayer (shared IOSurface)
+ * instead of the CPU CGImage path.  Unknown or zero context ids are not GPU. */
+int macdrv_layer_context_is_gpu(uint32_t cid);
+
+/* Upload one window surface frame to the layer context.
+ *
+ * @pixels points at a top-down 32bpp BGRA buffer (the Wine window surface),
+ * @stride is its byte pitch and @width / @height are in device pixels.
+ * @opaque tells whether the alpha channel is meaningful.
+ *
+ * Returns TRUE when the frame was consumed.  Returns FALSE when this context
+ * uses the CPU path (or Metal stopped working); the caller must then build a
+ * CGImage and call macdrv_update_layer_contents().  Geometry (layer bounds,
+ * contentsScale, drawable size) is updated from @width / @height and the
+ * context contents scale.
+ */
+int macdrv_update_layer_pixels(uint32_t cid, const void *pixels, size_t stride,
+                               unsigned int width, unsigned int height, int opaque);
 
 /* Replace the contents of the layer context @cid with @image and resize its
  * root layer to @bounds.
+ *
+ * This is the CPU fallback path and is also kept for the self-test.  @bounds
+ * is expressed in device pixels and converted to points using the contents
+ * scale; the image itself must have the same pixel size as @bounds.
  *
  * @image may be NULL to clear the layer.  The image is retained by the layer
  * context, so the caller may release its own reference after this call.  The
@@ -58,6 +89,10 @@ uint32_t macdrv_create_layer_context(void);
  * Unknown @cid values are ignored.
  */
 void macdrv_update_layer_contents(uint32_t cid, CGImageRef image, CGRect bounds);
+
+/* Update the device-pixel-to-point scale of every context owned by this
+ * process (the display mode changed between Retina and non-Retina). */
+void macdrv_update_layer_scale(double contents_scale);
 
 /* Destroy a layer context created by macdrv_create_layer_context().
  *

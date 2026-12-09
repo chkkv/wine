@@ -3028,6 +3028,11 @@ void macdrv_set_cocoa_retina_mode(bool new_mode)
     OnMainThread(^{
         [[WineApplicationController sharedController] setRetinaMode:new_mode];
     });
+
+    /* Any CAContext layers owned by this process must follow the new
+     * device-pixel scale too, otherwise hosted windows stay blurry (or are
+     * drawn at the wrong size) after the display mode changes. */
+    macdrv_update_virtual_desktop_layer_scale(new_mode ? 2.0 : 1.0);
 }
 
 bool macdrv_is_any_wine_window_visible(void)

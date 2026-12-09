@@ -21,28 +21,30 @@
 /*
  * Producer side of the cross-process virtual desktop compositor (module M2).
  *
- * A layer context is a CAContext holding one root CALayer.  Its context id is
+ * A layer context is a CAContext holding one root layer.  Its context id is
  * stable for the lifetime of the context and can be handed to the desktop
- * process, which attaches it with a CALayerHost.  Window contents are copied
- * into the layer as CGImages (CPU path).
+ * process, which attaches it with a CALayerHost.
+ *
+ * The preferred presentation path uses a CAMetalLayer as the root layer.  A
+ * new drawable is obtained for every window surface flush and the BGRA window
+ * pixels are written straight into the IOSurface backing that drawable, so
+ * the window server composites GPU memory.  No CGImage is created and Core
+ * Animation does not have to decode or convert an image per frame.
+ *
+ * When Metal is not available (or VD_LAYER_CPU=1 is set) the root layer is a
+ * plain CALayer and the original CGImage path is used.  Callers detect the
+ * fallback through the return value of macdrv_update_layer_pixels().
  *
  * This file is deliberately plain C (and not Objective-C) so that it can be
  * added to SOURCES as a .c file without any special build flags.  The few
  * Objective-C messages which are needed are sent through the runtime API.
  *
- * Integration note for M0: add
- *
- *     vd_layer_producer.c \
- *
- * to SOURCES in dlls/winemac.drv/Makefile.in and include
- * "vd_layer_producer.h" where the driver creates window surfaces.
- *
  * Self-test build (does not need a Wine prefix, see main() at the bottom):
  *
- *     clang -O2 -DVD_LAYER_PRODUCER_SELFTEST \
+ *     clang -O2 -DHAVE_CONFIG_H=0 -DVD_LAYER_PRODUCER_SELFTEST \
  *         -o /tmp/vd_layer_producer_selftest vd_layer_producer.c \
  *         -framework CoreFoundation -framework CoreGraphics \
- *         -framework Foundation -framework QuartzCore
+ *         -framework Foundation -framework QuartzCore -framework Metal
  *
  *     /tmp/vd_layer_producer_selftest --color red --seconds 60
  */
@@ -60,7 +62,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -69,17 +73,83 @@
 
 #define VD_MAX_CONTEXTS 64
 
+/* Giving up on the GPU after this many consecutive nextDrawable failures
+ * keeps a broken Metal layer from showing a frozen window forever. */
+#define VD_MAX_DRAWABLE_FAILURES 30
+
+/* MTLPixelFormatBGRA8Unorm, from <Metal/MTLPixelFormat.h>.  The Metal
+ * headers are Objective-C only, so keep the value here instead of pulling
+ * them into this C file. */
+#define VD_MTL_PIXEL_FORMAT_BGRA8_UNORM 80
+
+typedef struct
+{
+    uint64_t x, y, z;
+} vd_mtl_origin;
+
+typedef struct
+{
+    uint64_t width, height, depth;
+} vd_mtl_size;
+
+typedef struct
+{
+    vd_mtl_origin origin;
+    vd_mtl_size   size;
+} vd_mtl_region;
+
+typedef id   (*vd_mtl_device_fn)(void);
+typedef void (*vd_replace_region_fn)(id, SEL, vd_mtl_region, unsigned long, const void *, unsigned long);
+
 struct vd_layer_context
 {
     uint32_t    id;
     id          context;    /* CAContext* */
-    id          layer;      /* root CALayer* */
-    CGImageRef  image;      /* currently installed contents */
+    id          layer;      /* root layer (CAMetalLayer or CALayer) */
+    id          device;     /* MTLDevice for GPU contexts */
+    CGImageRef  image;      /* currently installed CPU contents */
+    unsigned int width;     /* current drawable size in device pixels */
+    unsigned int height;
+    double      scale;      /* device pixels per point */
+    unsigned int drawable_failures;
+    BOOL        gpu;
+    BOOL        opaque;
+    BOOL        geometry_valid;
 };
 
 static struct vd_layer_context vd_contexts[VD_MAX_CONTEXTS];
 static pthread_mutex_t vd_contexts_mutex = PTHREAD_MUTEX_INITIALIZER;
+static id vd_shared_device;
 
+
+/* ------------------------------------------------------------------------- */
+/* Small helpers                                                             */
+/* ------------------------------------------------------------------------- */
+
+static BOOL vd_debug_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *value = getenv("VD_LAYER_DEBUG");
+        enabled = value && value[0] && strcmp(value, "0") ? 1 : 0;
+    }
+    return enabled ? YES : NO;
+}
+
+static void vd_debug(const char *format, ...)
+{
+    va_list args;
+
+    if (!vd_debug_enabled()) return;
+    va_start(args, format);
+    fprintf(stderr, "vd_layer_producer: ");
+    vfprintf(stderr, format, args);
+    fprintf(stderr, "\n");
+    va_end(args);
+    fflush(stderr);
+}
 
 /* ------------------------------------------------------------------------- */
 /* Minimal Objective-C runtime helpers                                       */
@@ -102,6 +172,11 @@ static id vd_send_id(id object, const char *selector)
     return ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName(selector));
 }
 
+static unsigned long vd_send_ulong(id object, const char *selector)
+{
+    return ((unsigned long (*)(id, SEL))objc_msgSend)(object, sel_registerName(selector));
+}
+
 static uint32_t vd_send_uint32(id object, const char *selector)
 {
     return ((uint32_t (*)(id, SEL))objc_msgSend)(object, sel_registerName(selector));
@@ -122,9 +197,29 @@ static void vd_send_void_bool(id object, const char *selector, BOOL argument)
     ((void (*)(id, SEL, BOOL))objc_msgSend)(object, sel_registerName(selector), argument);
 }
 
+static void vd_send_void_ulong(id object, const char *selector, unsigned long argument)
+{
+    ((void (*)(id, SEL, unsigned long))objc_msgSend)(object, sel_registerName(selector), argument);
+}
+
+static void vd_send_void_double(id object, const char *selector, double argument)
+{
+    ((void (*)(id, SEL, double))objc_msgSend)(object, sel_registerName(selector), argument);
+}
+
+static double vd_send_double(id object, const char *selector)
+{
+    return ((double (*)(id, SEL))objc_msgSend)(object, sel_registerName(selector));
+}
+
 static void vd_send_void_point(id object, const char *selector, CGPoint argument)
 {
     ((void (*)(id, SEL, CGPoint))objc_msgSend)(object, sel_registerName(selector), argument);
+}
+
+static void vd_send_void_size(id object, const char *selector, CGSize argument)
+{
+    ((void (*)(id, SEL, CGSize))objc_msgSend)(object, sel_registerName(selector), argument);
 }
 
 static void vd_send_void_rect(id object, const char *selector, CGRect argument)
@@ -198,6 +293,176 @@ static void vd_transaction_commit(void)
     vd_send_void(transaction_class, "flush");
 }
 
+/* ------------------------------------------------------------------------- */
+/* Metal helpers                                                             */
+/* ------------------------------------------------------------------------- */
+
+static id vd_metal_device(void)
+{
+    if (!vd_shared_device)
+    {
+        vd_mtl_device_fn create_device;
+
+        create_device = (vd_mtl_device_fn)dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+        if (create_device)
+            vd_shared_device = (id)create_device();
+    }
+    return vd_shared_device;
+}
+
+static BOOL vd_force_cpu(void)
+{
+    const char *value = getenv("VD_LAYER_CPU");
+
+    return value && value[0] && strcmp(value, "0") ? YES : NO;
+}
+
+/* Create the root layer for a context.  Returns NULL on failure. */
+static id vd_create_layer(BOOL *gpu)
+{
+    id layer_class;
+    id layer;
+
+    *gpu = NO;
+
+    if (!vd_force_cpu() && vd_object_class("CAMetalLayer") && vd_metal_device())
+    {
+        layer_class = vd_object_class("CAMetalLayer");
+        layer = vd_send_id(layer_class, "layer");
+        if (layer)
+        {
+            vd_send_void_id(layer, "setDevice:", vd_metal_device());
+            vd_send_void_ulong(layer, "setPixelFormat:", VD_MTL_PIXEL_FORMAT_BGRA8_UNORM);
+            /* replaceRegion: needs a texture that is not framebuffer-only. */
+            vd_send_void_bool(layer, "setFramebufferOnly:", NO);
+            vd_send_void_bool(layer, "setOpaque:", YES);
+            if (vd_responds_to_selector(layer, "setAllowsNextDrawableTimeout:"))
+                vd_send_void_bool(layer, "setAllowsNextDrawableTimeout:", YES);
+            *gpu = YES;
+            return layer;
+        }
+    }
+
+    layer_class = vd_object_class("CALayer");
+    return layer_class ? vd_send_id(layer_class, "layer") : NULL;
+}
+
+/* Push the current pixel size and scale to the root layer.  Safe to call on
+ * every frame; Core Animation coalesces unchanged properties. */
+static void vd_apply_geometry(struct vd_layer_context *context, const id layer)
+{
+    CGRect bounds = CGRectMake(0.0, 0.0, context->width / context->scale,
+                               context->height / context->scale);
+
+    if (context->gpu)
+        vd_send_void_size(layer, "setDrawableSize:",
+                          CGSizeMake(context->width, context->height));
+
+    vd_send_void_rect(layer, "setBounds:", bounds);
+    if (context->scale != 1.0)
+        vd_send_void_double(layer, "setContentsScale:", context->scale);
+}
+
+/* Replace a CAMetalLayer root with a plain CALayer when Metal stops
+ * producing drawables.  The caller returns FALSE afterwards so the next
+ * update uses the CPU fallback. */
+static void vd_switch_to_cpu(struct vd_layer_context *context)
+{
+    id layer_class = vd_object_class("CALayer");
+    id layer;
+
+    if (!context->gpu || !layer_class) return;
+
+    layer = vd_send_id(layer_class, "layer");
+    if (!layer) return;
+
+    vd_send_void_point(layer, "setAnchorPoint:", CGPointMake(0.0, 0.0));
+    vd_send_void_point(layer, "setPosition:", CGPointMake(0.0, 0.0));
+
+    vd_transaction_begin();
+    vd_send_void_id(context->context, "setLayer:", layer);
+    vd_transaction_commit();
+
+    vd_object_release(context->layer);
+    context->layer = vd_object_retain(layer);
+    context->gpu = NO;
+    context->drawable_failures = 0;
+    context->geometry_valid = NO;
+    vd_apply_geometry(context, context->layer);
+    vd_transaction_begin();
+    vd_apply_geometry(context, context->layer);
+    vd_transaction_commit();
+
+    fprintf(stderr, "vd_layer_producer: Metal drawable unavailable, falling back to CPU for context %u\n",
+            context->id);
+}
+
+/* Upload a BGRA frame into the current drawable.  Returns TRUE if the frame
+ * was presented, FALSE if the caller should fall back to the CPU path. */
+static BOOL vd_update_gpu(struct vd_layer_context *context, const void *pixels,
+                          size_t stride, unsigned int width, unsigned int height,
+                          BOOL opaque, BOOL geometry_dirty)
+{
+    id layer = context->layer;
+    id drawable;
+    id texture;
+    vd_mtl_region region;
+    vd_replace_region_fn replace_region;
+
+    if (!context->geometry_valid || geometry_dirty)
+    {
+        vd_debug("context %u geometry %ux%u scale %.2f opaque %d", context->id,
+                 width, height, context->scale, opaque);
+        vd_transaction_begin();
+        vd_apply_geometry(context, layer);
+        vd_send_void_bool(layer, "setOpaque:", opaque);
+        vd_transaction_commit();
+        context->opaque = opaque;
+        context->geometry_valid = YES;
+    }
+
+    drawable = vd_send_id(layer, "nextDrawable");
+    if (!drawable)
+    {
+        /* The layer may be hidden (the desktop window is minimized or the
+         * window is off screen) or the compositor is busy.  Skip this frame
+         * and try again on the next flush; never replace the root layer here,
+         * because that would permanently degrade a window that is merely
+         * hidden for a while. */
+        context->drawable_failures++;
+        if (context->drawable_failures == VD_MAX_DRAWABLE_FAILURES)
+            vd_debug("context %u: no Metal drawable for %u frames, skipping",
+                     context->id, context->drawable_failures);
+        return TRUE;
+    }
+    context->drawable_failures = 0;
+
+    texture = vd_send_id(drawable, "texture");
+    if (!texture) return TRUE;
+    if (geometry_dirty || !context->geometry_valid)
+        vd_debug("context %u drawable %lux%lu scale %.2f bounds %.1fx%.1f",
+                 context->id, vd_send_ulong(texture, "width"), vd_send_ulong(texture, "height"),
+                 context->scale, context->width / context->scale,
+                 context->height / context->scale);
+
+    replace_region = (vd_replace_region_fn)objc_msgSend;
+    region.origin.x = 0;
+    region.origin.y = 0;
+    region.origin.z = 0;
+    region.size.width = width;
+    region.size.height = height;
+    region.size.depth = 1;
+    replace_region(texture, sel_registerName("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+                   region, 0, pixels, stride);
+
+    vd_send_void(drawable, "present");
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Context bookkeeping                                                       */
+/* ------------------------------------------------------------------------- */
+
 /* Callers must hold vd_contexts_mutex. */
 static struct vd_layer_context *vd_find_context(uint32_t cid)
 {
@@ -213,15 +478,32 @@ static struct vd_layer_context *vd_find_context(uint32_t cid)
     return NULL;
 }
 
+static struct vd_layer_context *vd_alloc_context(uint32_t cid)
+{
+    unsigned int i;
+
+    for (i = 0; i < VD_MAX_CONTEXTS; i++)
+    {
+        if (!vd_contexts[i].id)
+        {
+            memset(&vd_contexts[i], 0, sizeof(vd_contexts[i]));
+            vd_contexts[i].id = cid;
+            vd_contexts[i].scale = 1.0;
+            return &vd_contexts[i];
+        }
+    }
+    return NULL;
+}
+
+
 /* ------------------------------------------------------------------------- */
 /* Public API                                                                */
 /* ------------------------------------------------------------------------- */
 
-uint32_t macdrv_create_layer_context(void)
+uint32_t macdrv_create_layer_context(double contents_scale)
 {
     id pool = vd_autorelease_pool_push();
     id context_class = vd_object_class("CAContext");
-    id layer_class = vd_object_class("CALayer");
     id dictionary_class = vd_object_class("NSDictionary");
     uint32_t connection = vd_main_connection_id();
     uint32_t cid = 0;
@@ -229,9 +511,11 @@ uint32_t macdrv_create_layer_context(void)
     id context = NULL;
     id layer = NULL;
     struct vd_layer_context *entry = NULL;
-    unsigned int i;
+    BOOL gpu = NO;
 
-    if (!connection || !context_class || !layer_class || !dictionary_class)
+    if (contents_scale <= 0.0) contents_scale = 1.0;
+
+    if (!connection || !context_class || !dictionary_class)
         goto done;
     if (!vd_responds_to_selector(context_class, "contextWithCGSConnection:options:"))
         goto done;
@@ -246,7 +530,7 @@ uint32_t macdrv_create_layer_context(void)
     if (!cid)
         goto done;
 
-    layer = vd_send_id(layer_class, "layer");
+    layer = vd_create_layer(&gpu);
     if (!layer)
     {
         cid = 0;
@@ -258,17 +542,15 @@ uint32_t macdrv_create_layer_context(void)
     vd_send_void_rect(layer, "setBounds:", CGRectZero);
 
     pthread_mutex_lock(&vd_contexts_mutex);
-    for (i = 0; i < VD_MAX_CONTEXTS; i++)
+    entry = vd_alloc_context(cid);
+    if (entry)
     {
-        if (!vd_contexts[i].id)
-        {
-            entry = &vd_contexts[i];
-            entry->id = cid;
-            entry->context = vd_object_retain(context);
-            entry->layer = vd_object_retain(layer);
-            entry->image = NULL;
-            break;
-        }
+        entry->context = vd_object_retain(context);
+        entry->layer = vd_object_retain(layer);
+        entry->device = vd_metal_device() ? vd_object_retain(vd_metal_device()) : NULL;
+        entry->gpu = gpu;
+        entry->scale = contents_scale;
+        entry->opaque = YES;
     }
     pthread_mutex_unlock(&vd_contexts_mutex);
 
@@ -282,9 +564,85 @@ uint32_t macdrv_create_layer_context(void)
     vd_send_void_id(context, "setLayer:", layer);
     vd_transaction_commit();
 
+    vd_debug("created context %u (gpu=%d scale=%.2f)", cid, gpu, contents_scale);
+
 done:
     vd_autorelease_pool_pop(pool);
     return cid;
+}
+
+int macdrv_layer_context_is_gpu(uint32_t cid)
+{
+    struct vd_layer_context *entry;
+    BOOL gpu = NO;
+
+    if (!cid) return NO;
+
+    pthread_mutex_lock(&vd_contexts_mutex);
+    entry = vd_find_context(cid);
+    if (entry) gpu = entry->gpu;
+    pthread_mutex_unlock(&vd_contexts_mutex);
+    return gpu;
+}
+
+int macdrv_update_layer_pixels(uint32_t cid, const void *pixels, size_t stride,
+                               unsigned int width, unsigned int height, int opaque)
+{
+    id pool;
+    id context;
+    id layer;
+    double scale;
+    BOOL gpu;
+    BOOL geometry_dirty = FALSE;
+    BOOL presented = FALSE;
+    struct vd_layer_context *entry;
+
+    if (!cid || !pixels || !width || !height) return FALSE;
+
+    pool = vd_autorelease_pool_push();
+
+    pthread_mutex_lock(&vd_contexts_mutex);
+    entry = vd_find_context(cid);
+    if (entry)
+    {
+        context = vd_object_retain(entry->context);
+        layer = vd_object_retain(entry->layer);
+        gpu = entry->gpu;
+        scale = entry->scale;
+        geometry_dirty = (entry->width != width || entry->height != height ||
+                          entry->opaque != opaque);
+        entry->width = width;
+        entry->height = height;
+        entry->opaque = opaque;
+
+        /* Semi-transparent windows keep the CGImage path: Core Animation
+         * maps a non-opaque Metal drawable using the screen backing scale,
+         * which would render the content at half size in Wine's non-Retina
+         * mode.  Per-pixel alpha windows are rare, so correctness wins. */
+        if (gpu && !opaque)
+        {
+            vd_switch_to_cpu(entry);
+            gpu = FALSE;
+            vd_object_release(layer);
+            layer = vd_object_retain(entry->layer);
+        }
+    }
+    pthread_mutex_unlock(&vd_contexts_mutex);
+
+    if (!entry)
+    {
+        vd_autorelease_pool_pop(pool);
+        return FALSE;
+    }
+
+    if (gpu)
+        presented = vd_update_gpu(entry, pixels, stride, width, height, opaque, geometry_dirty);
+
+    (void)scale;
+    vd_object_release(layer);
+    vd_object_release(context);
+    vd_autorelease_pool_pop(pool);
+    return presented;
 }
 
 void macdrv_update_layer_contents(uint32_t cid, CGImageRef image, CGRect bounds)
@@ -294,6 +652,8 @@ void macdrv_update_layer_contents(uint32_t cid, CGImageRef image, CGRect bounds)
     id layer;
     CGImageRef old_image = NULL;
     struct vd_layer_context *entry;
+    unsigned int width, height;
+    double scale = 1.0;
 
     if (!cid) return;
 
@@ -307,9 +667,25 @@ void macdrv_update_layer_contents(uint32_t cid, CGImageRef image, CGRect bounds)
          * another thread destroys the context right after we drop the lock. */
         context = vd_object_retain(entry->context);
         layer = vd_object_retain(entry->layer);
+        if (entry->gpu)
+        {
+            /* The caller switched to the CPU path (or the Metal layer never
+             * produced a drawable): install a plain CALayer as the root. */
+            vd_switch_to_cpu(entry);
+            vd_object_release(layer);
+            layer = vd_object_retain(entry->layer);
+        }
         old_image = entry->image;
         if (image) CGImageRetain(image);
         entry->image = image;
+        width = image ? (unsigned int)CGImageGetWidth(image) : (unsigned int)bounds.size.width;
+        height = image ? (unsigned int)CGImageGetHeight(image) : (unsigned int)bounds.size.height;
+        entry->width = width;
+        entry->height = height;
+        scale = entry->scale;
+        vd_debug("context %u cpu contents %ux%u scale %.2f bounds %.1fx%.1f layerScale %.2f",
+                 cid, width, height, scale, width / scale, height / scale,
+                 vd_send_double(layer, "contentsScale"));
     }
     pthread_mutex_unlock(&vd_contexts_mutex);
 
@@ -319,14 +695,48 @@ void macdrv_update_layer_contents(uint32_t cid, CGImageRef image, CGRect bounds)
         return;
     }
 
+    /* Keep the bounds change inside the disabled-action transaction: setting
+     * it outside would start an implicit bounds animation and can leave the
+     * layer at a different presentation scale. */
     vd_transaction_begin();
-    vd_send_void_rect(layer, "setBounds:", bounds);
+    vd_send_void_rect(layer, "setBounds:", CGRectMake(0.0, 0.0, width / scale,
+                                                      height / scale));
+    if (scale != 1.0)
+        vd_send_void_double(layer, "setContentsScale:", scale);
     vd_send_void_id(layer, "setContents:", (id)image);
     vd_transaction_commit();
 
     if (old_image) CGImageRelease(old_image);
     vd_object_release(layer);
     vd_object_release(context);
+    vd_autorelease_pool_pop(pool);
+}
+
+void macdrv_update_layer_scale(double contents_scale)
+{
+    id pool;
+    unsigned int i;
+
+    if (contents_scale <= 0.0) contents_scale = 1.0;
+
+    pool = vd_autorelease_pool_push();
+
+    pthread_mutex_lock(&vd_contexts_mutex);
+    for (i = 0; i < VD_MAX_CONTEXTS; i++)
+    {
+        struct vd_layer_context *entry = &vd_contexts[i];
+
+        if (!entry->id || entry->scale == contents_scale) continue;
+        entry->scale = contents_scale;
+        if (entry->width && entry->height)
+        {
+            vd_transaction_begin();
+            vd_apply_geometry(entry, entry->layer);
+            vd_transaction_commit();
+        }
+    }
+    pthread_mutex_unlock(&vd_contexts_mutex);
+
     vd_autorelease_pool_pop(pool);
 }
 
@@ -366,7 +776,9 @@ void macdrv_destroy_layer_context(uint32_t cid)
 
     if (entry.image) CGImageRelease(entry.image);
     vd_object_release(entry.layer);
+    vd_object_release(entry.device);
     vd_object_release(entry.context);
+    vd_debug("destroyed context %u", cid);
     vd_autorelease_pool_pop(pool);
 }
 
@@ -516,7 +928,10 @@ int main(int argc, char **argv)
     signal(SIGINT, vd_test_signal_handler);
     signal(SIGTERM, vd_test_signal_handler);
 
-    cid = macdrv_create_layer_context();
+    /* The self-test consumes CGImages, i.e. the CPU presentation path. */
+    setenv("VD_LAYER_CPU", "1", 0);
+
+    cid = macdrv_create_layer_context(1.0);
     if (!cid)
     {
         fprintf(stderr, "VD_CONTEXT_ID=0 (failed to create CAContext; no window server connection?)\n");
