@@ -656,6 +656,14 @@ enum wine_internal_message
     WM_WINE_LAST_DRIVER_MSG = 0x80001fff
 };
 
+/* Virtual desktop layer notification, delivered to the desktop window thread as a
+ * driver message (it is intercepted by win32u and dispatched to the USER driver,
+ * never to the application window procedure).  wparam carries the layer change
+ * sequence; the driver queries get_desktop_layers to retrieve the layers. */
+#define WM_WINE_DESKTOP_LAYER_CHANGED (WM_WINE_FIRST_DRIVER_MSG + 0x100)
+#define DESKTOP_LAYER_FLAG_VISIBLE    0x01  /* layer is visible */
+#define DESKTOP_LAYER_FLAG_REMOVE     0x02  /* layer registration is being removed */
+
 /* internal IME message */
 #define WM_IME_INTERNAL 0x287
 #define IME_INTERNAL_ACTIVATE   0x17

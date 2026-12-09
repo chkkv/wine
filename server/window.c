@@ -96,6 +96,14 @@ struct window
     int              nb_extra_bytes;  /* number of extra bytes */
     char            *extra_bytes;     /* extra bytes storage */
     window_shm_t    *shared;          /* window in session shared memory */
+    struct list      layers;          /* list of registered layers (desktop windows only) */
+    struct list      layer_entry;     /* entry in the desktop window layer list */
+    struct window   *layer_desktop;   /* desktop window this window is a layer of */
+    unsigned int     layer_context_id;/* layer context id */
+    struct rectangle layer_rect;      /* layer rectangle in desktop client coordinates */
+    unsigned int     layer_z_order;   /* layer z-order */
+    unsigned int     layer_flags;     /* DESKTOP_LAYER_FLAG_* */
+    unsigned int     layer_seq;       /* layer change sequence (desktop windows only) */
 };
 
 static void window_dump( struct object *obj, int verbose );
@@ -680,6 +688,14 @@ static struct window *create_window( struct window *parent, struct window *owner
     win->extra_bytes    = NULL;
     win->shared         = NULL;
     win->window_rect = win->visible_rect = win->surface_rect = win->client_rect = empty_rect;
+    win->layer_desktop = NULL;
+    win->layer_context_id = 0;
+    win->layer_rect = empty_rect;
+    win->layer_z_order = 0;
+    win->layer_flags = 0;
+    win->layer_seq = 0;
+    list_init( &win->layers );
+    list_init( &win->layer_entry );
     list_init( &win->children );
     list_init( &win->unlinked );
 
@@ -2125,12 +2141,53 @@ static void set_window_region( struct window *win, struct region *region, int re
 }
 
 
+/* signal a layer change to the driver of the desktop window thread */
+static void desktop_layer_changed( struct window *desktop )
+{
+    if (!++desktop->layer_seq) desktop->layer_seq = 1;  /* zero is reserved for "fetch everything" */
+    if (!desktop->handle) return;
+    post_message( desktop->handle, WM_WINE_DESKTOP_LAYER_CHANGED, desktop->layer_seq, 0 );
+}
+
+/* drop the layer registration of a window */
+static void desktop_layer_forget( struct window *child )
+{
+    list_remove( &child->layer_entry );
+    child->layer_desktop = NULL;
+    child->layer_context_id = 0;
+    child->layer_rect = empty_rect;
+    child->layer_z_order = 0;
+    child->layer_flags = 0;
+}
+
+/* clean up all layer registrations of a window being destroyed */
+static void desktop_layer_cleanup( struct window *win )
+{
+    struct window *child, *next, *desktop;
+
+    if (!is_desktop_window( win ))
+    {
+        if ((desktop = win->layer_desktop))
+        {
+            desktop_layer_forget( win );
+            desktop_layer_changed( desktop );
+        }
+        return;
+    }
+
+    /* the desktop window is going away, drop the layers without notifying it */
+    LIST_FOR_EACH_ENTRY_SAFE( child, next, &win->layers, struct window, layer_entry )
+        desktop_layer_forget( child );
+}
+
 /* destroy a window */
 void free_window_handle( struct window *win )
 {
     struct window *child, *next;
 
     assert( win->handle );
+
+    desktop_layer_cleanup( win );
 
     /* hide the window */
     if (is_visible(win))
@@ -2342,6 +2399,128 @@ DECL_HANDLER(get_desktop_window)
     reply->top_window = desktop->top_window ? desktop->top_window->handle : 0;
     reply->msg_window = desktop->msg_window ? desktop->msg_window->handle : 0;
     release_object( desktop );
+}
+
+
+/* set, update or remove a virtual desktop layer registration */
+DECL_HANDLER(set_desktop_layer)
+{
+    struct window *desktop, *child = NULL, *ptr, *next;
+    int changed = 0;
+
+    if (!(desktop = get_window( req->desktop ))) return;
+    if (!is_desktop_window( desktop ))
+    {
+        set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
+        return;
+    }
+
+    if (req->child)
+    {
+        if (!(child = get_window( req->child ))) return;
+        if (is_desktop_window( child ) || child->desktop != desktop->desktop)
+        {
+            set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
+            return;
+        }
+    }
+
+    if (req->flags & DESKTOP_LAYER_FLAG_REMOVE)
+    {
+        if (child)
+        {
+            if (child->layer_desktop != desktop)
+            {
+                set_win32_error( ERROR_NOT_FOUND );
+                return;
+            }
+            desktop_layer_forget( child );
+            changed = 1;
+        }
+        else  /* remove all layers of the desktop */
+        {
+            LIST_FOR_EACH_ENTRY_SAFE( ptr, next, &desktop->layers, struct window, layer_entry )
+            {
+                desktop_layer_forget( ptr );
+                changed = 1;
+            }
+        }
+        if (changed) desktop_layer_changed( desktop );
+        return;
+    }
+
+    if (!child || !req->context_id || (req->flags & ~DESKTOP_LAYER_FLAG_VISIBLE) ||
+        req->rect.right < req->rect.left || req->rect.bottom < req->rect.top)
+    {
+        set_win32_error( ERROR_INVALID_PARAMETER );
+        return;
+    }
+
+    if (child->layer_desktop && child->layer_desktop != desktop)
+    {
+        struct window *old_desktop = child->layer_desktop;
+        desktop_layer_forget( child );
+        desktop_layer_changed( old_desktop );
+    }
+
+    if (!child->layer_desktop)
+    {
+        child->layer_desktop = desktop;
+        list_add_tail( &desktop->layers, &child->layer_entry );
+    }
+    child->layer_context_id = req->context_id;
+    child->layer_rect = req->rect;
+    child->layer_z_order = req->z_order;
+    child->layer_flags = req->flags;
+    desktop_layer_changed( desktop );
+}
+
+
+/* get the virtual desktop layers registered on a desktop window */
+DECL_HANDLER(get_desktop_layers)
+{
+    struct window *desktop, *child;
+    struct desktop_layer *layers;
+    unsigned int total = 0, i = 0, offset = req->offset;
+    unsigned int max_count;
+
+    if (!(desktop = get_window( req->desktop ))) return;
+    if (!is_desktop_window( desktop ))
+    {
+        set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
+        return;
+    }
+
+    LIST_FOR_EACH_ENTRY( child, &desktop->layers, struct window, layer_entry ) total++;
+
+    reply->seq = desktop->layer_seq;
+    reply->total = total;
+
+    if (req->since_seq && req->since_seq == desktop->layer_seq) return;
+
+    max_count = get_reply_max_size() / sizeof(*layers);
+    if (req->count && req->count < max_count) max_count = req->count;
+    if (max_count > total) max_count = total;
+    if (!max_count) return;
+
+    if (!(layers = mem_alloc( max_count * sizeof(*layers) ))) return;
+
+    LIST_FOR_EACH_ENTRY( child, &desktop->layers, struct window, layer_entry )
+    {
+        if (offset)
+        {
+            offset--;
+            continue;
+        }
+        if (i >= max_count) break;
+        layers[i].child      = child->handle;
+        layers[i].context_id = child->layer_context_id;
+        layers[i].rect       = child->layer_rect;
+        layers[i].z_order    = child->layer_z_order;
+        layers[i].flags      = child->layer_flags;
+        i++;
+    }
+    set_reply_data_ptr( layers, i * sizeof(*layers) );
 }
 
 

@@ -1715,6 +1715,31 @@ static void dump_get_desktop_window_reply( const struct get_desktop_window_reply
     fprintf( stderr, ", msg_window=%08x", req->msg_window );
 }
 
+static void dump_set_desktop_layer_request( const struct set_desktop_layer_request *req )
+{
+    fprintf( stderr, " desktop=%08x", req->desktop );
+    fprintf( stderr, ", child=%08x", req->child );
+    fprintf( stderr, ", context_id=%08x", req->context_id );
+    dump_rectangle( ", rect=", &req->rect );
+    fprintf( stderr, ", z_order=%08x", req->z_order );
+    fprintf( stderr, ", flags=%08x", req->flags );
+}
+
+static void dump_get_desktop_layers_request( const struct get_desktop_layers_request *req )
+{
+    fprintf( stderr, " desktop=%08x", req->desktop );
+    fprintf( stderr, ", since_seq=%08x", req->since_seq );
+    fprintf( stderr, ", offset=%08x", req->offset );
+    fprintf( stderr, ", count=%08x", req->count );
+}
+
+static void dump_get_desktop_layers_reply( const struct get_desktop_layers_reply *req )
+{
+    fprintf( stderr, " seq=%08x", req->seq );
+    fprintf( stderr, ", total=%08x", req->total );
+    dump_varargs_bytes( ", layers=", cur_size );
+}
+
 static void dump_set_window_owner_request( const struct set_window_owner_request *req )
 {
     fprintf( stderr, " handle=%08x", req->handle );
@@ -3658,6 +3683,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_create_window_request,
     (dump_func)dump_destroy_window_request,
     (dump_func)dump_get_desktop_window_request,
+    (dump_func)dump_set_desktop_layer_request,
+    (dump_func)dump_get_desktop_layers_request,
     (dump_func)dump_set_window_owner_request,
     (dump_func)dump_get_window_info_request,
     (dump_func)dump_init_window_info_request,
@@ -3968,6 +3995,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_create_window_reply,
     NULL,
     (dump_func)dump_get_desktop_window_reply,
+    NULL,
+    (dump_func)dump_get_desktop_layers_reply,
     (dump_func)dump_set_window_owner_reply,
     (dump_func)dump_get_window_info_reply,
     NULL,
@@ -4278,6 +4307,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "create_window",
     "destroy_window",
     "get_desktop_window",
+    "set_desktop_layer",
+    "get_desktop_layers",
     "set_window_owner",
     "get_window_info",
     "init_window_info",
@@ -4479,7 +4510,9 @@ static const struct
     { "ERROR_INVALID_CURSOR_HANDLE", 0xc0010000 | ERROR_INVALID_CURSOR_HANDLE },
     { "ERROR_INVALID_HANDLE",        0xc0010000 | ERROR_INVALID_HANDLE },
     { "ERROR_INVALID_INDEX",         0xc0010000 | ERROR_INVALID_INDEX },
+    { "ERROR_INVALID_PARAMETER",     0xc0010000 | ERROR_INVALID_PARAMETER },
     { "ERROR_INVALID_WINDOW_HANDLE", 0xc0010000 | ERROR_INVALID_WINDOW_HANDLE },
+    { "ERROR_NOT_FOUND",             0xc0010000 | ERROR_NOT_FOUND },
     { "ERROR_NO_MORE_USER_HANDLES",  0xc0010000 | ERROR_NO_MORE_USER_HANDLES },
     { "ERROR_WINDOW_OF_OTHER_THREAD", 0xc0010000 | ERROR_WINDOW_OF_OTHER_THREAD },
     { "FILE_DELETED",                STATUS_FILE_DELETED },

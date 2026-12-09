@@ -261,6 +261,16 @@ struct rectangle
 };
 
 
+struct desktop_layer
+{
+    user_handle_t  child;
+    unsigned int   context_id;
+    struct rectangle rect;
+    unsigned int   z_order;
+    unsigned int   flags;
+};
+
+
 struct async_data
 {
     obj_handle_t    handle;
@@ -3515,6 +3525,45 @@ struct get_desktop_window_reply
 
 
 
+struct set_desktop_layer_request
+{
+    struct request_header __header;
+    user_handle_t  desktop;
+    user_handle_t  child;
+    unsigned int   context_id;
+    struct rectangle rect;
+    unsigned int   z_order;
+    unsigned int   flags;
+};
+struct set_desktop_layer_reply
+{
+    struct reply_header __header;
+};
+
+#define DESKTOP_LAYER_FLAG_VISIBLE  0x01
+#define DESKTOP_LAYER_FLAG_REMOVE   0x02
+
+
+
+struct get_desktop_layers_request
+{
+    struct request_header __header;
+    user_handle_t  desktop;
+    unsigned int   since_seq;
+    unsigned int   offset;
+    unsigned int   count;
+    char __pad_28[4];
+};
+struct get_desktop_layers_reply
+{
+    struct reply_header __header;
+    unsigned int   seq;
+    unsigned int   total;
+    /* VARARG(layers,bytes); */
+};
+
+
+
 struct set_window_owner_request
 {
     struct request_header __header;
@@ -6308,6 +6357,8 @@ enum request
     REQ_create_window,
     REQ_destroy_window,
     REQ_get_desktop_window,
+    REQ_set_desktop_layer,
+    REQ_get_desktop_layers,
     REQ_set_window_owner,
     REQ_get_window_info,
     REQ_init_window_info,
@@ -6621,6 +6672,8 @@ union generic_request
     struct create_window_request create_window_request;
     struct destroy_window_request destroy_window_request;
     struct get_desktop_window_request get_desktop_window_request;
+    struct set_desktop_layer_request set_desktop_layer_request;
+    struct get_desktop_layers_request get_desktop_layers_request;
     struct set_window_owner_request set_window_owner_request;
     struct get_window_info_request get_window_info_request;
     struct init_window_info_request init_window_info_request;
@@ -6932,6 +6985,8 @@ union generic_reply
     struct create_window_reply create_window_reply;
     struct destroy_window_reply destroy_window_reply;
     struct get_desktop_window_reply get_desktop_window_reply;
+    struct set_desktop_layer_reply set_desktop_layer_reply;
+    struct get_desktop_layers_reply get_desktop_layers_reply;
     struct set_window_owner_reply set_window_owner_reply;
     struct get_window_info_reply get_window_info_reply;
     struct init_window_info_reply init_window_info_reply;
@@ -7095,6 +7150,6 @@ union generic_reply
     struct d3dkmt_mutex_release_reply d3dkmt_mutex_release_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1809
+#define SERVER_PROTOCOL_VERSION 1811
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

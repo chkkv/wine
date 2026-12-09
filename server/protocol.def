@@ -276,6 +276,16 @@ struct rectangle
     int  bottom;
 };
 
+/* registered virtual desktop layer */
+struct desktop_layer
+{
+    user_handle_t  child;        /* child window handle */
+    unsigned int   context_id;   /* layer context id (CAContextID) */
+    struct rectangle rect;       /* layer rectangle relative to the desktop client area */
+    unsigned int   z_order;      /* z-order of the layer */
+    unsigned int   flags;        /* DESKTOP_LAYER_FLAG_* */
+};
+
 /* structure for parameters of async I/O calls */
 struct async_data
 {
@@ -2631,6 +2641,33 @@ enum message_type
 @REPLY
     user_handle_t  top_window;  /* handle to the desktop window */
     user_handle_t  msg_window;  /* handle to the top-level HWND_MESSAGE parent */
+@END
+
+
+/* Set, update or remove a virtual desktop layer registration */
+@REQ(set_desktop_layer)
+    user_handle_t  desktop;      /* handle to the desktop window */
+    user_handle_t  child;        /* handle to the child window, 0 to remove all layers */
+    unsigned int   context_id;   /* layer context id (CAContextID), 0 for removal */
+    struct rectangle rect;       /* layer rectangle relative to the desktop client area */
+    unsigned int   z_order;      /* z-order of the layer */
+    unsigned int   flags;        /* DESKTOP_LAYER_FLAG_* */
+@END
+/* set_desktop_layer flags */
+#define DESKTOP_LAYER_FLAG_VISIBLE  0x01  /* layer is visible */
+#define DESKTOP_LAYER_FLAG_REMOVE   0x02  /* remove the layer registration */
+
+
+/* Get the virtual desktop layers registered on a desktop window */
+@REQ(get_desktop_layers)
+    user_handle_t  desktop;      /* handle to the desktop window */
+    unsigned int   since_seq;    /* only return the layers if the sequence changed, 0 for all */
+    unsigned int   offset;       /* first layer to return */
+    unsigned int   count;        /* maximum number of layers to return, 0 for all */
+@REPLY
+    unsigned int   seq;          /* current layer change sequence */
+    unsigned int   total;        /* total number of registered layers */
+    VARARG(layers,bytes);        /* array of struct desktop_layer */
 @END
 
 
