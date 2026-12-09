@@ -20,6 +20,11 @@
 # Desktop value new processes stay on the normal Default desktop; without the
 # Desktops value Wine falls back to an 800x600 auto-started desktop.
 #
+# For DESKTOP_NAME=Default an unset Desktop value resolves to Default, but
+# Desktops\Default still sets the size when Wine starts that desktop
+# implicitly.  For any other name (e.g. vd) both values are required: without
+# Desktop=vd new processes stay on the Default desktop and I2 fails.
+#
 # All processes are cleaned up with a WINEPREFIX-scoped wineserver -k; the
 # script never uses a global pkill.
 set -uo pipefail
