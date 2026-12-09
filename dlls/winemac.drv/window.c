@@ -40,6 +40,16 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 
+/* Window property set by explorer on the desktop window of a virtual desktop
+ * (see programs/explorer/desktop.c).  It is visible from every process. */
+static const WCHAR virtual_desktop_propW[] = {'_','_','w','i','n','e','_','v','i','r','t','u','a','l','_','d','e','s','k','t','o','p',0};
+
+
+static BOOL is_virtual_desktop_window(HWND desktop)
+{
+    return desktop && NtUserGetProp(desktop, virtual_desktop_propW) != 0;
+}
+
 
 static pthread_mutex_t win_data_mutex;
 static CFMutableDictionaryRef win_datas;
@@ -51,6 +61,7 @@ static unsigned int activate_on_focus_time;
  * posts WM_WINE_DESKTOP_LAYER_CHANGED when the registration list changes; see
  * sync_desktop_layers(). */
 static HWND desktop_layer_hwnd;                 /* desktop window the layers are hosted in */
+static HWND virtual_desktop_hwnd;               /* desktop window of the virtual desktop, if any */
 static uint32_t *hosted_layer_contexts;         /* CAContext ids currently hosted */
 static unsigned int hosted_layer_count;
 
@@ -61,6 +72,169 @@ static void desktop_layers_window_changed(HWND hwnd)
 {
     if (desktop_layer_hwnd && hwnd == desktop_layer_hwnd)
         macdrv_host_layer_update_all();
+}
+
+
+/***********************************************************************
+ *              is_virtual_desktop_child
+ *
+ * A window is rendered as a layer of the virtual desktop window (instead of
+ * getting a Cocoa window of its own) when it is a top-level window of a
+ * virtual desktop, i.e. it is a direct child of the desktop window.
+ */
+static BOOL is_virtual_desktop_child(HWND hwnd)
+{
+    HWND desktop;
+
+    if (!hwnd || !(desktop = NtUserGetDesktopWindow()) || hwnd == desktop)
+        return FALSE;
+    if (!is_virtual_desktop_window(desktop)) return FALSE;
+    return NtUserGetAncestor(hwnd, GA_PARENT) == desktop;
+}
+
+
+/***********************************************************************
+ *              get_desktop_layer_z_order
+ *
+ * Compute a comparable stacking order for a child of the desktop window:
+ * the number of sibling windows below it.  Larger values are closer to the
+ * viewer.
+ */
+static unsigned int get_desktop_layer_z_order(HWND hwnd)
+{
+    HWND win;
+    unsigned int z = 0;
+
+    for (win = NtUserGetWindowRelative(hwnd, GW_HWNDNEXT); win;
+         win = NtUserGetWindowRelative(win, GW_HWNDNEXT))
+        z++;
+    return z;
+}
+
+
+/***********************************************************************
+ *              set_desktop_layer
+ *
+ * Register, update or (with DESKTOP_LAYER_FLAG_REMOVE and a zero context id)
+ * remove this window in the wineserver's virtual desktop layer list.
+ */
+static void set_desktop_layer(HWND hwnd, uint32_t context_id, const RECT *rect,
+                              unsigned int z_order, unsigned int flags)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (!desktop || !hwnd) return;
+
+    SERVER_START_REQ(set_desktop_layer)
+    {
+        req->desktop = wine_server_user_handle(desktop);
+        req->child = wine_server_user_handle(hwnd);
+        req->context_id = context_id;
+        req->rect.left = rect ? rect->left : 0;
+        req->rect.top = rect ? rect->top : 0;
+        req->rect.right = rect ? rect->right : 0;
+        req->rect.bottom = rect ? rect->bottom : 0;
+        req->z_order = z_order;
+        req->flags = flags;
+        status = wine_server_call(req);
+    }
+    SERVER_END_REQ;
+
+    if (status) WARN("set_desktop_layer desktop %p child %p cid %u flags %#x failed status %#x\n",
+                     desktop, hwnd, context_id, flags, (unsigned int)status);
+}
+
+
+/***********************************************************************
+ *              sync_desktop_layer
+ *
+ * Push the current geometry and visibility of a virtual desktop child to the
+ * wineserver, where the host process picks it up.
+ */
+static void sync_desktop_layer(struct macdrv_win_data *data)
+{
+    LONG style;
+    RECT rect;
+    unsigned int flags = 0;
+
+    if (!data->desktop_layer_context) return;
+
+    style = NtUserGetWindowLongW(data->hwnd, GWL_STYLE);
+    rect = data->rects.visible;
+    if (rect.right <= rect.left) rect.right = rect.left + 1;
+    if (rect.bottom <= rect.top) rect.bottom = rect.top + 1;
+    if ((style & WS_VISIBLE) && !(style & WS_MINIMIZE))
+        flags |= DESKTOP_LAYER_FLAG_VISIBLE;
+
+    TRACE("layer context %u child %p desktop %p rect %s z %u flags %#x\n",
+          data->desktop_layer_context, data->hwnd, NtUserGetDesktopWindow(), wine_dbgstr_rect(&rect),
+          get_desktop_layer_z_order(data->hwnd), flags);
+
+    set_desktop_layer(data->hwnd, data->desktop_layer_context, &rect,
+                      get_desktop_layer_z_order(data->hwnd), flags);
+}
+
+
+/***********************************************************************
+ *              create_desktop_layer
+ *
+ * Create the CAContext for a virtual desktop child.  Returns TRUE if the
+ * window is hosted as a layer and must not get a Cocoa window.
+ */
+static BOOL create_desktop_layer(struct macdrv_win_data *data)
+{
+    if (data->desktop_layer_context) return TRUE;
+    if (!is_virtual_desktop_child(data->hwnd)) return FALSE;
+
+    if (!(data->desktop_layer_context = macdrv_create_virtual_desktop_layer()))
+    {
+        ERR("failed to create layer context for window %p\n", data->hwnd);
+        return FALSE;
+    }
+
+    TRACE("window %p hosted as layer context %u\n", data->hwnd, data->desktop_layer_context);
+    sync_desktop_layer(data);
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *              destroy_desktop_layer
+ *
+ * Unregister and destroy the CAContext of a virtual desktop child.
+ */
+static void destroy_desktop_layer(struct macdrv_win_data *data)
+{
+    if (!data->desktop_layer_context) return;
+
+    TRACE("removing layer context %u of window %p\n", data->desktop_layer_context, data->hwnd);
+
+    set_desktop_layer(data->hwnd, 0, NULL, 0, DESKTOP_LAYER_FLAG_REMOVE);
+    macdrv_destroy_virtual_desktop_layer(data->desktop_layer_context);
+    data->desktop_layer_context = 0;
+}
+
+
+/***********************************************************************
+ *              get_virtual_desktop_frame
+ *
+ * The virtual desktop window has its Win32 origin at (0,0) but must be
+ * placed on the secondary screen.  Return its Cocoa frame (in Wine window
+ * coordinates) centered in the screen's visible area.
+ */
+static CGRect get_virtual_desktop_frame(const RECT *visible)
+{
+    CGRect frame = cgrect_from_rect(*visible);
+    CGRect screen = macdrv_get_virtual_desktop_screen_rect();
+
+    if (!CGRectIsNull(screen) && !CGRectIsEmpty(screen))
+    {
+        frame.origin.x = screen.origin.x + (screen.size.width - frame.size.width) / 2;
+        frame.origin.y = screen.origin.y + (screen.size.height - frame.size.height) / 2;
+    }
+
+    return frame;
 }
 
 
@@ -469,7 +643,7 @@ static void sync_window_min_max_info(HWND hwnd)
  */
 static void create_cocoa_window(struct macdrv_win_data *data)
 {
-    struct macdrv_thread_data *thread_data = macdrv_init_thread_data();
+    struct macdrv_thread_data *thread_data;
     WCHAR text[1024];
     struct macdrv_window_features wf;
     CGRect frame;
@@ -478,6 +652,12 @@ static void create_cocoa_window(struct macdrv_win_data *data)
     COLORREF key;
     BYTE alpha;
     DWORD layered_flags;
+
+    thread_data = macdrv_init_thread_data();
+
+    /* Windows of a virtual desktop are rendered as layers inside the desktop
+     * window instead of getting a Cocoa window of their own. */
+    if (create_desktop_layer(data)) return;
 
     if ((win_rgn = NtGdiCreateRectRgn(0, 0, 0, 0)) &&
         NtUserGetWindowRgnEx(data->hwnd, win_rgn, 0) == ERROR)
@@ -777,6 +957,11 @@ static void sync_window_position(struct macdrv_win_data *data, UINT swp_flags, c
     if (data->cocoa_window)
     {
         if (data->minimized) return;
+
+        /* The virtual desktop window has its Win32 origin at (0,0) but lives
+         * on the secondary screen; do not move it back to the primary one. */
+        if (virtual_desktop_hwnd && data->hwnd == virtual_desktop_hwnd)
+            frame = get_virtual_desktop_frame(&data->rects.visible);
 
         constrain_window_frame(&frame.origin, &frame.size);
         if (frame.size.width < 1 || frame.size.height < 1)
@@ -1187,28 +1372,25 @@ struct macdrv_client_surface *macdrv_client_surface_create(HWND hwnd)
     return surface;
 }
 
-static void create_virtual_desktop_window(HWND hwnd, unsigned int width, unsigned int height)
+static void create_virtual_desktop_window(HWND hwnd, const struct window_rects *rects)
 {
     struct macdrv_win_data *data;
-    RECT rect = {0, 0, width, height};
-    struct window_rects rects = {.window = rect, .visible = rect, .client = rect};
-
     DWORD owner_pid = 0;
 
     NtUserGetWindowThread( hwnd, &owner_pid );
     if (owner_pid != (DWORD)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess) return;
 
+    virtual_desktop_hwnd = hwnd;
+
     data = get_win_data(hwnd);
     if (!data)
     {
         if (!(data = alloc_win_data(hwnd))) return;
-        data->rects = rects;
+        data->rects = *rects;
         create_cocoa_window(data);
         if (data->cocoa_window)
         {
-            CGRect screen = CGDisplayBounds(CGMainDisplayID()), frame = cgrect_from_rect(rect);
-            frame.origin.x = screen.origin.x + (screen.size.width - frame.size.width) / 2;
-            frame.origin.y = screen.origin.y + (screen.size.height - frame.size.height) / 2;
+            CGRect frame = get_virtual_desktop_frame(&rects->visible);
             macdrv_set_cocoa_window_frame(data->cocoa_window, &frame);
             macdrv_order_cocoa_window(data->cocoa_window, NULL, NULL, TRUE);
             desktop_layer_hwnd = hwnd;
@@ -1217,8 +1399,13 @@ static void create_virtual_desktop_window(HWND hwnd, unsigned int width, unsigne
     }
     else
     {
-        data->rects = rects;
+        data->rects = *rects;
         sync_window_position(data, FALSE, FALSE);
+        if (data->cocoa_window && desktop_layer_hwnd != hwnd)
+        {
+            desktop_layer_hwnd = hwnd;
+            macdrv_host_layer_set_window(data->cocoa_window);
+        }
     }
     release_win_data(data);
 }
@@ -1264,9 +1451,13 @@ void macdrv_SetDesktopWindow(HWND hwnd)
 
     /* A virtual desktop is a desktop window smaller than the Mac screen.
      * Give it a real Cocoa window (with win data and surface) so it is visible. */
-    if (width && height &&
-        (width != CGRectGetWidth(macdrv_get_desktop_rect()) || height != CGRectGetHeight(macdrv_get_desktop_rect())))
-        create_virtual_desktop_window(hwnd, width, height);
+    if (width && height && is_virtual_desktop_window(hwnd))
+    {
+        RECT rect = {0, 0, width, height};
+        struct window_rects rects = {.window = rect, .visible = rect, .client = rect};
+
+        create_virtual_desktop_window(hwnd, &rects);
+    }
 
     set_app_icon();
 }
@@ -1310,6 +1501,17 @@ void macdrv_DestroyWindow(HWND hwnd)
     if (data->drag_event) NtSetEvent(data->drag_event, NULL);
 
     destroy_cocoa_window(data);
+    destroy_desktop_layer(data);
+
+    if (hwnd == virtual_desktop_hwnd)
+    {
+        virtual_desktop_hwnd = 0;
+        if (desktop_layer_hwnd == hwnd)
+        {
+            desktop_layer_hwnd = 0;
+            macdrv_host_layer_set_window(NULL);
+        }
+    }
 
     if (data->d3dmetal_client_surfaces) CFRelease(data->d3dmetal_client_surfaces);
 
@@ -1381,8 +1583,9 @@ void macdrv_SetParent(HWND hwnd, HWND parent, HWND old_parent)
     {
         if (old_parent == NtUserGetDesktopWindow())
         {
-            /* destroy the old Mac window */
+            /* destroy the old Mac window or virtual desktop layer */
             destroy_cocoa_window(data);
+            destroy_desktop_layer(data);
         }
     }
     else  /* new top level window */
@@ -1776,15 +1979,32 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
  */
 BOOL macdrv_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects)
 {
-    struct macdrv_win_data *data = get_win_data(hwnd);
+    struct macdrv_win_data *data;
     BOOL ret = FALSE;
 
     TRACE("hwnd %p, swp_flags %04x, shaped %u, rects %s\n", hwnd, swp_flags, shaped, debugstr_window_rects(rects));
 
+    if (hwnd == NtUserGetDesktopWindow())
+    {
+        /* Create the Cocoa window of a virtual desktop when its size first
+         * becomes known; at desktop window creation time the server still
+         * reports a zero-sized window. */
+        if (is_virtual_desktop_window(hwnd) && !IsRectEmpty(&rects->window))
+            create_virtual_desktop_window(hwnd, rects);
+
+        if (!(data = get_win_data(hwnd))) return FALSE;
+        ret = !!data->cocoa_window;
+        release_win_data(data);
+        return ret;
+    }
+
+    data = get_win_data(hwnd);
     if (!data && !(data = macdrv_create_win_data(hwnd, rects))) return FALSE; /* use default surface */
     data->shaped = shaped;
 
-    ret = !!data->cocoa_window; /* use default surface if we don't have a window */
+    /* Layer-hosted virtual desktop children also need a real window surface
+     * even though they have no Cocoa window. */
+    ret = !!(data->cocoa_window || data->desktop_layer_context);
     release_win_data(data);
 
     return ret;
@@ -1835,6 +2055,12 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
 
     TRACE("win %p/%p new_rects %s style %08x flags %08x surface %p\n", hwnd, data->cocoa_window,
           debugstr_window_rects(new_rects), new_style, swp_flags, surface);
+
+    if (data->desktop_layer_context)
+    {
+        data->on_screen = (new_style & WS_VISIBLE) && !(new_style & WS_MINIMIZE);
+        sync_desktop_layer(data);
+    }
 
     if (!data->cocoa_window) goto done;
 
@@ -1926,6 +2152,13 @@ void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event)
     BOOL being_dragged;
 
     if (!hwnd) return;
+    if (virtual_desktop_hwnd && hwnd == virtual_desktop_hwnd)
+    {
+        /* The desktop window is deliberately placed on another screen than
+         * the one its Win32 coordinates point at; ignore its frame events so
+         * that it is not moved back. */
+        return;
+    }
     if (!(data = get_win_data(hwnd))) return;
     if (!data->on_screen || data->minimized)
     {

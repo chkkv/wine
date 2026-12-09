@@ -47,6 +47,7 @@ struct macdrv_window_surface
 {
     struct window_surface   header;
     macdrv_window           window;
+    uint32_t                desktop_layer_context;  /* virtual desktop layer, or 0 */
     CGDataProviderRef       provider;
 };
 
@@ -85,10 +86,52 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
     CGImageAlphaInfo alpha_info = (window_surface->alpha_mask ? kCGImageAlphaPremultipliedFirst : kCGImageAlphaNoneSkipFirst);
     CGColorSpaceRef colorspace;
     CGImageRef image;
+    int stride = color_info->bmiHeader.biSizeImage / abs(color_info->bmiHeader.biHeight);
+    int image_width = color_info->bmiHeader.biWidth;
+    int image_height = abs(color_info->bmiHeader.biHeight);
 
     colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    image = CGImageCreate(color_info->bmiHeader.biWidth, abs(color_info->bmiHeader.biHeight), 8, 32,
-                          color_info->bmiHeader.biSizeImage / abs(color_info->bmiHeader.biHeight), colorspace,
+
+    if (surface->desktop_layer_context)
+    {
+        /* Virtual desktop child: feed the window surface to the CAContext
+         * instead of a Cocoa window.  The surface is larger than the window
+         * (its size is rounded up), so restrict the image to the top-left
+         * window-sized area; rows start at the top in a top-down DIB. */
+        struct macdrv_win_data *data;
+        RECT visible = *rect;
+        int width, height;
+
+        if ((data = get_win_data(window_surface->hwnd)))
+        {
+            visible = data->rects.visible;
+            release_win_data(data);
+        }
+
+        width = visible.right - visible.left;
+        height = visible.bottom - visible.top;
+        if (width < 1 || height < 1) width = height = 0;
+        if (width > image_width) width = image_width;
+        if (height > image_height) height = image_height;
+
+        if (width && height)
+        {
+            image = CGImageCreate(width, height, 8, 32, stride, colorspace,
+                                  alpha_info | kCGBitmapByteOrder32Little, surface->provider,
+                                  NULL, retina_on, kCGRenderingIntentDefault);
+            if (image)
+            {
+                macdrv_update_virtual_desktop_layer(surface->desktop_layer_context, image,
+                                                    CGRectMake(0.0, 0.0, width, height));
+                CGImageRelease(image);
+            }
+        }
+
+        CGColorSpaceRelease(colorspace);
+        return TRUE;
+    }
+
+    image = CGImageCreate(image_width, image_height, 8, 32, stride, colorspace,
                           alpha_info | kCGBitmapByteOrder32Little, surface->provider, NULL, retina_on, kCGRenderingIntentDefault);
     CGColorSpaceRelease(colorspace);
 
@@ -150,7 +193,7 @@ static struct macdrv_window_surface *get_mac_surface(struct window_surface *surf
 /***********************************************************************
  *              create_surface
  */
-static struct window_surface *create_surface(HWND hwnd, macdrv_window window, const RECT *rect)
+static struct window_surface *create_surface(HWND hwnd, struct macdrv_win_data *data, const RECT *rect)
 {
     struct macdrv_window_surface *surface;
     int width = rect->right - rect->left, height = rect->bottom - rect->top;
@@ -200,7 +243,8 @@ static struct window_surface *create_surface(HWND hwnd, macdrv_window window, co
     else
     {
         surface = get_mac_surface(window_surface);
-        surface->window = window;
+        surface->window = data->cocoa_window;
+        surface->desktop_layer_context = data->desktop_layer_context;
         surface->provider = provider;
     }
 
@@ -228,7 +272,7 @@ BOOL macdrv_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_rec
         data->ulw_layered = TRUE;
     }
 
-    *surface = create_surface(hwnd, data->cocoa_window, surface_rect);
+    *surface = create_surface(hwnd, data, surface_rect);
 
     release_win_data(data);
     return TRUE;

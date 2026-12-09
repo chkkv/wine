@@ -27,6 +27,7 @@
 #include <dlfcn.h>
 
 #import "cocoa_window.h"
+#include "vd_layer_producer.h"
 
 typedef uint32_t macdrv_ca_context_id;
 
@@ -3417,6 +3418,53 @@ macdrv_window macdrv_create_cocoa_window(const struct macdrv_window_features* wf
     });
 
     return (macdrv_window)window;
+}
+
+/***********************************************************************
+ *              macdrv_create_virtual_desktop_layer
+ *
+ * Create a CAContext for a window which is rendered as a layer inside the
+ * virtual desktop window.  Core Animation requires the main thread.
+ */
+uint32_t macdrv_create_virtual_desktop_layer(void)
+{
+    __block uint32_t context_id = 0;
+
+    OnMainThread(^{
+        context_id = macdrv_create_layer_context();
+    });
+
+    return context_id;
+}
+
+/***********************************************************************
+ *              macdrv_update_virtual_desktop_layer
+ *
+ * Replace the contents of a virtual desktop layer.
+ */
+void macdrv_update_virtual_desktop_layer(uint32_t context_id, CGImageRef image, CGRect bounds)
+{
+    if (!context_id || !image) return;
+
+    CGImageRetain(image);
+    OnMainThread(^{
+        macdrv_update_layer_contents(context_id, image, bounds);
+        CGImageRelease(image);
+    });
+}
+
+/***********************************************************************
+ *              macdrv_destroy_virtual_desktop_layer
+ *
+ * Invalidate a virtual desktop layer context.
+ */
+void macdrv_destroy_virtual_desktop_layer(uint32_t context_id)
+{
+    if (!context_id) return;
+
+    OnMainThread(^{
+        macdrv_destroy_layer_context(context_id);
+    });
 }
 
 /***********************************************************************

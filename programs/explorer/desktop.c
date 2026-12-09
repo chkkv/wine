@@ -994,8 +994,17 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
         {
         case SC_CLOSE:
             ExitWindows( 0, 0 );
+            /* ExitWindows only ends the session; quit the desktop process as
+             * well so that closing the desktop does not leave explorer.exe
+             * behind. */
+            PostQuitMessage( 0 );
             return 0;
         }
+        break;
+
+    case WM_ENDSESSION:
+        /* Backup path when the session is ended by another process. */
+        if (wp) PostQuitMessage( 0 );
         break;
 
     case WM_CLOSE:
@@ -1470,6 +1479,11 @@ void manage_desktop( WCHAR *arg )
         /* create the HWND_MESSAGE parent */
         CreateWindowExW( 0, L"Message", NULL, WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                          0, 0, 100, 100, 0, 0, 0, NULL );
+
+        /* Tell the graphics driver that windows of this desktop are rendered
+         * as layers inside the desktop window. */
+        if (!using_root && name && width && height)
+            SetPropW( hwnd, L"__wine_virtual_desktop", (HANDLE)1 );
 
         desktop_orig_wndproc = (WNDPROC)SetWindowLongPtrW( hwnd, GWLP_WNDPROC,
             (LONG_PTR)desktop_wnd_proc );

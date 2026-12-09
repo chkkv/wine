@@ -193,6 +193,11 @@ struct macdrv_win_data
     unsigned int        minimized : 1;          /* is window minimized? */
     unsigned int        fullscreen : 1;         /* is the window visible rect fullscreen? (unrelated to native AppKit/Cocoa fullscreen) */
 
+    /* Virtual desktop compositing: CAContext id of the layer which renders
+     * this window in the desktop window, or 0 if the window is not a virtual
+     * desktop child.  Such windows have no Cocoa window of their own. */
+    uint32_t            desktop_layer_context;
+
     /* GPTK/D3DMetal client surfaces attached to this window. */
     CFMutableArrayRef   d3dmetal_client_surfaces;
 };

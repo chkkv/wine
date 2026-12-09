@@ -266,6 +266,16 @@ extern void macdrv_free_adapters(struct macdrv_adapter* adapters);
 extern int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** monitors, int* count);
 extern void macdrv_free_monitors(struct macdrv_monitor* monitors, int monitor_count);
 
+/* Virtual desktop (see docs/virtual-desktop-compositor.md).  The screen
+ * rectangle is in Wine window coordinates; index 0 is the primary screen and
+ * index 1 (when present) is used for the virtual desktop window. */
+extern CGRect macdrv_get_virtual_desktop_screen_rect(void);
+
+/* Main-thread wrappers around the CAContext layer producer. */
+extern uint32_t macdrv_create_virtual_desktop_layer(void);
+extern void macdrv_update_virtual_desktop_layer(uint32_t context_id, CGImageRef image, CGRect bounds);
+extern void macdrv_destroy_virtual_desktop_layer(uint32_t context_id);
+
 
 /* event */
 enum {
