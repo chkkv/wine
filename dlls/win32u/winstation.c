@@ -477,6 +477,8 @@ HDESK WINAPI NtUserCreateDesktopEx( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *dev
     SERVER_START_REQ( create_desktop )
     {
         req->flags      = flags;
+        req->width      = devmode ? devmode->dmPelsWidth : 0;
+        req->height     = devmode ? devmode->dmPelsHeight : 0;
         req->access     = access;
         req->attributes = attr->Attributes;
         wine_server_add_data( req, attr->ObjectName->Buffer, attr->ObjectName->Length );

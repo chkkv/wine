@@ -2111,6 +2111,8 @@ static void dump_enum_winstation_reply( const struct enum_winstation_reply *req 
 static void dump_create_desktop_request( const struct create_desktop_request *req )
 {
     fprintf( stderr, " flags=%08x", req->flags );
+    fprintf( stderr, ", width=%08x", req->width );
+    fprintf( stderr, ", height=%08x", req->height );
     fprintf( stderr, ", access=%08x", req->access );
     fprintf( stderr, ", attributes=%08x", req->attributes );
     dump_varargs_unicode_str( ", name=", cur_size );

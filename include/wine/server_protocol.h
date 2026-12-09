@@ -998,6 +998,8 @@ struct shared_cursor
 typedef volatile struct
 {
     unsigned int         flags;
+    unsigned int         width;
+    unsigned int         height;
     struct shared_cursor cursor;
     unsigned char        keystate[256];
     unsigned __int64     monitor_serial;
@@ -4110,6 +4112,8 @@ struct create_desktop_request
 {
     struct request_header __header;
     unsigned int flags;
+    unsigned int width;
+    unsigned int height;
     unsigned int access;
     unsigned int attributes;
     /* VARARG(name,unicode_str); */
@@ -7150,6 +7154,6 @@ union generic_reply
     struct d3dkmt_mutex_release_reply d3dkmt_mutex_release_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1811
+#define SERVER_PROTOCOL_VERSION 1812
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

@@ -1071,8 +1071,14 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
         break;
 
     case WM_ENDSESSION:
-        /* Backup path when the session is ended by another process. */
-        if (wp) PostQuitMessage( 0 );
+        /* Backup path when the session is ended by another process, including
+         * an abnormal shutdown request: don't leave the hidden shell explorer
+         * of this desktop running behind. */
+        if (wp)
+        {
+            terminate_desktop_shell_processes();
+            PostQuitMessage( 0 );
+        }
         break;
 
     case WM_CLOSE:
@@ -1359,6 +1365,27 @@ static const char *debugstr_devmodew( const DEVMODEW *devmode )
                              position );
 }
 
+/* Apply the virtual desktop size to the display settings.  Kept separate from
+ * initialize_display_settings() so that a second explorer process reusing an
+ * active desktop can resize that desktop without installing a display
+ * settings restorer (and its message window) on a desktop it does not own. */
+static void apply_display_mode( unsigned int width, unsigned int height )
+{
+    DEVMODEW devmode =
+    {
+        .dmSize = sizeof(DEVMODEW),
+        .dmFields = DM_PELSWIDTH | DM_PELSHEIGHT,
+        .dmPelsWidth = width,
+        .dmPelsHeight = height,
+    };
+
+    if (using_root) return;
+
+    /* in virtual desktop mode, set the primary display settings to match desktop size */
+    if (ChangeDisplaySettingsExW( NULL, &devmode, 0, CDS_GLOBAL | CDS_UPDATEREGISTRY, NULL ))
+        ERR( "Failed to set primary display settings.\n" );
+}
+
 static void initialize_display_settings( unsigned int width, unsigned int height )
 {
     DISPLAY_DEVICEW device = {.cb = sizeof(DISPLAY_DEVICEW)};
@@ -1382,20 +1409,7 @@ static void initialize_display_settings( unsigned int width, unsigned int height
             ERR( "Failed to initialize registry display settings for %s.\n", debugstr_w( device.DeviceName ) );
     }
 
-    if (!using_root)
-    {
-        DEVMODEW devmode =
-        {
-            .dmSize = sizeof(DEVMODEW),
-            .dmFields = DM_PELSWIDTH | DM_PELSHEIGHT,
-            .dmPelsWidth = width,
-            .dmPelsHeight = height,
-        };
-
-        /* in virtual desktop mode, set the primary display settings to match desktop size */
-        if (ChangeDisplaySettingsExW( NULL, &devmode, 0, flags, NULL ))
-            ERR( "Failed to set primary display settings.\n" );
-    }
+    apply_display_mode( width, height );
 
     thread = CreateThread( NULL, 0, display_settings_restorer_thread, NULL, 0, NULL );
     if (thread) CloseHandle( thread );
@@ -1575,6 +1589,18 @@ void manage_desktop( WCHAR *arg )
         {
             pShellDDEInit( TRUE );
         }
+    }
+    else
+    {
+        /* Reusing an active desktop: the desktop window is already owned by
+         * another process (a desktop-class window cannot be created twice on
+         * the same desktop).  CreateDesktopW() has refreshed the size stored
+         * on the desktop object; apply it so that the existing desktop window
+         * is resized, then let the current owner keep running the desktop. */
+        TRACE( "desktop %s already has a window (error %lu), updating size\n",
+               debugstr_w(name), GetLastError() );
+        if (!using_root && name && width && height) apply_display_mode( width, height );
+        ExitProcess( 0 );
     }
 
     /* if we have a command line, execute it */
