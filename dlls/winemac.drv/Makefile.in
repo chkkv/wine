@@ -38,6 +38,8 @@ SOURCES = \
 	opengl.c \
 	surface.c \
 	systray.c \
+	vd_layer_host.c \
+	vd_layer_producer.c \
 	vulkan.c \
 	window.c \
 	winemac.rc

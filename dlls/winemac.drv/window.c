@@ -36,6 +36,7 @@
 
 #include "macdrv.h"
 #include "wine/server.h"
+#include "vd_layer_host.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 
@@ -44,6 +45,23 @@ static pthread_mutex_t win_data_mutex;
 static CFMutableDictionaryRef win_datas;
 
 static unsigned int activate_on_focus_time;
+
+/* Cross-process virtual desktop compositing: the desktop window hosts the
+ * CALayerHosts of the child layers registered in the wineserver.  The server
+ * posts WM_WINE_DESKTOP_LAYER_CHANGED when the registration list changes; see
+ * sync_desktop_layers(). */
+static HWND desktop_layer_hwnd;                 /* desktop window the layers are hosted in */
+static uint32_t *hosted_layer_contexts;         /* CAContext ids currently hosted */
+static unsigned int hosted_layer_count;
+
+
+/* Re-apply the hosted layers after their container window changed visibility
+ * or stacking.  Only the virtual desktop window is of interest here. */
+static void desktop_layers_window_changed(HWND hwnd)
+{
+    if (desktop_layer_hwnd && hwnd == desktop_layer_hwnd)
+        macdrv_host_layer_update_all();
+}
 
 
 /* per-monitor DPI aware NtUserSetWindowPos call */
@@ -655,6 +673,7 @@ static void show_window(struct macdrv_win_data *data)
         activate = activate_on_focus_time && (NtGetTickCount() - activate_on_focus_time < 2000);
     macdrv_order_cocoa_window(data->cocoa_window, prev_window, next_window, activate);
     data->on_screen = TRUE;
+    desktop_layers_window_changed(data->hwnd);
 
     info.cbSize = sizeof(info);
     if (NtUserGetGUIThreadInfo(NtUserGetWindowThread(data->hwnd, NULL), &info) && info.hwndFocus &&
@@ -675,6 +694,7 @@ static void hide_window(struct macdrv_win_data *data)
     if (data->cocoa_window)
         macdrv_hide_cocoa_window(data->cocoa_window);
     data->on_screen = FALSE;
+    desktop_layers_window_changed(data->hwnd);
 }
 
 
@@ -1191,6 +1211,8 @@ static void create_virtual_desktop_window(HWND hwnd, unsigned int width, unsigne
             frame.origin.y = screen.origin.y + (screen.size.height - frame.size.height) / 2;
             macdrv_set_cocoa_window_frame(data->cocoa_window, &frame);
             macdrv_order_cocoa_window(data->cocoa_window, NULL, NULL, TRUE);
+            desktop_layer_hwnd = hwnd;
+            macdrv_host_layer_set_window(data->cocoa_window);
         }
     }
     else
@@ -1551,6 +1573,170 @@ void macdrv_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags)
 
 
 /**********************************************************************
+ *              fetch_desktop_layers
+ *
+ * Ask the wineserver for the layers registered on the desktop window.  When
+ * @since_seq still matches the current registration sequence the server skips
+ * the list and only reports the totals, so the caller has to check whether it
+ * got the whole list.
+ */
+static BOOL fetch_desktop_layers(HWND hwnd, unsigned int since_seq, struct desktop_layer *layers,
+                                 unsigned int capacity, unsigned int *total,
+                                 unsigned int *seq, unsigned int *count)
+{
+    NTSTATUS status;
+
+    *total = *seq = *count = 0;
+
+    SERVER_START_REQ(get_desktop_layers)
+    {
+        req->desktop = wine_server_user_handle(hwnd);
+        req->since_seq = since_seq;
+        req->offset = 0;
+        req->count = capacity;
+        if (capacity) wine_server_set_reply(req, layers, capacity * sizeof(*layers));
+        status = wine_server_call(req);
+        if (!status)
+        {
+            *total = reply->total;
+            *seq = reply->seq;
+            *count = wine_server_reply_size(reply) / sizeof(*layers);
+        }
+    }
+    SERVER_END_REQ;
+
+    if (status) WARN("get_desktop_layers failed status %#x\n", (unsigned int)status);
+    return !status;
+}
+
+
+/**********************************************************************
+ *              sync_desktop_layers
+ *
+ * Mirror the layer registrations of the desktop window into vd_layer_host:
+ * new context ids are added, known ones updated, and anything the server no
+ * longer reports is removed.
+ */
+static void sync_desktop_layers(HWND hwnd, unsigned int since_seq)
+{
+    struct desktop_layer local[32];
+    struct desktop_layer *layers = local;
+    unsigned int total, seq, count, i, j;
+    uint32_t *contexts = NULL;
+    unsigned int context_count = 0;
+
+    if (!fetch_desktop_layers(hwnd, since_seq, local, ARRAY_SIZE(local), &total, &seq, &count))
+        return;
+
+    /* Either the list did not fit into the stack buffer, or the server
+     * skipped it because the sequence wparam was still current. */
+    if (total > count)
+    {
+        if (!total) layers = NULL;
+        else
+        {
+            if (!(layers = calloc(total, sizeof(*layers)))) return;
+            if (!fetch_desktop_layers(hwnd, 0, layers, total, &total, &seq, &count))
+            {
+                free(layers);
+                return;
+            }
+        }
+    }
+
+    if (total && !(contexts = calloc(total, sizeof(*contexts))))
+    {
+        if (layers != local) free(layers);
+        return;
+    }
+
+    for (i = 0; i < count; i++)
+    {
+        const struct desktop_layer *layer = &layers[i];
+        CGRect rect = { { layer->rect.left, layer->rect.top },
+                        { layer->rect.right - layer->rect.left,
+                          layer->rect.bottom - layer->rect.top } };
+        BOOL visible = !!(layer->flags & DESKTOP_LAYER_FLAG_VISIBLE);
+        BOOL known = FALSE;
+
+        if ((layer->flags & DESKTOP_LAYER_FLAG_REMOVE) || !layer->context_id) continue;
+
+        for (j = 0; j < hosted_layer_count; j++)
+        {
+            if (hosted_layer_contexts[j] == layer->context_id)
+            {
+                known = TRUE;
+                break;
+            }
+        }
+
+        TRACE("layer context %u rect %d,%d-%d,%d z %u visible %u (%s)\n",
+              layer->context_id, layer->rect.left, layer->rect.top, layer->rect.right,
+              layer->rect.bottom, layer->z_order, visible, known ? "update" : "add");
+
+        if (known)
+            macdrv_host_layer_update(layer->context_id, rect, layer->z_order, visible);
+        else
+        {
+            macdrv_host_layer_add(layer->context_id, rect, layer->z_order);
+            if (!visible)
+                macdrv_host_layer_update(layer->context_id, rect, layer->z_order, FALSE);
+        }
+        contexts[context_count++] = layer->context_id;
+    }
+
+    /* Drop the layers which disappeared from the server list. */
+    for (j = 0; j < hosted_layer_count; )
+    {
+        BOOL still_hosted = FALSE;
+
+        for (i = 0; i < context_count; i++)
+        {
+            if (contexts[i] == hosted_layer_contexts[j])
+            {
+                still_hosted = TRUE;
+                break;
+            }
+        }
+
+        if (still_hosted) j++;
+        else
+        {
+            TRACE("removing layer context %u\n", hosted_layer_contexts[j]);
+            macdrv_host_layer_remove(hosted_layer_contexts[j]);
+            memmove(&hosted_layer_contexts[j], &hosted_layer_contexts[j + 1],
+                    (hosted_layer_count - j - 1) * sizeof(*hosted_layer_contexts));
+            hosted_layer_count--;
+        }
+    }
+
+    free(hosted_layer_contexts);
+    hosted_layer_contexts = contexts;
+    hosted_layer_count = context_count;
+
+    TRACE("hosting %u layer(s), server total %u seq %u\n", context_count, total, seq);
+
+    macdrv_host_layer_update_all();
+
+    if (layers != local) free(layers);
+}
+
+
+/**********************************************************************
+ *              macdrv_add_remote_layer
+ *
+ * Host the layer context @context_id owned by another process in @window.
+ * Kept as the convenience entry point the layer API was originally declared
+ * with: bind the host to the window, then add the layer.
+ */
+void macdrv_add_remote_layer(void *window, uint32_t context_id, CGRect frame)
+{
+    macdrv_host_layer_set_window(window);
+    macdrv_host_layer_add(context_id, frame, 0);
+}
+
+
+/**********************************************************************
  *              WindowMessage   (MACDRV.@)
  */
 LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1571,6 +1757,12 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS:
         activate_on_following_focus();
         TRACE("WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS time %u\n", activate_on_focus_time);
+        return 0;
+    case WM_WINE_DESKTOP_LAYER_CHANGED:
+        /* wparam is the layer registration sequence at the time the server
+         * posted the message. */
+        if (hwnd == desktop_layer_hwnd)
+            sync_desktop_layers(hwnd, (unsigned int)wp);
         return 0;
     }
 
@@ -1890,6 +2082,8 @@ void macdrv_window_did_minimize(HWND hwnd)
 {
     TRACE("win %p\n", hwnd);
 
+    desktop_layers_window_changed(hwnd);
+
     /* If all our windows are minimized, disable cursor clipping. */
     if (!macdrv_is_any_wine_window_visible())
         NtUserClipCursor(NULL);
@@ -1907,6 +2101,8 @@ void macdrv_window_did_unminimize(HWND hwnd)
     unsigned int style;
 
     TRACE("win %p\n", hwnd);
+
+    desktop_layers_window_changed(hwnd);
 
     if (!(data = get_win_data(hwnd))) return;
     if (!data->minimized) goto done;
