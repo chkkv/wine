@@ -8,6 +8,18 @@
 #   WINE=/tmp/vd-install/bin/wine \
 #   ./run.sh [I1_desktop_window] [I2_notepad_inside] [I8_normal_mode] [regress_cube32]
 #
+# DESKTOP_NAME selects the desktop (default "Default"; use DESKTOP_NAME=vd for
+# a second one) and DESKTOP_SIZE its size (default 1024x768).  Before starting
+# a desktop the script ensures:
+#
+#   HKCU\Software\Wine\Explorer\Desktop                = $DESKTOP_NAME
+#   HKCU\Software\Wine\Explorer\Desktops\$DESKTOP_NAME = $DESKTOP_SIZE
+#
+# in the test prefix, adding missing values with `wine reg add` and printing a
+# note.  Set SKIP_REG_SETUP=1 to manage these keys yourself.  Without the
+# Desktop value new processes stay on the normal Default desktop; without the
+# Desktops value Wine falls back to an 800x600 auto-started desktop.
+#
 # All processes are cleaned up with a WINEPREFIX-scoped wineserver -k; the
 # script never uses a global pkill.
 set -uo pipefail
@@ -24,7 +36,9 @@ CUBE=${CUBE:-$HERE/fixtures/cube32.exe}
 PASS=0; FAIL=0; FAILED=()
 
 mkdir -p "$ARTIFACTS" "$BUILD"
-[ -x "$BUILD/winlist" ] || clang -framework ApplicationServices "$HERE/tools/winlist.c" -o "$BUILD/winlist" || exit 1
+if [ ! -x "$BUILD/winlist" ] || [ "$HERE/tools/winlist.c" -nt "$BUILD/winlist" ]; then
+    clang -framework ApplicationServices "$HERE/tools/winlist.c" -o "$BUILD/winlist" || exit 1
+fi
 
 wine() { WINEPREFIX="$PREFIX" "$WINE" "$@"; }
 windows() { "$BUILD/winlist"; }
@@ -40,9 +54,30 @@ stop_prefix()
     sleep 1
 }
 
+# Make sure new processes in the test prefix are routed to DESKTOP_NAME and
+# that Wine uses DESKTOP_SIZE for that desktop.  Wine resolves the desktop
+# name from HKCU\Software\Wine\Explorer\Desktop and the size from
+# HKCU\...\Explorer\Desktops\<name> (an AppDefaults\<exe>\Explorer\Desktop
+# value would override it for that executable).  The size is written first:
+# writing the Desktop value makes the next wine process auto-start explorer
+# for that desktop, and it must already see the final size.
+ensure_desktop_registry()
+{
+    [ "${SKIP_REG_SETUP:-0}" = "1" ] && { echo "  registry setup skipped (SKIP_REG_SETUP=1)"; return 0; }
+    echo "  registry: ensure HKCU\\Software\\Wine\\Explorer\\Desktop=$DESKTOP_NAME"
+    echo "  registry: ensure HKCU\\Software\\Wine\\Explorer\\Desktops\\$DESKTOP_NAME=$DESKTOP_SIZE"
+    wine reg add 'HKCU\Software\Wine\Explorer\Desktops' /v "$DESKTOP_NAME" /d "$DESKTOP_SIZE" /f \
+        >"$ARTIFACTS/reg-desktops.log" 2>&1 || \
+        echo "  warning: could not set Desktops\\$DESKTOP_NAME (see $ARTIFACTS/reg-desktops.log)"
+    wine reg add 'HKCU\Software\Wine\Explorer' /v Desktop /d "$DESKTOP_NAME" /f \
+        >"$ARTIFACTS/reg-desktop.log" 2>&1 || \
+        echo "  warning: could not set Desktop=$DESKTOP_NAME (see $ARTIFACTS/reg-desktop.log)"
+    stop_prefix
+}
+
 desktop_windows()
 {
-    windows | grep -i 'Wine Explorer' | grep -Ei 'Wine 桌面|Wine desktop'
+    windows | grep -i 'Wine Explorer' | grep -Ei 'Wine 桌面|Wine desktop' | large_windows
 }
 
 desktop_window_id()
@@ -53,6 +88,37 @@ desktop_window_id()
 notepad_windows()
 {
     windows | grep -Ei 'Notepad|记事本|记事'
+}
+
+# Keep only windows larger than 500x500.  Wine keeps hidden 500x500 helper
+# windows (shell/IME) around; CGWindowListCopyWindowInfo reports them as
+# ordinary windows, so filtering on size drops them without requiring a
+# particular screen or Space for the real window.
+large_windows()
+{
+    awk '
+        {
+            if (match($0, /bounds=[0-9.-]+,[0-9.-]+ [0-9.]+x[0-9.]+/)) {
+                b = substr($0, RSTART, RLENGTH)
+                sub(/bounds=/, "", b)
+                split(b, p, " ")
+                split(p[2], s, "x")
+                if (s[1] > 500 && s[2] > 500) print
+            }
+        }'
+}
+
+# Keep only on-screen windows larger than 500x500: the visible main window of
+# a normal application, as opposed to a hidden 500x500 helper.
+visible_main_windows()
+{
+    large_windows | grep -F 'onscreen=1'
+}
+
+# The visible main window, ignoring hidden 500x500 helper windows.
+notepad_main_windows()
+{
+    notepad_windows | visible_main_windows
 }
 
 wait_for_desktop()
@@ -68,6 +134,7 @@ wait_for_desktop()
 start_desktop()
 {
     stop_prefix
+    ensure_desktop_registry
     echo "  starting desktop $DESKTOP_NAME $DESKTOP_SIZE"
     WINEPREFIX="$PREFIX" WINEDEBUG=+macdrv "$WINE" explorer "/desktop=$DESKTOP_NAME,$DESKTOP_SIZE" \
         >"$ARTIFACTS/desktop.log" 2>&1 &
@@ -156,26 +223,26 @@ case_I2_notepad_inside()
 case_I8_normal_mode()
 {
     stop_prefix
-    echo "  deleting Desktop key before launching notepad"
+    echo "  deleting Desktop value before launching notepad"
     wine reg delete 'HKCU\Software\Wine\Explorer' /v Desktop /f >"$ARTIFACTS/I8-reg-delete.log" 2>&1 || true
-    # A wine invocation without a desktop key can auto-start a root explorer;
+    # A wine invocation without a desktop value can auto-start a root explorer;
     # stop it before testing notepad so that the two starts cannot race.
     stop_prefix
     if wine reg query 'HKCU\Software\Wine\Explorer' /v Desktop >>"$ARTIFACTS/I8-reg-delete.log" 2>&1; then
-        bad "I8 Desktop key deleted"
+        bad "I8 Desktop value deleted"
     else
-        ok "I8 Desktop key deleted"
+        ok "I8 Desktop value deleted"
     fi
     stop_prefix
 
-    echo "  launching notepad without a Desktop key"
+    echo "  launching notepad without a Desktop value"
     WINEPREFIX="$PREFIX" WINEDEBUG=+macdrv "$WINE" notepad >"$ARTIFACTS/I8-notepad.log" 2>&1 &
     local i line
     for i in $(seq 1 30); do
-        if notepad_windows | grep -q .; then break; fi
+        if notepad_main_windows | grep -q .; then break; fi
         sleep 0.5
     done
-    line=$(notepad_windows | head -1)
+    line=$(notepad_main_windows | head -1)
     if [ -n "$line" ]; then
         echo "  notepad window: $line"
         ok "I8 notepad runs in normal mode"
@@ -194,14 +261,17 @@ case_I8_normal_mode()
     stop_prefix
 }
 
+# 32-bit D3D9 smoke regression: the fixture creates a device, clears/presents
+# 120 frames and tears down.  It does not draw geometry (there is no rotating
+# cube); only device/present/teardown safety is covered.
 case_regress_cube32()
 {
-    [ -f "$CUBE" ] || { bad "regress cube32 fixture missing ($CUBE)"; return; }
+    [ -f "$CUBE" ] || { bad "regress D3D9 smoke fixture missing ($CUBE)"; return; }
     local i log okc=0
     for i in 1 2 3; do
         stop_prefix
         log="$ARTIFACTS/cube32-$i.log"
-        echo "  cube32 run $i"
+        echo "  D3D9 smoke fixture (cube32.exe) run $i"
         WINEPREFIX="$PREFIX" WINEDEBUG=-all "$WINE" "$CUBE" >"$log" 2>&1 &
         local j
         for j in $(seq 1 30); do
@@ -217,7 +287,7 @@ case_regress_cube32()
         fi
         stop_prefix
     done
-    [ "$okc" -eq 3 ] && ok "regress cube32 3/3" || bad "regress cube32 ($okc/3)"
+    [ "$okc" -eq 3 ] && ok "regress D3D9 smoke 3/3" || bad "regress D3D9 smoke ($okc/3)"
 }
 
 CASES=${*:-I1_desktop_window I2_notepad_inside I8_normal_mode regress_cube32}
