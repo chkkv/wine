@@ -197,6 +197,7 @@ struct macdrv_win_data
      * this window in the desktop window, or 0 if the window is not a virtual
      * desktop child.  Such windows have no Cocoa window of their own. */
     uint32_t            desktop_layer_context;
+    unsigned int        desktop_layer_registered : 1; /* current layer is in the server registry */
 
     /* GPTK/D3DMetal client surfaces attached to this window. */
     CFMutableArrayRef   d3dmetal_client_surfaces;

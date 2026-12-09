@@ -1,89 +1,233 @@
 #!/bin/bash
-# Virtual desktop acceptance test skeleton.
-# Usage: WINEPREFIX=~/.wine WINE=~/.local/opt/wine/bin/wine ./run.sh [case...]
+# Virtual desktop acceptance tests.
+#
+# The tests use a disposable copy of an existing Wine prefix.  They never
+# touch ~/.wine or the user's installed Wine.  Usage:
+#
+#   WINEPREFIX=/tmp/vd-test-prefix \
+#   WINE=/tmp/vd-install/bin/wine \
+#   ./run.sh [I1_desktop_window] [I2_notepad_inside] [I8_normal_mode] [regress_cube32]
+#
+# All processes are cleaned up with a WINEPREFIX-scoped wineserver -k; the
+# script never uses a global pkill.
 set -uo pipefail
+
 HERE=$(cd "$(dirname "$0")" && pwd)
 BUILD="$HERE/build"
-WINE=${WINE:-$HOME/.local/opt/wine/bin/wine}
-PREFIX=${WINEPREFIX:-$HOME/.wine}
+ARTIFACTS=${ARTIFACTS:-/tmp/vd-final-artifacts}
+WINE=${WINE:?set WINE to the wine binary built from this tree}
+PREFIX=${WINEPREFIX:?set WINEPREFIX to a disposable copy of an existing prefix}
+WINESERVER=${WINESERVER:-$(dirname "$WINE")/wineserver}
 DESKTOP_NAME=${DESKTOP_NAME:-Default}
 DESKTOP_SIZE=${DESKTOP_SIZE:-1024x768}
+CUBE=${CUBE:-$HERE/fixtures/cube32.exe}
 PASS=0; FAIL=0; FAILED=()
 
-mkdir -p "$BUILD"
+mkdir -p "$ARTIFACTS" "$BUILD"
 [ -x "$BUILD/winlist" ] || clang -framework ApplicationServices "$HERE/tools/winlist.c" -o "$BUILD/winlist" || exit 1
-[ -x "$BUILD/input" ] || clang -framework ApplicationServices "$HERE/tools/input.c" -o "$BUILD/input" || exit 1
 
-wine() { env WINEPREFIX="$PREFIX" "$WINE" "$@"; }
+wine() { WINEPREFIX="$PREFIX" "$WINE" "$@"; }
 windows() { "$BUILD/winlist"; }
-click() { "$BUILD/input" click "$@"; }
-type_text() { "$BUILD/input" type "$@"; }
-shot() { screencapture -x "$@"; }
-shot_window() { screencapture -x -l "$1" "$2"; }
+shot_window() { screencapture -x -l "$1" "$2" 2>/dev/null; }
 
 ok() { echo "PASS: $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); FAILED+=("$1"); }
 
-start_desktop() {
-  pkill -f 'explorer.exe /desktop' 2>/dev/null
-  sleep 1
-  ( wine explorer "/desktop=$DESKTOP_NAME,$DESKTOP_SIZE" >/tmp/vd-desktop.log 2>&1 & )
-  sleep 5
+# Kill only the processes belonging to the test prefix.
+stop_prefix()
+{
+    WINEPREFIX="$PREFIX" "$WINESERVER" -k >/dev/null 2>&1 || true
+    sleep 1
 }
 
-case_I1_desktop_window() {
-  start_desktop
-  local line
-  line=$(windows | grep -i 'Wine Explorer' | grep -Ei 'desktop|桌面' | head -1)
-  if [ -n "$line" ]; then
-    echo "  $line"
-    ok "I1 desktop window exists"
-  else
-    bad "I1 desktop window exists"
-  fi
+desktop_windows()
+{
+    windows | grep -i 'Wine Explorer' | grep -Ei 'Wine 桌面|Wine desktop'
 }
 
-case_I2_notepad_inside() {
-  start_desktop
-  ( wine notepad >/tmp/vd-notepad.log 2>&1 & )
-  sleep 6
-  local notepad desktop
-  notepad=$(windows | grep -i 'notepad.exe' | grep -Ei 'Notepad|记事' | head -1)
-  desktop=$(windows | grep -i 'Wine Explorer' | grep -Ei 'desktop|桌面' | head -1)
-  echo "  desktop: $desktop"
-  echo "  notepad: $notepad"
-  if [ -z "$notepad" ]; then bad "I2 notepad launched"; return; fi
-  if [ -z "$desktop" ]; then bad "I2 desktop missing"; return; fi
-  # Phase 1 goal: notepad must NOT be an independent on-screen NSWindow.
-  if echo "$notepad" | grep -q 'layer=0'; then
-    echo "  (note: notepad is still a normal window; layer composition pending)"
-  fi
-  ok "I2 notepad ran with desktop present"
+desktop_window_id()
+{
+    desktop_windows | head -1 | sed -n 's/.*id=\([0-9][0-9]*\).*/\1/p'
 }
 
-case_I8_normal_mode() {
-  pkill -f 'explorer.exe /desktop' 2>/dev/null
-  ( wine reg delete 'HKCU\Software\Wine\Explorer' /v Desktop /f >/dev/null 2>&1 & )
-  ( wine notepad >/tmp/vd-normal.log 2>&1 & )
-  sleep 6
-  if windows | grep -qi 'notepad.exe'; then ok "I8 normal mode notepad"; else bad "I8 normal mode notepad"; fi
-  pkill -f 'notepad.exe' 2>/dev/null
+notepad_windows()
+{
+    windows | grep -Ei 'Notepad|记事本|记事'
 }
 
-case_regress_cube32() {
-  local okc=0 i
-  for i in 1 2 3; do
-    ( wine /tmp/cubetest/cube32.exe >/tmp/vd-cube$i.log 2>&1 & )
-    sleep 4
-    if pgrep -f cube32 >/dev/null && ! grep -q 'Unhandled\|invalid frame' /tmp/vd-cube$i.log; then okc=$((okc+1)); fi
-    pkill -f cube32 2>/dev/null; pkill -9 -f winedbg 2>/dev/null; sleep 1
-  done
-  [ "$okc" -eq 3 ] && ok "regress cube32 3/3" || bad "regress cube32 ($okc/3)"
+wait_for_desktop()
+{
+    local i
+    for i in $(seq 1 30); do
+        if [ "$(desktop_windows | wc -l | tr -d ' ')" -ge 1 ]; then return 0; fi
+        sleep 0.5
+    done
+    return 1
+}
+
+start_desktop()
+{
+    stop_prefix
+    echo "  starting desktop $DESKTOP_NAME $DESKTOP_SIZE"
+    WINEPREFIX="$PREFIX" WINEDEBUG=+macdrv "$WINE" explorer "/desktop=$DESKTOP_NAME,$DESKTOP_SIZE" \
+        >"$ARTIFACTS/desktop.log" 2>&1 &
+    wait_for_desktop
+}
+
+# Wait for a layer context reported by the notepad process to be hosted with a
+# non-trivial rectangle.  Prints the context id on success.
+wait_for_layer()
+{
+    local np_log=$1 desktop_log=$2 ctx line i rect
+    for i in $(seq 1 40); do
+        for ctx in $(grep -o 'hosted as layer context [0-9][0-9]*' "$np_log" 2>/dev/null |
+                     awk '{print $NF}' | sort -u); do
+            line=$(grep -E "layer context $ctx rect .* visible 1" "$desktop_log" 2>/dev/null | tail -1)
+            if [ -n "$line" ]; then
+                rect=$(echo "$line" | sed -n 's/.*rect \([0-9-]*\),\([0-9-]*\)-\([0-9-]*\),\([0-9-]*\).*/\1 \2 \3 \4/p')
+                if [ -n "$rect" ]; then
+                    set -- $rect
+                    if [ $(( $3 - $1 )) -gt 1 ] && [ $(( $4 - $2 )) -gt 1 ]; then
+                        echo "$ctx"
+                        return 0
+                    fi
+                fi
+            fi
+        done
+        sleep 0.5
+    done
+    return 1
+}
+
+case_I1_desktop_window()
+{
+    start_desktop || { bad "I1 desktop window exists"; return; }
+    local count id
+    count=$(desktop_windows | wc -l | tr -d ' ')
+    echo "  desktop windows: $count"
+    desktop_windows | sed 's/^/  /'
+    if [ "$count" -eq 1 ]; then ok "I1 exactly one desktop window"; else bad "I1 exactly one desktop window (got $count)"; fi
+    id=$(desktop_window_id)
+    if [ -n "$id" ]; then
+        shot_window "$id" "$ARTIFACTS/I1-desktop.png"
+        ok "I1 desktop screenshot"
+    else
+        bad "I1 desktop screenshot"
+    fi
+    stop_prefix
+}
+
+case_I2_notepad_inside()
+{
+    start_desktop || { bad "I2 desktop start"; return; }
+    echo "  launching notepad"
+    WINEPREFIX="$PREFIX" WINEDEBUG=+macdrv "$WINE" notepad >"$ARTIFACTS/notepad.log" 2>&1 &
+    sleep 3
+
+    local ctx count id
+    if ctx=$(wait_for_layer "$ARTIFACTS/notepad.log" "$ARTIFACTS/desktop.log"); then
+        echo "  notepad layer context $ctx is hosted and visible"
+        ok "I2 notepad rendered as an embedded layer"
+    else
+        bad "I2 notepad rendered as an embedded layer"
+    fi
+
+    if notepad_windows | grep -q .; then
+        echo "  unexpected notepad NSWindows:"
+        notepad_windows | sed 's/^/  /'
+        bad "I2 no standalone notepad NSWindow"
+    else
+        ok "I2 no standalone notepad NSWindow"
+    fi
+
+    count=$(desktop_windows | wc -l | tr -d ' ')
+    if [ "$count" -eq 1 ]; then ok "I2 still exactly one desktop window"; else bad "I2 still exactly one desktop window (got $count)"; fi
+
+    id=$(desktop_window_id)
+    if [ -n "$id" ]; then
+        shot_window "$id" "$ARTIFACTS/I2-desktop-notepad.png"
+        ok "I2 desktop screenshot"
+    else
+        bad "I2 desktop screenshot"
+    fi
+    stop_prefix
+}
+
+case_I8_normal_mode()
+{
+    stop_prefix
+    echo "  deleting Desktop key before launching notepad"
+    wine reg delete 'HKCU\Software\Wine\Explorer' /v Desktop /f >"$ARTIFACTS/I8-reg-delete.log" 2>&1 || true
+    # A wine invocation without a desktop key can auto-start a root explorer;
+    # stop it before testing notepad so that the two starts cannot race.
+    stop_prefix
+    if wine reg query 'HKCU\Software\Wine\Explorer' /v Desktop >>"$ARTIFACTS/I8-reg-delete.log" 2>&1; then
+        bad "I8 Desktop key deleted"
+    else
+        ok "I8 Desktop key deleted"
+    fi
+    stop_prefix
+
+    echo "  launching notepad without a Desktop key"
+    WINEPREFIX="$PREFIX" WINEDEBUG=+macdrv "$WINE" notepad >"$ARTIFACTS/I8-notepad.log" 2>&1 &
+    local i line
+    for i in $(seq 1 30); do
+        if notepad_windows | grep -q .; then break; fi
+        sleep 0.5
+    done
+    line=$(notepad_windows | head -1)
+    if [ -n "$line" ]; then
+        echo "  notepad window: $line"
+        ok "I8 notepad runs in normal mode"
+        local id
+        id=$(echo "$line" | sed -n 's/.*id=\([0-9][0-9]*\).*/\1/p')
+        [ -n "$id" ] && shot_window "$id" "$ARTIFACTS/I8-notepad-window.png"
+    else
+        bad "I8 notepad runs in normal mode"
+    fi
+
+    if grep -q 'hosted as layer context' "$ARTIFACTS/I8-notepad.log" 2>/dev/null; then
+        bad "I8 notepad does not use a desktop layer"
+    else
+        ok "I8 notepad does not use a desktop layer"
+    fi
+    stop_prefix
+}
+
+case_regress_cube32()
+{
+    [ -f "$CUBE" ] || { bad "regress cube32 fixture missing ($CUBE)"; return; }
+    local i log okc=0
+    for i in 1 2 3; do
+        stop_prefix
+        log="$ARTIFACTS/cube32-$i.log"
+        echo "  cube32 run $i"
+        WINEPREFIX="$PREFIX" WINEDEBUG=-all "$WINE" "$CUBE" >"$log" 2>&1 &
+        local j
+        for j in $(seq 1 30); do
+            if grep -q 'd3d9 device created, rendering 120 frames' "$log" 2>/dev/null; then break; fi
+            sleep 0.5
+        done
+        if grep -q 'd3d9 device created, rendering 120 frames' "$log" 2>/dev/null &&
+           ! grep -q 'Unhandled\|invalid frame' "$log" 2>/dev/null; then
+            okc=$((okc+1))
+        else
+            echo "  cube32 log tail:"
+            tail -10 "$log" | sed 's/^/  /'
+        fi
+        stop_prefix
+    done
+    [ "$okc" -eq 3 ] && ok "regress cube32 3/3" || bad "regress cube32 ($okc/3)"
 }
 
 CASES=${*:-I1_desktop_window I2_notepad_inside I8_normal_mode regress_cube32}
-for c in $CASES; do "case_$c"; done
+for c in $CASES; do
+    echo "=== $c"
+    "case_$c"
+done
+stop_prefix
 
 echo
 echo "RESULT: ${PASS} passed, ${FAIL} failed"
+echo "artifacts: $ARTIFACTS"
 [ "$FAIL" -eq 0 ] || { printf 'failed: %s\n' "${FAILED[*]}"; exit 1; }

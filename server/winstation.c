@@ -450,7 +450,13 @@ static void remove_desktop_user( struct desktop *desktop, struct thread *thread 
     assert( desktop->users > 0 );
     desktop->users--;
 
-    /* if we have one remaining user, it has to be the manager of the desktop window */
+    /* If one user remains it has to be the manager of the desktop window.  A
+     * virtual desktop stays alive until its window is explicitly closed, so
+     * it must not be unlinked when the last application exits: new processes
+     * would create a second desktop with the same name and a second desktop
+     * window would appear. */
+    if ((desktop->shared->flags & DF_WINE_VIRTUAL_DESKTOP)) return;
+
     if ((process = get_top_window_owner( desktop )) && desktop->users == process->running_threads && !desktop->close_timeout)
         desktop->close_timeout = add_timeout_user( -TICKS_PER_SEC, close_desktop_timeout, desktop );
 }

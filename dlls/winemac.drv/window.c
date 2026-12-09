@@ -147,6 +147,25 @@ static void set_desktop_layer(HWND hwnd, uint32_t context_id, const RECT *rect,
 
 
 /***********************************************************************
+ *              desktop_layer_is_hostable
+ *
+ * Only real, visible top-level windows are composited through a layer.
+ * Zero-sized, 1x1 and hidden helper windows (IME, systray, tool windows
+ * created by the shell) would otherwise get a CAContext and a CALayerHost
+ * each, which wastes resources and shows stray content in the desktop.
+ */
+static BOOL desktop_layer_is_hostable(HWND hwnd, const RECT *visible, BOOL showing)
+{
+    LONG style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+
+    if (!showing && (!(style & WS_VISIBLE) || (style & WS_MINIMIZE))) return FALSE;
+    if (visible->right - visible->left <= 1) return FALSE;
+    if (visible->bottom - visible->top <= 1) return FALSE;
+    return TRUE;
+}
+
+
+/***********************************************************************
  *              sync_desktop_layer
  *
  * Push the current geometry and visibility of a virtual desktop child to the
@@ -154,18 +173,27 @@ static void set_desktop_layer(HWND hwnd, uint32_t context_id, const RECT *rect,
  */
 static void sync_desktop_layer(struct macdrv_win_data *data)
 {
-    LONG style;
-    RECT rect;
     unsigned int flags = 0;
+    RECT rect;
 
     if (!data->desktop_layer_context) return;
 
-    style = NtUserGetWindowLongW(data->hwnd, GWL_STYLE);
     rect = data->rects.visible;
-    if (rect.right <= rect.left) rect.right = rect.left + 1;
-    if (rect.bottom <= rect.top) rect.bottom = rect.top + 1;
-    if ((style & WS_VISIBLE) && !(style & WS_MINIMIZE))
-        flags |= DESKTOP_LAYER_FLAG_VISIBLE;
+    if (!desktop_layer_is_hostable(data->hwnd, &rect, FALSE))
+    {
+        /* Keep the context for a window which is merely hidden, but make
+         * sure it is not registered as a layer while it cannot be seen. */
+        if (data->desktop_layer_registered)
+        {
+            TRACE("unregistering layer context %u of hidden window %p\n",
+                  data->desktop_layer_context, data->hwnd);
+            set_desktop_layer(data->hwnd, 0, NULL, 0, DESKTOP_LAYER_FLAG_REMOVE);
+            data->desktop_layer_registered = FALSE;
+        }
+        return;
+    }
+
+    flags |= DESKTOP_LAYER_FLAG_VISIBLE;
 
     TRACE("layer context %u child %p desktop %p rect %s z %u flags %#x\n",
           data->desktop_layer_context, data->hwnd, NtUserGetDesktopWindow(), wine_dbgstr_rect(&rect),
@@ -173,6 +201,7 @@ static void sync_desktop_layer(struct macdrv_win_data *data)
 
     set_desktop_layer(data->hwnd, data->desktop_layer_context, &rect,
                       get_desktop_layer_z_order(data->hwnd), flags);
+    data->desktop_layer_registered = TRUE;
 }
 
 
@@ -180,12 +209,15 @@ static void sync_desktop_layer(struct macdrv_win_data *data)
  *              create_desktop_layer
  *
  * Create the CAContext for a virtual desktop child.  Returns TRUE if the
- * window is hosted as a layer and must not get a Cocoa window.
+ * window is a virtual desktop child which must not get a Cocoa window.
+ * The context itself is only created once the window is visible and big
+ * enough to be composited.
  */
-static BOOL create_desktop_layer(struct macdrv_win_data *data)
+static BOOL create_desktop_layer(struct macdrv_win_data *data, const RECT *visible, BOOL showing)
 {
     if (data->desktop_layer_context) return TRUE;
     if (!is_virtual_desktop_child(data->hwnd)) return FALSE;
+    if (!desktop_layer_is_hostable(data->hwnd, visible, showing)) return TRUE;
 
     if (!(data->desktop_layer_context = macdrv_create_virtual_desktop_layer()))
     {
@@ -194,6 +226,10 @@ static BOOL create_desktop_layer(struct macdrv_win_data *data)
     }
 
     TRACE("window %p hosted as layer context %u\n", data->hwnd, data->desktop_layer_context);
+    /* The window may already have been painted into a surface which was
+     * created before the context existed.  Schedule a repaint so that the
+     * content is flushed to the new layer. */
+    NtUserInvalidateRect(data->hwnd, NULL, FALSE);
     sync_desktop_layer(data);
     return TRUE;
 }
@@ -210,9 +246,11 @@ static void destroy_desktop_layer(struct macdrv_win_data *data)
 
     TRACE("removing layer context %u of window %p\n", data->desktop_layer_context, data->hwnd);
 
-    set_desktop_layer(data->hwnd, 0, NULL, 0, DESKTOP_LAYER_FLAG_REMOVE);
+    if (data->desktop_layer_registered)
+        set_desktop_layer(data->hwnd, 0, NULL, 0, DESKTOP_LAYER_FLAG_REMOVE);
     macdrv_destroy_virtual_desktop_layer(data->desktop_layer_context);
     data->desktop_layer_context = 0;
+    data->desktop_layer_registered = FALSE;
 }
 
 
@@ -656,8 +694,14 @@ static void create_cocoa_window(struct macdrv_win_data *data)
     thread_data = macdrv_init_thread_data();
 
     /* Windows of a virtual desktop are rendered as layers inside the desktop
-     * window instead of getting a Cocoa window of their own. */
-    if (create_desktop_layer(data)) return;
+     * window instead of getting a Cocoa window of their own.  This includes
+     * hidden/zero-sized helper windows: they must not get a Cocoa window
+     * either, even though they are not composited until they become visible. */
+    if (is_virtual_desktop_child(data->hwnd))
+    {
+        create_desktop_layer(data, &data->rects.visible, FALSE);
+        return;
+    }
 
     if ((win_rgn = NtGdiCreateRectRgn(0, 0, 0, 0)) &&
         NtUserGetWindowRgnEx(data->hwnd, win_rgn, 0) == ERROR)
@@ -2002,6 +2046,15 @@ BOOL macdrv_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const stru
     if (!data && !(data = macdrv_create_win_data(hwnd, rects))) return FALSE; /* use default surface */
     data->shaped = shaped;
 
+    /* A virtual desktop child may start hidden or with a zero-sized window
+     * (many shell helpers do), and becomes visible later.  Create its layer
+     * context as soon as it is worth compositing, so that the surface which
+     * is about to be created uses it. */
+    if (!data->cocoa_window && !data->desktop_layer_context &&
+        is_virtual_desktop_child(hwnd) &&
+        desktop_layer_is_hostable(hwnd, &rects->visible, !!(swp_flags & SWP_SHOWWINDOW)))
+        create_desktop_layer(data, &rects->visible, !!(swp_flags & SWP_SHOWWINDOW));
+
     /* Layer-hosted virtual desktop children also need a real window surface
      * even though they have no Cocoa window. */
     ret = !!(data->cocoa_window || data->desktop_layer_context);
@@ -2055,6 +2108,11 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
 
     TRACE("win %p/%p new_rects %s style %08x flags %08x surface %p\n", hwnd, data->cocoa_window,
           debugstr_window_rects(new_rects), new_style, swp_flags, surface);
+
+    if (!data->cocoa_window && !data->desktop_layer_context &&
+        is_virtual_desktop_child(hwnd) &&
+        desktop_layer_is_hostable(hwnd, &new_rects->visible, FALSE))
+        create_desktop_layer(data, &new_rects->visible, FALSE);
 
     if (data->desktop_layer_context)
     {

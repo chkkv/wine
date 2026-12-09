@@ -980,6 +980,73 @@ void desktop_layer_remove_all( void )
 }
 /* desktop layer registry: end */
 
+struct desktop_process_list
+{
+    DWORD pids[256];
+    unsigned int count;
+};
+
+static void add_desktop_process( struct desktop_process_list *list, DWORD pid )
+{
+    unsigned int i;
+
+    if (!pid) return;
+    for (i = 0; i < list->count; i++)
+        if (list->pids[i] == pid) return;
+    if (list->count < ARRAY_SIZE( list->pids ))
+        list->pids[list->count++] = pid;
+}
+
+static BOOL CALLBACK collect_desktop_process( HWND hwnd, LPARAM lparam )
+{
+    struct desktop_process_list *list = (struct desktop_process_list *)lparam;
+    DWORD pid = 0;
+
+    GetWindowThreadProcessId( hwnd, &pid );
+    add_desktop_process( list, pid );
+    return TRUE;
+}
+
+/* Closing a virtual desktop must not leave the hidden explorer.exe /desktop
+ * shell process (and any other explorer process showing windows on this
+ * desktop) behind.  Only processes which still own a window on the current
+ * desktop are considered, so other virtual desktops are left alone. */
+static void terminate_desktop_shell_processes(void)
+{
+    struct desktop_process_list list;
+    DWORD self = GetCurrentProcessId();
+    unsigned int i;
+
+    memset( &list, 0, sizeof(list) );
+    EnumWindows( collect_desktop_process, (LPARAM)&list );
+    EnumChildWindows( GetDesktopWindow(), collect_desktop_process, (LPARAM)&list );
+
+    for (i = 0; i < list.count; i++)
+    {
+        WCHAR path[MAX_PATH];
+        DWORD len = ARRAY_SIZE( path );
+        const WCHAR *base;
+        HANDLE process;
+
+        if (list.pids[i] == self) continue;
+        if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE,
+                                     list.pids[i] )))
+            continue;
+
+        if (QueryFullProcessImageNameW( process, 0, path, &len ))
+        {
+            base = wcsrchr( path, '\\' );
+            base = base ? base + 1 : path;
+            if (!wcsicmp( base, L"explorer.exe" ))
+            {
+                TRACE( "terminating leftover explorer process %lu\n", (unsigned long)list.pids[i] );
+                TerminateProcess( process, 0 );
+            }
+        }
+        CloseHandle( process );
+    }
+}
+
 static WNDPROC desktop_orig_wndproc;
 
 /* window procedure for the desktop window */
@@ -994,9 +1061,10 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
         {
         case SC_CLOSE:
             ExitWindows( 0, 0 );
-            /* ExitWindows only ends the session; quit the desktop process as
-             * well so that closing the desktop does not leave explorer.exe
-             * behind. */
+            /* ExitWindows only ends the session.  Remove the hidden shell
+             * explorer process(es) which were started for this desktop, then
+             * quit the desktop process itself. */
+            terminate_desktop_shell_processes();
             PostQuitMessage( 0 );
             return 0;
         }

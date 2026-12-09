@@ -47,7 +47,6 @@ struct macdrv_window_surface
 {
     struct window_surface   header;
     macdrv_window           window;
-    uint32_t                desktop_layer_context;  /* virtual desktop layer, or 0 */
     CGDataProviderRef       provider;
 };
 
@@ -83,6 +82,8 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
                                  const BITMAPINFO *shape_info, const void *shape_bits)
 {
     struct macdrv_window_surface *surface = get_mac_surface(window_surface);
+    struct macdrv_win_data *data;
+    uint32_t layer_context = 0;
     CGImageAlphaInfo alpha_info = (window_surface->alpha_mask ? kCGImageAlphaPremultipliedFirst : kCGImageAlphaNoneSkipFirst);
     CGColorSpaceRef colorspace;
     CGImageRef image;
@@ -92,13 +93,21 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
 
     colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
 
-    if (surface->desktop_layer_context)
+    /* The layer context may have been created after this surface (a window
+     * which was initially hidden becomes visible), so always use the current
+     * value instead of a copy taken at surface creation time. */
+    if ((data = get_win_data(window_surface->hwnd)))
+    {
+        layer_context = data->desktop_layer_context;
+        release_win_data(data);
+    }
+
+    if (layer_context)
     {
         /* Virtual desktop child: feed the window surface to the CAContext
          * instead of a Cocoa window.  The surface is larger than the window
          * (its size is rounded up), so restrict the image to the top-left
          * window-sized area; rows start at the top in a top-down DIB. */
-        struct macdrv_win_data *data;
         RECT visible = *rect;
         int width, height;
 
@@ -121,7 +130,7 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
                                   NULL, retina_on, kCGRenderingIntentDefault);
             if (image)
             {
-                macdrv_update_virtual_desktop_layer(surface->desktop_layer_context, image,
+                macdrv_update_virtual_desktop_layer(layer_context, image,
                                                     CGRectMake(0.0, 0.0, width, height));
                 CGImageRelease(image);
             }
@@ -244,7 +253,6 @@ static struct window_surface *create_surface(HWND hwnd, struct macdrv_win_data *
     {
         surface = get_mac_surface(window_surface);
         surface->window = data->cocoa_window;
-        surface->desktop_layer_context = data->desktop_layer_context;
         surface->provider = provider;
     }
 
