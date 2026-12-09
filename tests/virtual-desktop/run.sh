@@ -6,7 +6,17 @@
 #
 #   WINEPREFIX=/tmp/vd-test-prefix \
 #   WINE=/tmp/vd-install/bin/wine \
-#   ./run.sh [I1_desktop_window] [I2_notepad_inside] [I8_normal_mode] [regress_cube32]
+#   ./run.sh [I1_desktop_window] [I2_notepad_inside] [I8_normal_mode] [regress_cube32] \
+#            [L1_sc_close] [L2_kill_recreate] [L3_reuse_resize] [L4_cycles]
+#
+# The L* cases exercise the virtual desktop object lifecycle with
+# fixtures/deskprobe.exe (source in tools/deskprobe.c): they remove the
+# HKCU\Software\Wine\Explorer\Desktop value so that a probe process starts on
+# the normal Default desktop and does not recreate the lifecycle desktop
+# behind the test's back, then drive the named desktop explicitly with
+# `explorer.exe /desktop=...`.  LIFECYCLE_NAME (default "vdl") and
+# LIFECYCLE_SIZE/LIFECYCLE_SIZE2 (default 900x600 / 913x587) select the
+# desktop used by those cases.
 #
 # DESKTOP_NAME selects the desktop (default "Default"; use DESKTOP_NAME=vd for
 # a second one) and DESKTOP_SIZE its size (default 1024x768).  Before starting
@@ -38,6 +48,11 @@ WINESERVER=${WINESERVER:-$(dirname "$WINE")/wineserver}
 DESKTOP_NAME=${DESKTOP_NAME:-Default}
 DESKTOP_SIZE=${DESKTOP_SIZE:-1024x768}
 CUBE=${CUBE:-$HERE/fixtures/cube32.exe}
+PROBE=${PROBE:-$HERE/fixtures/deskprobe.exe}
+LIFECYCLE_NAME=${LIFECYCLE_NAME:-vdl}
+LIFECYCLE_SIZE=${LIFECYCLE_SIZE:-900x600}
+LIFECYCLE_SIZE2=${LIFECYCLE_SIZE2:-913x587}
+LIFECYCLE_CYCLES=${LIFECYCLE_CYCLES:-50}
 PASS=0; FAIL=0; FAILED=()
 
 mkdir -p "$ARTIFACTS" "$BUILD"
@@ -135,6 +150,116 @@ wait_for_desktop()
     done
     return 1
 }
+
+# --- virtual desktop lifecycle helpers -------------------------------------
+
+probe() { WINEPREFIX="$PREFIX" "$WINE" "$PROBE" "$@"; }
+
+# Windows of one named virtual desktop (multi-word titles are matched by the
+# "<name> - " prefix that the desktop window title uses for non-Default
+# desktops).
+desktop_windows_named()
+{
+    desktop_windows | grep -F "name=$1 - "
+}
+
+window_size()
+{
+    sed -nE 's/.*bounds=[0-9.-]+,[0-9.-]+ ([0-9]+)x([0-9]+).*/\1x\2/p'
+}
+
+wait_named_desktop()
+{
+    local i
+    for i in $(seq 1 40); do
+        [ -n "$(desktop_windows_named "$1")" ] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+wait_named_gone()
+{
+    local i
+    for i in $(seq 1 40); do
+        [ -z "$(desktop_windows_named "$1")" ] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+# Wait until no process is attached to the desktop any more.  Each probe is a
+# fresh Wine process, so a linked desktop object shows up as present=1.
+wait_object_gone()
+{
+    local i out
+    for i in $(seq 1 20); do
+        out=$(probe present "$1" 2>/dev/null)
+        if echo "$out" | grep -q 'present=0'; then return 0; fi
+        sleep 0.5
+    done
+    return 1
+}
+
+wait_window_size()
+{
+    local name=$1 want=$2 line i
+    for i in $(seq 1 40); do
+        line=$(desktop_windows_named "$name" | head -1)
+        [ -n "$line" ] && [ "$(echo "$line" | window_size)" = "$want" ] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+# PID of the wineserver serving only this prefix.  It carries WINEPREFIX in
+# its environment, which is how the test can tell it apart from other servers.
+prefix_wineserver_pid()
+{
+    ps eww -axo pid=,command= 2>/dev/null | grep -F "WINEPREFIX=$PREFIX" |
+        grep -F "wineserver" | awk 'NR==1 { print $1 }'
+}
+
+# Remove the Desktop value so that new processes stay on Default, and set the
+# size of the lifecycle desktop in the disposable prefix only.
+lifecycle_setup()
+{
+    local name=$1 size=$2
+    stop_prefix
+    echo "  lifecycle: removing Desktop value, setting Desktops\\$name=$size"
+    wine reg delete 'HKCU\Software\Wine\Explorer' /v Desktop /f \
+        >"$ARTIFACTS/lifecycle-reg-delete.log" 2>&1 || true
+    wine reg add 'HKCU\Software\Wine\Explorer\Desktops' /v "$name" /d "$size" /f \
+        >"$ARTIFACTS/lifecycle-reg.log" 2>&1 || true
+    stop_prefix
+}
+
+lifecycle_start()
+{
+    local name=$1 size=$2 log=$3
+    echo "  lifecycle: starting desktop $name $size"
+    WINEPREFIX="$PREFIX" WINEDEBUG=+explorer "$WINE" explorer.exe "/desktop=$name,$size" >"$log" 2>&1 &
+    wait_named_desktop "$name"
+}
+
+# Assert that the named desktop window exists with the expected size.  The
+# window can go through an intermediate geometry while the desktop mode is
+# applied, so poll for the final size instead of sampling once.
+check_window_size()
+{
+    local label=$1 name=$2 want=$3 line got
+    if wait_window_size "$name" "$want"; then
+        ok "$label desktop window is $want"
+        return 0
+    fi
+    line=$(desktop_windows_named "$name" | head -1)
+    got=$(echo "$line" | window_size)
+    bad "$label desktop window is $want (got ${got:-none})"
+    return 1
+}
+
+# --- end of virtual desktop lifecycle helpers ------------------------------
+
 
 start_desktop()
 {
@@ -295,7 +420,198 @@ case_regress_cube32()
     [ "$okc" -eq 3 ] && ok "regress D3D9 smoke 3/3" || bad "regress D3D9 smoke ($okc/3)"
 }
 
-CASES=${*:-I1_desktop_window I2_notepad_inside I8_normal_mode regress_cube32}
+# L1: closing a virtual desktop through SC_CLOSE must remove its window and
+# release the desktop object, leaving nothing behind in the same wineserver.
+case_L1_sc_close()
+{
+    local name=$LIFECYCLE_NAME out
+
+    lifecycle_setup "$name" "$LIFECYCLE_SIZE"
+    if lifecycle_start "$name" "$LIFECYCLE_SIZE" "$ARTIFACTS/L1-desktop.log"; then
+        ok "L1 desktop started"
+    else
+        bad "L1 desktop started"
+        stop_prefix
+        return
+    fi
+    check_window_size "L1" "$name" "$LIFECYCLE_SIZE"
+
+    out=$(probe close "$name" 2>&1)
+    echo "$out" >"$ARTIFACTS/L1-close.log"
+    echo "$out" | grep -q 'posted=1' && ok "L1 SC_CLOSE posted" || bad "L1 SC_CLOSE posted"
+
+    if wait_named_gone "$name"; then ok "L1 desktop window closed by SC_CLOSE"; else bad "L1 desktop window closed by SC_CLOSE"; fi
+    if wait_object_gone "$name"; then ok "L1 no desktop object left after SC_CLOSE"; else bad "L1 no desktop object left after SC_CLOSE"; fi
+
+    out=$(probe enum 2>&1)
+    echo "$out" >"$ARTIFACTS/L1-enum.log"
+    if echo "$out" | grep -q "^PROBE desk $name$"; then
+        bad "L1 desktop is not enumerated after SC_CLOSE"
+    else
+        ok "L1 desktop is not enumerated after SC_CLOSE"
+    fi
+    stop_prefix
+}
+
+# L2: killing the explorer process (abnormal termination) must release the
+# desktop name even when another process still holds an open desktop handle,
+# while the same wineserver keeps running.  A new desktop with another size
+# must then be created from scratch.
+case_L2_kill_recreate()
+{
+    local name=$LIFECYCLE_NAME out server_before server_after i
+
+    lifecycle_setup "$name" "$LIFECYCLE_SIZE"
+    if lifecycle_start "$name" "$LIFECYCLE_SIZE" "$ARTIFACTS/L2-desktop.log"; then
+        ok "L2 desktop started"
+    else
+        bad "L2 desktop started"
+        stop_prefix
+        return
+    fi
+    check_window_size "L2" "$name" "$LIFECYCLE_SIZE"
+
+    # Keep an open handle to the desktop, without attaching a thread to it.
+    probe hold "$name" 30000 >"$ARTIFACTS/L2-hold.log" 2>&1 &
+    for i in $(seq 1 20); do
+        grep -q 'PROBE hold' "$ARTIFACTS/L2-hold.log" 2>/dev/null && break
+        sleep 0.5
+    done
+
+    server_before=$(prefix_wineserver_pid)
+    out=$(probe kill "$name" 2>&1)
+    echo "$out" >"$ARTIFACTS/L2-kill.log"
+    echo "$out" | grep -q 'terminated=1' && ok "L2 explorer terminated" || bad "L2 explorer terminated"
+    sleep 1
+
+    server_after=$(prefix_wineserver_pid)
+    if [ -n "$server_before" ] && [ "$server_after" = "$server_before" ]; then
+        ok "L2 wineserver survived the explorer kill (pid $server_after)"
+    else
+        bad "L2 wineserver survived the explorer kill (before=${server_before:-none} after=${server_after:-none})"
+    fi
+
+    if wait_named_gone "$name"; then ok "L2 desktop window gone"; else bad "L2 desktop window gone"; fi
+    if wait_object_gone "$name"; then
+        ok "L2 desktop object released despite the lingering handle"
+    else
+        bad "L2 desktop object released despite the lingering handle"
+    fi
+
+    out=$(probe create "$name" "$LIFECYCLE_SIZE2" 2>&1)
+    echo "$out" >"$ARTIFACTS/L2-recreate.log"
+    echo "$out" | grep -q 'existed=0' && ok "L2 recreated as a fresh object" || bad "L2 recreated as a fresh object"
+    echo "$out" | grep -q 'flags=80000000' && ok "L2 recreated with the virtual flag" || bad "L2 recreated with the virtual flag"
+
+    if lifecycle_start "$name" "$LIFECYCLE_SIZE2" "$ARTIFACTS/L2-desktop2.log"; then
+        ok "L2 desktop restarted"
+    else
+        bad "L2 desktop restarted"
+    fi
+    check_window_size "L2 restarted" "$name" "$LIFECYCLE_SIZE2"
+
+    probe close "$name" >"$ARTIFACTS/L2-close.log" 2>&1
+    wait_named_gone "$name"
+    stop_prefix
+}
+
+# L3: reusing an existing virtual desktop name with a different size must
+# refresh the size stored on the object and resize the running desktop window,
+# without creating a second desktop window.  Reusing a root desktop as a
+# virtual one must replace the flags, not OR them.
+case_L3_reuse_resize()
+{
+    local name=$LIFECYCLE_NAME out count
+
+    lifecycle_setup "$name" "$LIFECYCLE_SIZE"
+    if lifecycle_start "$name" "$LIFECYCLE_SIZE" "$ARTIFACTS/L3-desktop.log"; then
+        ok "L3 desktop started"
+    else
+        bad "L3 desktop started"
+        stop_prefix
+        return
+    fi
+    check_window_size "L3 initial" "$name" "$LIFECYCLE_SIZE"
+
+    out=$(probe create "$name" "$LIFECYCLE_SIZE2" 2>&1)
+    echo "$out" >"$ARTIFACTS/L3-create.log"
+    echo "$out" | grep -q 'existed=1' && ok "L3 reuse reports the existing object" || bad "L3 reuse reports the existing object"
+    echo "$out" | grep -q 'flags=80000000' && ok "L3 reuse keeps the virtual flag" || bad "L3 reuse keeps the virtual flag"
+
+    out=$(probe apply "$name" "$LIFECYCLE_SIZE2" 2>&1)
+    echo "$out" >"$ARTIFACTS/L3-apply.log"
+    echo "$out" | grep -q 'ret=0' && ok "L3 new size is a valid display mode" || bad "L3 new size is a valid display mode"
+
+    if wait_window_size "$name" "$LIFECYCLE_SIZE2"; then
+        ok "L3 running desktop window resized to $LIFECYCLE_SIZE2"
+    else
+        bad "L3 running desktop window resized to $LIFECYCLE_SIZE2"
+    fi
+
+    count=$(desktop_windows_named "$name" | wc -l | tr -d ' ')
+    if [ "$count" -eq 1 ]; then ok "L3 still exactly one desktop window"; else bad "L3 still exactly one desktop window (got $count)"; fi
+
+    out=$(probe present "$name" 2>&1)
+    echo "$out" >"$ARTIFACTS/L3-present.log"
+    echo "$out" | grep -q 'present=1 flags=80000000' && ok "L3 desktop keeps the virtual property" || bad "L3 desktop keeps the virtual property"
+
+    out=$(probe reuse "${name}flags" "$LIFECYCLE_SIZE2" 2>&1)
+    echo "$out" >"$ARTIFACTS/L3-flags.log"
+    if echo "$out" | grep -q 'flags_before=40000000 flags_after=80000000'; then
+        ok "L3 root desktop reused as virtual replaces the flags"
+    else
+        bad "L3 root desktop reused as virtual replaces the flags"
+    fi
+
+    probe close "$name" >"$ARTIFACTS/L3-close.log" 2>&1
+    wait_named_gone "$name"
+    stop_prefix
+}
+
+# L4: creating and destroying a virtual desktop many times must not accumulate
+# desktop objects or windows.
+case_L4_cycles()
+{
+    local name="${LIFECYCLE_NAME}cycle" out before after status first second
+
+    first=$((LIFECYCLE_CYCLES / 2))
+    second=$((LIFECYCLE_CYCLES - first))
+    lifecycle_setup "$name" "$LIFECYCLE_SIZE"
+    before=$(probe enum 2>/dev/null | tr -d '\r' | sed -n 's/^PROBE enum_total=//p')
+
+    out=$(probe cycle "$name" 640x480 "$first" 2>&1); status=$?
+    echo "$out" >"$ARTIFACTS/L4-cycle1.log"
+    if [ "$status" -eq 0 ] && echo "$out" | grep -q "cycle_done count=$first"; then
+        ok "L4 $first create/destroy cycles at 640x480"
+    else
+        bad "L4 $first create/destroy cycles at 640x480"
+    fi
+
+    out=$(probe cycle "$name" 913x587 "$second" 2>&1); status=$?
+    echo "$out" >"$ARTIFACTS/L4-cycle2.log"
+    if [ "$status" -eq 0 ] && echo "$out" | grep -q "cycle_done count=$second"; then
+        ok "L4 $second create/destroy cycles at 913x587"
+    else
+        bad "L4 $second create/destroy cycles at 913x587"
+    fi
+
+    out=$(probe enum 2>&1)
+    echo "$out" >"$ARTIFACTS/L4-enum.log"
+    if echo "$out" | grep -q "^PROBE desk $name$"; then
+        bad "L4 no cycle desktop accumulated"
+    else
+        ok "L4 no cycle desktop accumulated"
+    fi
+    after=$(echo "$out" | tr -d '\r' | sed -n 's/^PROBE enum_total=//p')
+    if [ -n "$before" ] && [ -n "$after" ] && [ "$after" -le "$before" ]; then
+        ok "L4 desktop count did not grow ($before -> $after)"
+    else
+        bad "L4 desktop count did not grow (${before:-?} -> ${after:-?})"
+    fi
+    stop_prefix
+}
+
+CASES=${*:-I1_desktop_window I2_notepad_inside I8_normal_mode regress_cube32 L1_sc_close L2_kill_recreate L3_reuse_resize L4_cycles}
 for c in $CASES; do
     echo "=== $c"
     "case_$c"

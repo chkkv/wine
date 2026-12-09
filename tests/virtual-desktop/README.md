@@ -8,6 +8,10 @@
 | `I2_notepad_inside` | Notepad is hosted as a `CALayerHost` layer inside the desktop window (host trace + no standalone Notepad `NSWindow` + screenshot). |
 | `I8_normal_mode` | With the `Desktop` registry value deleted *before* Notepad starts, Notepad gets a normal, visible Cocoa window. Hidden 500x500 helper windows are not accepted as the Notepad window. |
 | `regress_cube32` | The checked-in 32-bit **D3D9 smoke** fixture creates a D3D9 device, clears/presents 120 frames and tears the device down. It draws no geometry (there is no rotating cube); only device creation, present and teardown safety are exercised. |
+| `L1_sc_close` | Closing the desktop window through `SC_CLOSE` destroys its window, releases the desktop object and leaves the desktop name unlinked in the same wineserver. |
+| `L2_kill_recreate` | Killing the explorer process (abnormal termination) releases the desktop name even while another process holds an open desktop handle; the wineserver survives, and a fresh desktop with another size can be created. |
+| `L3_reuse_resize` | `CreateDesktopW()` on a running desktop name reuses the same object, keeps the virtual flag and resizes the existing window to the new size without creating a second desktop window; reusing a root desktop as virtual replaces the flags. |
+| `L4_cycles` | 50 create/destroy cycles at two different sizes leave no desktop object or window behind. |
 
 ## Registry prerequisites
 
@@ -58,6 +62,43 @@ Expected results when the keys are missing:
 * **`I8_normal_mode`** deletes only the `Desktop` value, never the `Desktops`
   key; the next `run.sh` invocation re-adds it.
 
+## Lifecycle tests (`L1`–`L4`)
+
+The lifecycle cases use `fixtures/deskprobe.exe` (source:
+`tools/deskprobe.c`) to create, enumerate, inspect, resize and close named
+virtual desktops from a console program.  They deliberately **delete**
+`HKCU\Software\Wine\Explorer\Desktop` before each case so that a probe
+process starts on the normal `Default` desktop and cannot recreate the
+lifecycle desktop behind the test's back.  The desktop under test is then
+started explicitly with `explorer.exe /desktop=$LIFECYCLE_NAME,$size`.
+
+`LIFECYCLE_NAME` (default `vdl`), `LIFECYCLE_SIZE` (default `900x600`),
+`LIFECYCLE_SIZE2` (default `913x587`) and `LIFECYCLE_CYCLES` (default `50`)
+select the desktop and sizes.  The probe prints line-oriented `PROBE ...`
+output that the script parses; `ARTIFACTS` contains the probe output, the
+explorer `+explorer` trace and the `+macdrv` desktop trace.
+
+`check_window_size` polls the macOS window bounds instead of sampling once,
+because the window can go through an intermediate geometry while the new
+display mode is applied.
+
+Rebuild the probe after changing `tools/deskprobe.c` (64-bit Windows console
+program, links `user32` and the CRT):
+
+```sh
+winegcc -o tests/virtual-desktop/fixtures/deskprobe.exe \
+    --wine-objdir . --winebuild "$WINEBUILD" -b x86_64-w64-mingw32 \
+    -mconsole -municode -Iinclude tests/virtual-desktop/tools/deskprobe.c \
+    -luser32 -lmsvcrt -lkernel32
+```
+
+Run the lifecycle cases alone:
+
+```sh
+WINEPREFIX=/tmp/vd-test-prefix WINE=/tmp/vd-install/bin/wine \
+  ./run.sh L1_sc_close L2_kill_recreate L3_reuse_resize L4_cycles
+```
+
 ## Requirements
 
 * A Wine build from this tree (`WINE=/path/to/build/bin/wine`).
@@ -88,7 +129,7 @@ WINE=/tmp/vd-install/bin/wine \
 ./run.sh
 ```
 
-`ARTIFACTS` defaults to `/tmp/vd-final-artifacts`; desktop/notepad traces,
+`ARTIFACTS` defaults to `/tmp/vd-final-artifacts`; desktop/notepad/probe traces,
 screenshots and the D3D9 smoke logs are written there.  The script cleans up
 only its own prefix with `wineserver -k`; it never runs a global `pkill`.
 

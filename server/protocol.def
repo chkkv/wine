@@ -1014,6 +1014,8 @@ struct shared_cursor
 typedef volatile struct
 {
     unsigned int         flags;            /* desktop flags */
+    unsigned int         width;            /* virtual desktop width, 0 if unspecified */
+    unsigned int         height;           /* virtual desktop height, 0 if unspecified */
     struct shared_cursor cursor;           /* global cursor information */
     unsigned char        keystate[256];    /* asynchronous key state */
     unsigned __int64     monitor_serial;   /* winstation monitor update counter */
@@ -3020,6 +3022,8 @@ enum coords_relative
 /* Create a desktop */
 @REQ(create_desktop)
     unsigned int flags;           /* desktop flags */
+    unsigned int width;           /* virtual desktop width, 0 if unspecified */
+    unsigned int height;          /* virtual desktop height, 0 if unspecified */
     unsigned int access;          /* wanted access rights */
     unsigned int attributes;      /* object attributes */
     VARARG(name,unicode_str);     /* object name */
