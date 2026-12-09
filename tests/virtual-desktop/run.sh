@@ -266,7 +266,8 @@ start_desktop()
     stop_prefix
     ensure_desktop_registry
     echo "  starting desktop $DESKTOP_NAME $DESKTOP_SIZE"
-    WINEPREFIX="$PREFIX" WINEDEBUG=+macdrv "$WINE" explorer "/desktop=$DESKTOP_NAME,$DESKTOP_SIZE" \
+    WINEPREFIX="$PREFIX" WINEDEBUG=+macdrv VD_LAYER_DEBUG=1 \
+        "$WINE" explorer "/desktop=$DESKTOP_NAME,$DESKTOP_SIZE" \
         >"$ARTIFACTS/desktop.log" 2>&1 &
     wait_for_desktop
 }
@@ -318,7 +319,8 @@ case_I2_notepad_inside()
 {
     start_desktop || { bad "I2 desktop start"; return; }
     echo "  launching notepad"
-    WINEPREFIX="$PREFIX" WINEDEBUG=+macdrv "$WINE" notepad >"$ARTIFACTS/notepad.log" 2>&1 &
+    WINEPREFIX="$PREFIX" WINEDEBUG=+macdrv VD_LAYER_DEBUG=1 \
+        "$WINE" notepad >"$ARTIFACTS/notepad.log" 2>&1 &
     sleep 3
 
     local ctx count id
@@ -327,6 +329,14 @@ case_I2_notepad_inside()
         ok "I2 notepad rendered as an embedded layer"
     else
         bad "I2 notepad rendered as an embedded layer"
+    fi
+
+    # The Metal shared-surface path is the default on macOS; a silent fallback
+    # to the CGImage producer would still render, so assert the chosen path.
+    if grep -q 'created context .*gpu=1' "$ARTIFACTS/notepad.log"; then
+        ok "I2 notepad layer producer uses the GPU path (gpu=1)"
+    else
+        bad "I2 notepad layer producer uses the GPU path (gpu=1)"
     fi
 
     if notepad_windows | grep -q .; then

@@ -5,7 +5,7 @@
 | case | checks |
 | --- | --- |
 | `I1_desktop_window` | `explorer /desktop=Name,WxH` creates exactly one Cocoa desktop window and it can be captured. |
-| `I2_notepad_inside` | Notepad is hosted as a `CALayerHost` layer inside the desktop window (host trace + no standalone Notepad `NSWindow` + screenshot). |
+| `I2_notepad_inside` | Notepad is hosted as a `CALayerHost` layer inside the desktop window (host trace + no standalone Notepad `NSWindow` + screenshot), and the producer reports the Metal shared-surface path (`gpu=1`). |
 | `I8_normal_mode` | With the `Desktop` registry value deleted *before* Notepad starts, Notepad gets a normal, visible Cocoa window. Hidden 500x500 helper windows are not accepted as the Notepad window. |
 | `regress_cube32` | The checked-in 32-bit **D3D9 smoke** fixture creates a D3D9 device, clears/presents 120 frames and tears the device down. It draws no geometry (there is no rotating cube); only device creation, present and teardown safety are exercised. |
 | `L1_sc_close` | Closing the desktop window through `SC_CLOSE` destroys its window, releases the desktop object and leaves the desktop name unlinked in the same wineserver. |
@@ -135,7 +135,10 @@ only its own prefix with `wineserver -k`; it never runs a global `pkill`.
 
 The layer check uses the `+macdrv` traces.  The notepad process reports
 `hosted as layer context <id>`, and the desktop process must then report that
-same context with `visible 1` and a rectangle larger than 1x1.
+same context with `visible 1` and a rectangle larger than 1x1.  `run.sh` also
+sets `VD_LAYER_DEBUG=1`, so the producer prints
+`created context <id> (gpu=1 ...)`; I2 asserts that line, which makes a silent
+fallback to the CGImage path visible instead of passing anyway.
 
 ## Rendering benchmark
 
