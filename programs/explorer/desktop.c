@@ -806,7 +806,9 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
         break;
 
     case WM_CLOSE:
-        PostQuitMessage(0);
+        /* A virtual desktop window must stay alive even if the window manager
+         * asks it to close; apps keep running on that desktop. */
+        TRACE( "ignoring WM_CLOSE for desktop %p\n", hwnd );
         return 0;
 
     case WM_SETCURSOR:

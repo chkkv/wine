@@ -1167,6 +1167,40 @@ struct macdrv_client_surface *macdrv_client_surface_create(HWND hwnd)
     return surface;
 }
 
+static void create_virtual_desktop_window(HWND hwnd, unsigned int width, unsigned int height)
+{
+    struct macdrv_win_data *data;
+    RECT rect = {0, 0, width, height};
+    struct window_rects rects = {.window = rect, .visible = rect, .client = rect};
+
+    DWORD owner_pid = 0;
+
+    NtUserGetWindowThread( hwnd, &owner_pid );
+    if (owner_pid != (DWORD)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess) return;
+
+    data = get_win_data(hwnd);
+    if (!data)
+    {
+        if (!(data = alloc_win_data(hwnd))) return;
+        data->rects = rects;
+        create_cocoa_window(data);
+        if (data->cocoa_window)
+        {
+            CGRect screen = CGDisplayBounds(CGMainDisplayID()), frame = cgrect_from_rect(rect);
+            frame.origin.x = screen.origin.x + (screen.size.width - frame.size.width) / 2;
+            frame.origin.y = screen.origin.y + (screen.size.height - frame.size.height) / 2;
+            macdrv_set_cocoa_window_frame(data->cocoa_window, &frame);
+            macdrv_order_cocoa_window(data->cocoa_window, NULL, NULL, TRUE);
+        }
+    }
+    else
+    {
+        data->rects = rects;
+        sync_window_position(data, FALSE, FALSE);
+    }
+    release_win_data(data);
+}
+
 /**********************************************************************
  *              SetDesktopWindow   (MACDRV.@)
  */
@@ -1205,6 +1239,12 @@ void macdrv_SetDesktopWindow(HWND hwnd)
         }
         SERVER_END_REQ;
     }
+
+    /* A virtual desktop is a desktop window smaller than the Mac screen.
+     * Give it a real Cocoa window (with win data and surface) so it is visible. */
+    if (width && height &&
+        (width != CGRectGetWidth(macdrv_get_desktop_rect()) || height != CGRectGetHeight(macdrv_get_desktop_rect())))
+        create_virtual_desktop_window(hwnd, width, height);
 
     set_app_icon();
 }

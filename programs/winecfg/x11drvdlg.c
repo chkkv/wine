@@ -112,8 +112,8 @@ static BOOL can_enable_desktop(void)
     wcscat( key, L"}\\0000" );
     if ((value = get_reg_key(HKEY_LOCAL_MACHINE, key, L"GraphicsDriver", NULL)))
     {
-        if(wcscmp(value, L"winemac.drv"))
-            ret = TRUE;
+        /* Allow the virtual desktop on the mac driver as an experimental feature. */
+        ret = TRUE;
         free(value);
     }
     return ret;
