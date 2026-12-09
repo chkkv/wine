@@ -219,7 +219,7 @@ static BOOL create_desktop_layer(struct macdrv_win_data *data, const RECT *visib
     if (!is_virtual_desktop_child(data->hwnd)) return FALSE;
     if (!desktop_layer_is_hostable(data->hwnd, visible, showing)) return TRUE;
 
-    if (!(data->desktop_layer_context = macdrv_create_virtual_desktop_layer()))
+    if (!(data->desktop_layer_context = macdrv_create_virtual_desktop_layer(retina_on ? 2.0 : 1.0)))
     {
         ERR("failed to create layer context for window %p\n", data->hwnd);
         return FALSE;
@@ -2121,6 +2121,14 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
     }
 
     if (!data->cocoa_window) goto done;
+
+    if (virtual_desktop_hwnd && hwnd == virtual_desktop_hwnd)
+    {
+        /* The desktop layer bounds changed (possibly only its scale when it
+         * moved between Retina and non-Retina screens): re-place the hosted
+         * child layers relative to the new bounds. */
+        macdrv_host_layer_update_all();
+    }
 
     if (data->on_screen)
     {

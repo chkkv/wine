@@ -25,9 +25,11 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
+#include <stdio.h>
 
 #import "cocoa_window.h"
 #include "vd_layer_producer.h"
+
 
 typedef uint32_t macdrv_ca_context_id;
 
@@ -48,6 +50,7 @@ extern uint32_t CGSMainConnectionID(void);
 #import "cocoa_event.h"
 #import "cocoa_opengl.h"
 #import "d3dmetal_objc.h"
+
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
@@ -3426,15 +3429,44 @@ macdrv_window macdrv_create_cocoa_window(const struct macdrv_window_features* wf
  * Create a CAContext for a window which is rendered as a layer inside the
  * virtual desktop window.  Core Animation requires the main thread.
  */
-uint32_t macdrv_create_virtual_desktop_layer(void)
+uint32_t macdrv_create_virtual_desktop_layer(double contents_scale)
 {
     __block uint32_t context_id = 0;
 
     OnMainThread(^{
-        context_id = macdrv_create_layer_context();
+        context_id = macdrv_create_layer_context(contents_scale);
     });
 
+    if (context_id && getenv("VD_LAYER_DEBUG"))
+    {
+        fprintf(stderr, "vd_layer_producer: context %u scale %.1f gpu %d\n",
+                context_id, contents_scale, macdrv_layer_context_is_gpu(context_id));
+        fflush(stderr);
+    }
+
     return context_id;
+}
+
+/***********************************************************************
+ *              macdrv_update_virtual_desktop_layer_pixels
+ *
+ * Upload a window surface frame to a virtual desktop layer.  Returns TRUE if
+ * the frame was presented through the GPU shared surface; FALSE means the
+ * caller must use the CGImage fallback below.
+ */
+int macdrv_update_virtual_desktop_layer_pixels(uint32_t context_id, const void *pixels,
+                                               size_t stride, unsigned int width,
+                                               unsigned int height, int opaque)
+{
+    __block BOOL presented = FALSE;
+
+    if (!context_id || !pixels || !width || !height) return FALSE;
+
+    OnMainThread(^{
+        presented = macdrv_update_layer_pixels(context_id, pixels, stride, width, height, opaque);
+    });
+
+    return presented;
 }
 
 /***********************************************************************
@@ -3450,6 +3482,18 @@ void macdrv_update_virtual_desktop_layer(uint32_t context_id, CGImageRef image, 
     OnMainThread(^{
         macdrv_update_layer_contents(context_id, image, bounds);
         CGImageRelease(image);
+    });
+}
+
+/***********************************************************************
+ *              macdrv_update_virtual_desktop_layer_scale
+ *
+ * Update the device-pixel scale of all layers owned by this process.
+ */
+void macdrv_update_virtual_desktop_layer_scale(double contents_scale)
+{
+    OnMainThread(^{
+        macdrv_update_layer_scale(contents_scale);
     });
 }
 

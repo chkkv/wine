@@ -272,8 +272,12 @@ extern void macdrv_free_monitors(struct macdrv_monitor* monitors, int monitor_co
 extern CGRect macdrv_get_virtual_desktop_screen_rect(void);
 
 /* Main-thread wrappers around the CAContext layer producer. */
-extern uint32_t macdrv_create_virtual_desktop_layer(void);
+extern uint32_t macdrv_create_virtual_desktop_layer(double contents_scale);
+extern int macdrv_update_virtual_desktop_layer_pixels(uint32_t context_id, const void *pixels,
+                                                      size_t stride, unsigned int width,
+                                                      unsigned int height, int opaque);
 extern void macdrv_update_virtual_desktop_layer(uint32_t context_id, CGImageRef image, CGRect bounds);
+extern void macdrv_update_virtual_desktop_layer_scale(double contents_scale);
 extern void macdrv_destroy_virtual_desktop_layer(uint32_t context_id);
 
 

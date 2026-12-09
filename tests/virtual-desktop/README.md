@@ -95,3 +95,29 @@ only its own prefix with `wineserver -k`; it never runs a global `pkill`.
 The layer check uses the `+macdrv` traces.  The notepad process reports
 `hosted as layer context <id>`, and the desktop process must then report that
 same context with `visible 1` and a rectangle larger than 1x1.
+
+## Rendering benchmark
+
+`bench.sh` measures the virtual desktop compositor overhead.  It builds
+`tools/vdbench.exe` (a fixed-rate GDI repaint loop), starts a desktop, runs the
+benchmark inside it and prints a `RESULT` line with the achieved frame rate and
+the CPU time consumed by the application (producer), the desktop process (host)
+and WindowServer:
+
+```sh
+cp -c ~/.wine /tmp/vd-bench-prefix
+WINEPREFIX=/tmp/vd-bench-prefix \
+WINE=/tmp/vd-install/bin/wine \
+BENCH_SECONDS=10 BENCH_FPS=60 ./bench.sh
+```
+
+`BENCH_FPS=0` runs the repaint loop unthrottled; this is the most useful
+comparison because it shows how much CPU is spent presenting frames that the
+display never samples.  `RETINA=1` enables Wine's Retina mode.  The benchmark
+uses its own desktop name (`vdbench`), writes its logs and screenshots to
+`ARTIFACTS` and cleans up only its own prefix.
+
+The layer producer prefers a `CAMetalLayer` root in the CAContext and uploads
+each window surface straight into the IOSurface backing the current drawable;
+`VD_LAYER_CPU=1` forces the old CGImage path (useful to compare both paths).
+`VD_LAYER_DEBUG=1` logs the chosen path and the geometry of each layer.

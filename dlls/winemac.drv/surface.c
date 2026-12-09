@@ -125,14 +125,23 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
 
         if (width && height)
         {
-            image = CGImageCreate(width, height, 8, 32, stride, colorspace,
-                                  alpha_info | kCGBitmapByteOrder32Little, surface->provider,
-                                  NULL, retina_on, kCGRenderingIntentDefault);
-            if (image)
+            BOOL opaque = !window_surface->alpha_mask;
+
+            /* Preferred path: the producer writes the pixels straight into
+             * the IOSurface backing a Metal drawable, and the window server
+             * composites that GPU surface.  No CGImage is involved. */
+            if (!macdrv_update_virtual_desktop_layer_pixels(layer_context, color_bits,
+                                                            stride, width, height, opaque))
             {
-                macdrv_update_virtual_desktop_layer(layer_context, image,
-                                                    CGRectMake(0.0, 0.0, width, height));
-                CGImageRelease(image);
+                image = CGImageCreate(width, height, 8, 32, stride, colorspace,
+                                      alpha_info | kCGBitmapByteOrder32Little, surface->provider,
+                                      NULL, retina_on, kCGRenderingIntentDefault);
+                if (image)
+                {
+                    macdrv_update_virtual_desktop_layer(layer_context, image,
+                                                        CGRectMake(0.0, 0.0, width, height));
+                    CGImageRelease(image);
+                }
             }
         }
 

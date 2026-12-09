@@ -270,10 +270,24 @@ static id vd_create_layer(uint32_t context_id)
     return layer;
 }
 
+/* Device pixels per layer point of the desktop window.  The rectangles sent
+ * over the wineserver protocol are in Win32 device pixels (they double on a
+ * Retina display), while CALayer geometry is always in points. */
+static double vd_layer_scale(void)
+{
+    double scale;
+
+    if (!desktop_layer) return 1.0;
+    scale = vd_msg_double(desktop_layer, "contentsScale");
+    return scale > 0.01 ? scale : 1.0;
+}
+
 static CGRect vd_layer_frame(CGRect rect)
 {
     CGRect bounds;
-    CGRect frame = rect;
+    double scale = vd_layer_scale();
+    CGRect frame = CGRectMake(rect.origin.x / scale, rect.origin.y / scale,
+                              rect.size.width / scale, rect.size.height / scale);
 
     if (!desktop_layer) return frame;
     if (vd_msg_bool(desktop_view, "isFlipped")) return frame;
@@ -282,7 +296,7 @@ static CGRect vd_layer_frame(CGRect rect)
      * that: convert the Win32 top-left rectangle to the layer's bottom-left
      * coordinate system when the backing layer is not flipped. */
     bounds = vd_msg_rect(desktop_layer, "bounds");
-    frame.origin.y = bounds.origin.y + bounds.size.height - rect.origin.y - rect.size.height;
+    frame.origin.y = bounds.origin.y + bounds.size.height - frame.origin.y - frame.size.height;
     return frame;
 }
 
@@ -297,7 +311,24 @@ static void vd_apply_layer(struct vd_host_layer *entry)
     if (!entry->layer) return;
 
     vd_msg_set_rect(entry->layer, "setFrame:", vd_layer_frame(entry->rect));
-    vd_msg_set_double(entry->layer, "setContentsScale:", vd_msg_double(desktop_layer, "contentsScale"));
+    if (getenv("VD_LAYER_DEBUG"))
+    {
+        CGRect frame = vd_layer_frame(entry->rect);
+        CGRect dbounds = vd_msg_rect(desktop_layer, "bounds");
+        CGRect hbounds = vd_msg_rect(entry->layer, "bounds");
+        CGRect hframe = vd_msg_rect(entry->layer, "frame");
+        fprintf(stderr, "vd_layer_host: context %u rect %g,%g %gx%g scale %g frame %g,%g %gx%g desktop %g,%g %gx%g flipped %d hostscale %g hostframe %g,%g %gx%g hostbounds %g,%g %gx%g\n",
+                entry->context_id, entry->rect.origin.x, entry->rect.origin.y,
+                entry->rect.size.width, entry->rect.size.height, vd_layer_scale(),
+                frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
+                dbounds.origin.x, dbounds.origin.y, dbounds.size.width, dbounds.size.height,
+                vd_msg_bool(desktop_view, "isFlipped"),
+                vd_msg_double(entry->layer, "contentsScale"),
+                hframe.origin.x, hframe.origin.y, hframe.size.width, hframe.size.height,
+                hbounds.origin.x, hbounds.origin.y, hbounds.size.width, hbounds.size.height);
+        fflush(stderr);
+    }
+    vd_msg_set_double(entry->layer, "setContentsScale:", vd_layer_scale());
 
     hidden = !entry->visible || !vd_desktop_visible();
     vd_msg_set_bool(entry->layer, "setHidden:", hidden);
