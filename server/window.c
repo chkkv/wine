@@ -2520,6 +2520,11 @@ DECL_HANDLER(get_desktop_layers)
         layers[i].flags      = child->layer_flags;
         i++;
     }
+    if (!i)
+    {
+        free( layers );
+        return;
+    }
     set_reply_data_ptr( layers, i * sizeof(*layers) );
 }
 
