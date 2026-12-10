@@ -1020,9 +1020,7 @@ done:
  *              macdrv_get_virtual_desktop_screen_rect
  *
  * Returns the work area (visible frame) of the screen used for the virtual
- * desktop window, in Wine window coordinates.  The second screen is preferred
- * so that the virtual desktop never covers the primary display; when only one
- * screen exists the primary one is used as a fallback.
+ * desktop window, in Wine window coordinates.  The primary screen is used.
  */
 CGRect macdrv_get_virtual_desktop_screen_rect(void)
 {
@@ -1035,7 +1033,7 @@ CGRect macdrv_get_virtual_desktop_screen_rect(void)
     if (!screens || screens.count < 1)
         return CGRectNull;
 
-    screen = screens.count > 1 ? screens[1] : screens[0];
+    screen = screens[0];
     primary_frame = screens[0].frame;
 
     return cgrect_win_from_mac(convert_display_rect(screen.visibleFrame, primary_frame));
