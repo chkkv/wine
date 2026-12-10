@@ -585,6 +585,106 @@ int macdrv_layer_context_is_gpu(uint32_t cid)
     return gpu;
 }
 
+int macdrv_layer_context_attach_view(uint32_t cid, void *view, CGRect frame, double scale)
+{
+    id pool;
+    id layer;
+    id root;
+    id superlayer;
+    struct vd_layer_context *entry;
+    int ret = FALSE;
+
+    if (!cid || !view) return FALSE;
+
+    pool = vd_autorelease_pool_push();
+
+    pthread_mutex_lock(&vd_contexts_mutex);
+    entry = vd_find_context(cid);
+    if (entry) root = vd_object_retain(entry->layer);
+    else root = NULL;
+    pthread_mutex_unlock(&vd_contexts_mutex);
+
+    layer = vd_send_id((id)view, "layer");
+    if (root && layer)
+    {
+        superlayer = vd_send_id(layer, "superlayer");
+
+        vd_transaction_begin();
+        /* The view is normally hidden until the client surface is presented;
+         * the layer must be visible inside the hosted context regardless. */
+        vd_send_void_bool(layer, "setHidden:", NO);
+        vd_send_void_rect(layer, "setFrame:", frame);
+        if (scale > 0.0)
+            vd_send_void_double(layer, "setContentsScale:", scale);
+        if (superlayer != root)
+            vd_send_void_id(root, "addSublayer:", layer);
+
+        vd_transaction_commit();
+
+        vd_debug("context %u attach client layer frame %.1f,%.1f %.1fx%.1f scale %.2f%s",
+                 cid, frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
+                 scale, superlayer == root ? " (already attached)" : "");
+        ret = TRUE;
+    }
+
+    if (root) vd_object_release(root);
+    vd_autorelease_pool_pop(pool);
+    return ret;
+}
+
+int macdrv_layer_context_touch_view(uint32_t cid, void *view)
+{
+    id pool;
+    id layer;
+    id root;
+    struct vd_layer_context *entry;
+    int ret = FALSE;
+
+    if (!cid || !view) return FALSE;
+
+    pool = vd_autorelease_pool_push();
+
+    pthread_mutex_lock(&vd_contexts_mutex);
+    entry = vd_find_context(cid);
+    if (entry) root = vd_object_retain(entry->layer);
+    else root = NULL;
+    pthread_mutex_unlock(&vd_contexts_mutex);
+
+    layer = vd_send_id((id)view, "layer");
+    if (root && layer)
+    {
+        vd_transaction_begin();
+        vd_send_void(layer, "removeFromSuperlayer");
+        vd_send_void_id(root, "addSublayer:", layer);
+        vd_transaction_commit();
+        vd_debug("context %u touch client layer", cid);
+        ret = TRUE;
+    }
+
+    if (root) vd_object_release(root);
+    vd_autorelease_pool_pop(pool);
+    return ret;
+}
+
+void macdrv_layer_context_detach_view(void *view)
+{
+    id pool;
+    id layer;
+
+    if (!view) return;
+
+    pool = vd_autorelease_pool_push();
+    layer = vd_send_id((id)view, "layer");
+    if (layer)
+    {
+        vd_transaction_begin();
+        vd_send_void(layer, "removeFromSuperlayer");
+        vd_transaction_commit();
+        vd_debug("detached client layer");
+    }
+    vd_autorelease_pool_pop(pool);
+}
+
 int macdrv_update_layer_pixels(uint32_t cid, const void *pixels, size_t stride,
                                unsigned int width, unsigned int height, int opaque)
 {

@@ -210,6 +210,8 @@ struct macdrv_client_surface
     macdrv_view           cocoa_view;
     macdrv_metal_device   metal_device;
     macdrv_metal_view     metal_view;
+    unsigned int          desktop_layer_attached : 1; /* layer tree is in the virtual desktop CAContext */
+    uint32_t              desktop_layer_context;      /* CAContext id it is attached to, or 0 */
 };
 
 static inline struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client)

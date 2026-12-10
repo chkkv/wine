@@ -3999,6 +3999,45 @@ void macdrv_set_view_superview(macdrv_view v, macdrv_view s, macdrv_window w, ma
 }
 
 /***********************************************************************
+ *              macdrv_attach_client_surface_layer
+ *
+ * Attach the layer tree of a client surface view (which may contain the
+ * DXMT/D3DMetal Metal layer) to the CAContext of a virtual desktop child.
+ * This is what makes a Metal swap chain rendered by an off-screen client
+ * view visible in the desktop process' CALayerHost.
+ */
+void macdrv_attach_client_surface_layer(macdrv_view v, uint32_t context_id, CGRect frame, double scale)
+{
+@autoreleasepool
+{
+    WineContentView* view = (WineContentView*)v;
+
+    if (!view || !context_id) return;
+
+    OnMainThreadAsync(^{
+        macdrv_layer_context_attach_view(context_id, view, frame, scale);
+    });
+}
+}
+
+/***********************************************************************
+ *              macdrv_detach_client_surface_layer
+ */
+void macdrv_detach_client_surface_layer(macdrv_view v)
+{
+@autoreleasepool
+{
+    WineContentView* view = (WineContentView*)v;
+
+    if (!view) return;
+
+    OnMainThreadAsync(^{
+        macdrv_layer_context_detach_view(view);
+    });
+}
+}
+
+/***********************************************************************
  *              macdrv_set_view_hidden
  */
 void macdrv_set_view_hidden(macdrv_view v, bool hidden)
@@ -4074,6 +4113,36 @@ macdrv_metal_view macdrv_view_create_metal_view(macdrv_view v, macdrv_metal_devi
 
     OnMainThread(^{
         metalView = [view newMetalViewWithDevice:device];
+
+        /* An off-screen client view (a virtual desktop child) is not in an
+         * NSWindow, so AppKit never attaches the subview's backing layer to
+         * the view's layer.  Do it explicitly: the client view's layer tree
+         * is what gets attached to the desktop CAContext. */
+        if (metalView && !view.window)
+        {
+            CALayer* contentLayer = [view layer];
+            CALayer* metalLayer = [metalView layer];
+
+            if (contentLayer && metalLayer && metalLayer.superlayer != contentLayer)
+            {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                metalLayer.frame = contentLayer.bounds;
+                metalLayer.contentsScale = contentLayer.contentsScale;
+                [contentLayer addSublayer:metalLayer];
+                [CATransaction commit];
+
+                /* The layer context is already hosted by the desktop
+                 * process; re-adding the client view's layer makes the
+                 * window server re-read the tree, so the newly added Metal
+                 * layer becomes visible without waiting for a GDI repaint. */
+                {
+                    uint32_t context_id = macdrv_client_surface_layer_context(view);
+                    if (context_id)
+                        macdrv_layer_context_touch_view(context_id, view);
+                }
+            }
+        }
     });
 
     return (macdrv_metal_view)metalView;
