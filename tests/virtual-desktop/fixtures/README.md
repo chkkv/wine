@@ -124,3 +124,27 @@ focus, so a stale focus cannot silently pass.
       --winebuild "$WINEBUILD" -b x86_64-w64-mingw32 -mconsole -Iinclude \
       tests/virtual-desktop/tools/vdfocus.c -luser32 -lmsvcrt -lkernel32
   ```
+
+## d3d11clear.exe
+
+64-bit Windows console fixture used by `case_d3d11_clear` in `../run.sh`.
+It creates a Win32 window on the virtual desktop, a D3D11 device and a DXGI
+swap chain, clears the back buffer to a constant color (magenta by default)
+and presents.  `--resize WxH --resize-at N` resizes the client area and calls
+`ResizeBuffers` in the middle of the run so the layer frame / drawable size
+path is exercised.  `--move X Y --move-at N` moves the window, and
+`--minimize-at N --restore-at N` minimize and restore it (the host must drop
+and re-add the layer).  `--child` creates a child HWND inside the toplevel and
+puts the swap chain on it, exercising the child-HWND layer mapping.  Output
+markers are parsed by the script.
+
+* Source: `../tools/d3d11clear.c`.
+* Build (mingw-w64, no configured Wine tree needed):
+
+  ```sh
+  ./build-d3d11clear.sh
+  ```
+
+* Success marker: `D3D11CLEAR: DONE frames=... presented=... feature_level=0xb100`.
+  The script additionally checks `D3D11CLEAR: presenting`,
+  `D3D11CLEAR: resized WxH`, the layer traces and the screenshot pixels.

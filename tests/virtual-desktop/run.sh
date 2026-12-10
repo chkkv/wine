@@ -7,6 +7,7 @@
 #   WINEPREFIX=/tmp/vd-test-prefix \
 #   WINE=/tmp/vd-install/bin/wine \
 #   ./run.sh [I1_desktop_window] [I2_notepad_inside] [I8_normal_mode] [regress_cube32] \
+#            [d3d11_clear] [d3d11_clear_dxmt] \
 #            [L1_sc_close] [L2_kill_recreate] [L3_reuse_resize] [L4_cycles] \
 #            [mouse] [focus]
 #
@@ -59,15 +60,22 @@ DESKTOP_NAME=${DESKTOP_NAME:-Default}
 DESKTOP_SIZE=${DESKTOP_SIZE:-1024x768}
 CUBE=${CUBE:-$HERE/fixtures/cube32.exe}
 PROBE=${PROBE:-$HERE/fixtures/deskprobe.exe}
+D3D11CLEAR=${D3D11CLEAR:-$HERE/fixtures/d3d11clear.exe}
 LIFECYCLE_NAME=${LIFECYCLE_NAME:-vdl}
 LIFECYCLE_SIZE=${LIFECYCLE_SIZE:-900x600}
 LIFECYCLE_SIZE2=${LIFECYCLE_SIZE2:-913x587}
 LIFECYCLE_CYCLES=${LIFECYCLE_CYCLES:-50}
-PASS=0; FAIL=0; FAILED=()
+PASS=0; FAIL=0; SKIP=0; FAILED=(); SKIPPED=()
 
 mkdir -p "$ARTIFACTS" "$BUILD"
 if [ ! -x "$BUILD/winlist" ] || [ "$HERE/tools/winlist.c" -nt "$BUILD/winlist" ]; then
     clang -framework ApplicationServices "$HERE/tools/winlist.c" -o "$BUILD/winlist" || exit 1
+fi
+if [ ! -x "$BUILD/pngstats" ] || [ "$HERE/tools/pngstats.c" -nt "$BUILD/pngstats" ]; then
+    clang -framework ImageIO -framework CoreGraphics -framework Foundation         "$HERE/tools/pngstats.c" -o "$BUILD/pngstats" || exit 1
+fi
+if [ ! -x "$BUILD/metal_event" ] || [ "$HERE/tools/metal_event.m" -nt "$BUILD/metal_event" ]; then
+    clang -fobjc-arc -framework Metal -framework Foundation         "$HERE/tools/metal_event.m" -o "$BUILD/metal_event" || exit 1
 fi
 
 wine() { WINEPREFIX="$PREFIX" "$WINE" "$@"; }
@@ -76,6 +84,18 @@ shot_window() { screencapture -x -l "$1" "$2" 2>/dev/null; }
 
 ok() { echo "PASS: $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL: $1"; FAIL=$((FAIL+1)); FAILED+=("$1"); }
+skip() { echo "SKIP: $1"; SKIP=$((SKIP+1)); SKIPPED+=("$1"); }
+
+# Wait until a log contains a marker.  Usage: wait_log <file> <pattern> [tries]
+wait_log()
+{
+    local i
+    for i in $(seq 1 "${3:-60}"); do
+        grep -q "$2" "$1" 2>/dev/null && return 0
+        sleep 0.5
+    done
+    return 1
+}
 
 # Kill only the processes belonging to the test prefix.
 stop_prefix()
@@ -631,6 +651,217 @@ case_L4_cycles()
     stop_prefix
 }
 
+
+# --- D3D11 client surface (DXMT/D3DMetal) ---------------------------------
+#
+# The fixture creates a D3D11 device and swap chain on a virtual desktop
+# child, clears/presents, resizes its client area and swap chain, and keeps
+# presenting.  The desktop window is captured and the magenta clear color is
+# counted in the screenshot, which proves that the client surface layer (not
+# just the GDI window surface) reached the desktop CALayerHost.
+#
+# D3D11_RETINA=1 sets HKCU\Software\Wine\Mac Driver\RetinaMode=Y for the case
+# (restored afterwards) to exercise the 2x contents scale / drawable size
+# path.  D3D11_BACKEND selects the Wine graphics backend (default d3dmetal).
+
+d3d11_check_shot()
+{
+    local png=$1 label=$2 min=$3 want_ratio=$4 line match x0 y0 x1 y1 w h ratio
+    line=$("$BUILD/pngstats" "$png" 255 0 255 40 2>&1)
+    echo "  $label: $line"
+    match=$(echo "$line" | sed -n 's/.*match=\([0-9][0-9]*\).*/\1/p')
+    x0=$(echo "$line" | sed -n 's/.*x0=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
+    y0=$(echo "$line" | sed -n 's/.*y0=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
+    x1=$(echo "$line" | sed -n 's/.*x1=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
+    y1=$(echo "$line" | sed -n 's/.*y1=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
+    if [ -z "$match" ] || [ "$match" -lt "$min" ]; then
+        bad "$label: magenta content visible (match=${match:-0} < $min)"
+        return 1
+    fi
+    w=$((x1 - x0 + 1)); h=$((y1 - y0 + 1))
+    ratio=$(awk -v w="$w" -v h="$h" 'BEGIN { if (h > 0) printf "%.3f", w / h; else print "0" }')
+    if ! awk -v r="$ratio" -v want="$want_ratio" 'BEGIN { d = r - want; if (d < 0) d = -d; exit !(d <= 0.22) }'; then
+        bad "$label: content aspect ratio ${w}x${h} (${ratio}, want ~${want_ratio})"
+        return 1
+    fi
+    ok "$label: magenta content visible (${match}px, ${w}x${h})"
+    return 0
+}
+
+d3d11_set_retina()
+{
+    local value=$1
+    wine reg add 'HKCU\Software\Wine\Mac Driver' /v RetinaMode /d "$value" /f \
+        >"$ARTIFACTS/d3d11-retina-reg.log" 2>&1 || true
+    stop_prefix
+}
+
+case_d3d11_clear()
+{
+    local backend=${D3D11_BACKEND:-d3dmetal} log id retina_saved="" rc=0
+    local saved_size=$DESKTOP_SIZE
+
+    if [ ! -f "$D3D11CLEAR" ]; then
+        bad "d3d11 clear fixture present ($D3D11CLEAR; run build-d3d11clear.sh)"
+        return
+    fi
+
+    if [ "${D3D11_RETINA:-0}" = "1" ]; then
+        retina_saved=$(LC_ALL=C wine reg query 'HKCU\Software\Wine\Mac Driver' /v RetinaMode 2>/dev/null |
+                       LC_ALL=C sed -n 's/.*RetinaMode[[:space:]]*REG_SZ[[:space:]]*//p' | tr -d '\r' | head -1)
+        # AppKit window bounds are reported in points: with Retina mode the
+        # desktop window is half as large in points, so use a bigger logical
+        # desktop to stay above large_windows()'s 500x500 threshold.
+        case "$DESKTOP_SIZE" in 1024x768) DESKTOP_SIZE=1600x1200;; esac
+        echo "  D3D11_RETINA=1: setting RetinaMode=Y (previous: ${retina_saved:-unset}, desktop $DESKTOP_SIZE)"
+        d3d11_set_retina Y
+    fi
+
+    if ! start_desktop; then
+        bad "d3d11 clear desktop start"
+        DESKTOP_SIZE=$saved_size
+        [ "${D3D11_RETINA:-0}" = "1" ] && d3d11_set_retina "${retina_saved:-N}"
+        return
+    fi
+
+    log="$ARTIFACTS/d3d11clear.log"
+    echo "  launching D3D11 clear fixture (backend $backend)"
+    WINEPREFIX="$PREFIX" WINE_GFX_BACKEND="$backend" WINEDEBUG=+macdrv VD_LAYER_DEBUG=1 \
+        "$WINE" "$D3D11CLEAR" --frames 1200 --width 800 --height 500 --magenta \
+        --resize 640x360 --resize-at 300 --move 120 90 --move-at 600 \
+        --minimize-at 760 --restore-at 900 >"$log" 2>&1 &
+
+    wait_log "$log" 'D3D11CLEAR: presenting' 60 && ok "d3d11 clear first frame presented" ||
+        bad "d3d11 clear first frame presented"
+
+    if grep -q 'feature_level=0xb100' "$log"; then
+        ok "d3d11 clear D3D feature level 11.1"
+    else
+        bad "d3d11 clear D3D feature level 11.1"
+    fi
+
+    if wait_log "$log" 'attach client layer frame' 30; then
+        ok "d3d11 clear client surface attached to the desktop layer"
+    else
+        bad "d3d11 clear client surface attached to the desktop layer"
+    fi
+
+    if wait_log "$ARTIFACTS/desktop.log" 're-mounting context' 40; then
+        ok "d3d11 clear host re-mounted the CALayerHost (refresh notification)"
+    else
+        bad "d3d11 clear host re-mounted the CALayerHost (refresh notification)"
+    fi
+
+    id=$(desktop_window_id)
+    sleep 1
+    if [ -n "$id" ] && shot_window "$id" "$ARTIFACTS/d3d11-clear.png"; then
+        d3d11_check_shot "$ARTIFACTS/d3d11-clear.png" "d3d11 clear" 50000 1.6 || rc=1
+    else
+        bad "d3d11 clear desktop screenshot"
+    fi
+
+    if wait_log "$log" 'D3D11CLEAR: resized 640x360' 60; then
+        ok "d3d11 clear swap chain resized"
+        sleep 1
+        if [ -n "$id" ] && shot_window "$id" "$ARTIFACTS/d3d11-clear-resized.png"; then
+            d3d11_check_shot "$ARTIFACTS/d3d11-clear-resized.png" "d3d11 clear resized" 30000 1.777 || rc=1
+        else
+            bad "d3d11 clear resized screenshot"
+        fi
+    else
+        bad "d3d11 clear swap chain resized"
+    fi
+
+    if wait_log "$log" 'D3D11CLEAR: moved' 60; then
+        ok "d3d11 clear window moved"
+        sleep 1
+        if [ -n "$id" ] && shot_window "$id" "$ARTIFACTS/d3d11-clear-moved.png"; then
+            d3d11_check_shot "$ARTIFACTS/d3d11-clear-moved.png" "d3d11 clear moved" 30000 1.777 || rc=1
+            moved_x0=$("$BUILD/pngstats" "$ARTIFACTS/d3d11-clear-moved.png" 255 0 255 40 |
+                       sed -n 's/.*x0=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
+            resized_x0=$("$BUILD/pngstats" "$ARTIFACTS/d3d11-clear-resized.png" 255 0 255 40 |
+                         sed -n 's/.*x0=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
+            if [ -n "$moved_x0" ] && [ -n "$resized_x0" ] && [ "$moved_x0" -gt "$resized_x0" ]; then
+                ok "d3d11 clear content followed the window move ($resized_x0 -> $moved_x0)"
+            else
+                bad "d3d11 clear content followed the window move (${resized_x0:-?} -> ${moved_x0:-?})"
+            fi
+        else
+            bad "d3d11 clear moved screenshot"
+        fi
+    else
+        bad "d3d11 clear window moved"
+    fi
+
+    if wait_log "$log" 'D3D11CLEAR: minimized' 60; then
+        ok "d3d11 clear window minimized"
+        if wait_log "$ARTIFACTS/desktop.log" 'removing layer context' 20; then
+            ok "d3d11 clear host removed the layer while minimized"
+        else
+            bad "d3d11 clear host removed the layer while minimized"
+        fi
+    else
+        bad "d3d11 clear window minimized"
+    fi
+
+    if wait_log "$log" 'D3D11CLEAR: restored' 60; then
+        ok "d3d11 clear window restored"
+        sleep 1
+        if [ -n "$id" ] && shot_window "$id" "$ARTIFACTS/d3d11-clear-restored.png"; then
+            d3d11_check_shot "$ARTIFACTS/d3d11-clear-restored.png" "d3d11 clear restored" 30000 1.777 || rc=1
+        else
+            bad "d3d11 clear restored screenshot"
+        fi
+    else
+        bad "d3d11 clear window restored"
+    fi
+
+    if wait_log "$log" 'D3D11CLEAR: DONE' 60; then
+        ok "d3d11 clear completed 1200 frames"
+    else
+        bad "d3d11 clear completed 1200 frames"
+    fi
+
+    if windows | grep -qi 'D3D11 Clear Fixture'; then
+        windows | grep -i 'D3D11 Clear Fixture' | sed 's/^/  /'
+        bad "d3d11 clear no standalone NSWindow"
+    else
+        ok "d3d11 clear no standalone NSWindow"
+    fi
+
+    stop_prefix
+    DESKTOP_SIZE=$saved_size
+    if [ "${D3D11_RETINA:-0}" = "1" ]; then
+        d3d11_set_retina "${retina_saved:-N}"
+        echo "  D3D11_RETINA=1: restored RetinaMode=${retina_saved:-N}"
+    fi
+    return $rc
+}
+
+# DXMT only works when the host can create MTLSharedEvent objects.  The
+# IOSurface shared-event pool is system wide; when it is exhausted (newSharedEvent
+# returns nil) DXMT aborts inside encodeSignalEvent:, which is an environmental
+# limitation.  Record SKIP (pass for the product) in that case.
+case_d3d11_clear_dxmt()
+{
+    local log out status
+
+    if [ "${D3D11_DXMT:-1}" = "0" ]; then
+        skip "d3d11 clear dxmt (disabled by D3D11_DXMT=0)"
+        return
+    fi
+
+    out=$("$BUILD/metal_event" 2>&1)
+    status=$?
+    echo "  $out"
+    if [ "$status" -ne 0 ]; then
+        skip "d3d11 clear dxmt (host MTLSharedEvent unavailable: $out)"
+        return
+    fi
+
+    D3D11_BACKEND=dxmt case_d3d11_clear
+}
+
 # --- Phase 3 input suites -------------------------------------------------
 # Thin entry points for mouse.sh / focus.sh.  The scripts are self-contained
 # (they start and stop their own desktop and fixture), so run.sh only forwards
@@ -660,7 +891,7 @@ run_input_suite()
 case_mouse() { run_input_suite mouse.sh mouse; }
 case_focus() { run_input_suite focus.sh focus; }
 
-CASES=${*:-I1_desktop_window I2_notepad_inside I8_normal_mode regress_cube32 L1_sc_close L2_kill_recreate L3_reuse_resize L4_cycles}
+CASES=${*:-I1_desktop_window I2_notepad_inside I8_normal_mode regress_cube32 d3d11_clear d3d11_clear_dxmt L1_sc_close L2_kill_recreate L3_reuse_resize L4_cycles}
 for c in $CASES; do
     echo "=== $c"
     "case_$c"
@@ -668,6 +899,7 @@ done
 stop_prefix
 
 echo
-echo "RESULT: ${PASS} passed, ${FAIL} failed"
+echo "RESULT: ${PASS} passed, ${FAIL} failed, ${SKIP} skipped"
 echo "artifacts: $ARTIFACTS"
+[ -n "${SKIPPED[*]:-}" ] && printf 'skipped: %s\n' "${SKIPPED[*]}"
 [ "$FAIL" -eq 0 ] || { printf 'failed: %s\n' "${FAILED[*]}"; exit 1; }

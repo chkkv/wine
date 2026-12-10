@@ -61,30 +61,23 @@ int macdrv_layer_context_is_gpu(uint32_t cid);
 
 /* Attach a view's layer as a sublayer of the layer context @cid.
  *
- * Used by the D3D/DXMT client surface path: the Metal layer of a window
- * hosted in the virtual desktop is composited as part of the same
- * CAContext as the window's GDI window surface, so the desktop process
- * keeps hosting a single context per window.
+ * Used by the client surface path (OpenGL/Vulkan/D3DMetal/DXMT): the Metal
+ * (or GL) layer of a window hosted in the virtual desktop is composited as
+ * part of the same CAContext as the window's GDI window surface, so the
+ * desktop process keeps hosting a single context per window.
  *
  * @view is a macdrv_view (WineContentView) whose layer tree should be
  * attached, @frame is in the layer's point coordinates (bottom-left origin,
- * like CALayer), and @scale is the device-pixel-to-point scale for the
- * attached subtree.
+ * like CALayer), @scale is the device-pixel-to-point scale for the attached
+ * subtree and @visible controls the layer's hidden property.
  *
  * Returns TRUE on success.  Must be called on the main thread.
  */
-int macdrv_layer_context_attach_view(uint32_t cid, void *view, CGRect frame, double scale);
+int macdrv_layer_context_attach_view(uint32_t cid, void *view, CGRect frame, double scale, int visible);
 
 /* Remove a view's layer from whatever superlayer it is attached to.
  * Must be called on the main thread. */
 void macdrv_layer_context_detach_view(void *view);
-
-/* Force the window server to re-read the layer context's layer tree after
- * the client view gained a sublayer (the Metal layer) which is added after
- * the view was attached.  Re-adding the view's layer changes the root
- * layer's sublayer list, which makes the remote CALayerHost refresh.
- * Must be called on the main thread. */
-int macdrv_layer_context_touch_view(uint32_t cid, void *view);
 
 /* Upload one window surface frame to the layer context.
  *

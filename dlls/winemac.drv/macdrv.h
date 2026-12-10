@@ -36,6 +36,7 @@
 #include "ntgdi.h"
 #include "wine/debug.h"
 #include "wine/gdi_driver.h"
+#include "wine/list.h"
 #include "unixlib.h"
 
 
@@ -199,8 +200,21 @@ struct macdrv_win_data
      * desktop child.  Such windows have no Cocoa window of their own. */
     uint32_t            desktop_layer_context;
     unsigned int        desktop_layer_registered : 1; /* current layer is in the server registry */
+    /* Generation counter bumped whenever the layer tree of this context
+     * changes.  It is sent to the desktop process together with the layer
+     * registration; the host re-mounts its CALayerHost when the generation
+     * changes, which is a deterministic replacement for the old "touch the
+     * view layer" workaround. */
+    unsigned int        desktop_layer_refresh;
 
-    /* GPTK/D3DMetal client surfaces attached to this window. */
+    /* Client surfaces (OpenGL/Vulkan/D3DMetal/DXMT) created for this window
+     * or one of its child windows.  The list is owned by the toplevel window
+     * data and holds raw pointers; the surface unlinks itself when it is
+     * detached. */
+    struct list         client_surfaces;
+
+    /* GPTK/D3DMetal swap chain references.  Kept only so that D3DMetal's
+     * surfaces live as long as the window; window.c uses client_surfaces. */
     CFMutableArrayRef   d3dmetal_client_surfaces;
 };
 
@@ -210,8 +224,17 @@ struct macdrv_client_surface
     macdrv_view           cocoa_view;
     macdrv_metal_device   metal_device;
     macdrv_metal_view     metal_view;
+    struct list           entry;         /* entry in toplevel data's client_surfaces */
+    struct macdrv_win_data *tracked_data; /* toplevel data it is linked in, or NULL */
     unsigned int          desktop_layer_attached : 1; /* layer tree is in the virtual desktop CAContext */
+    unsigned int          desktop_layer_registered : 1; /* desktop layer was in the server list */
     uint32_t              desktop_layer_context;      /* CAContext id it is attached to, or 0 */
+    CGRect                desktop_layer_frame;        /* last frame sent to the context */
+    double                desktop_layer_scale;        /* last contents scale sent */
+    HWND                  desktop_layer_hwnd;         /* toplevel window of the attachment */
+    RECT                  desktop_layer_rect;         /* registered visible rect */
+    unsigned int          desktop_layer_z;            /* registered z order */
+    unsigned int          desktop_layer_refresh;      /* last layer-tree generation */
 };
 
 static inline struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client)

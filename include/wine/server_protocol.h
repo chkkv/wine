@@ -268,6 +268,7 @@ struct desktop_layer
     struct rectangle rect;
     unsigned int   z_order;
     unsigned int   flags;
+    unsigned int   refresh;
 };
 
 
@@ -3536,6 +3537,8 @@ struct set_desktop_layer_request
     struct rectangle rect;
     unsigned int   z_order;
     unsigned int   flags;
+    unsigned int   refresh;
+    char __pad_52[4];
 };
 struct set_desktop_layer_reply
 {
@@ -7154,6 +7157,6 @@ union generic_reply
     struct d3dkmt_mutex_release_reply d3dkmt_mutex_release_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1812
+#define SERVER_PROTOCOL_VERSION 1813
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

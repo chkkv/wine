@@ -103,6 +103,7 @@ struct window
     struct rectangle layer_rect;      /* layer rectangle in desktop client coordinates */
     unsigned int     layer_z_order;   /* layer z-order */
     unsigned int     layer_flags;     /* DESKTOP_LAYER_FLAG_* */
+    unsigned int     layer_refresh;   /* producer layer tree generation */
     unsigned int     layer_seq;       /* layer change sequence (desktop windows only) */
 };
 
@@ -2158,6 +2159,7 @@ static void desktop_layer_forget( struct window *child )
     child->layer_rect = empty_rect;
     child->layer_z_order = 0;
     child->layer_flags = 0;
+    child->layer_refresh = 0;
 }
 
 /* clean up all layer registrations of a window being destroyed */
@@ -2472,6 +2474,7 @@ DECL_HANDLER(set_desktop_layer)
     child->layer_rect = req->rect;
     child->layer_z_order = req->z_order;
     child->layer_flags = req->flags;
+    child->layer_refresh = req->refresh;
     desktop_layer_changed( desktop );
 }
 
@@ -2518,6 +2521,7 @@ DECL_HANDLER(get_desktop_layers)
         layers[i].rect       = child->layer_rect;
         layers[i].z_order    = child->layer_z_order;
         layers[i].flags      = child->layer_flags;
+        layers[i].refresh    = child->layer_refresh;
         i++;
     }
     if (!i)

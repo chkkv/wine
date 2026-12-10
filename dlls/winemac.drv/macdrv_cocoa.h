@@ -554,9 +554,12 @@ extern void macdrv_dispose_view(macdrv_view v);
 extern void macdrv_set_view_frame(macdrv_view v, CGRect rect);
 extern void macdrv_set_view_superview(macdrv_view v, macdrv_view s, macdrv_window w, macdrv_view p, macdrv_view n);
 extern void macdrv_set_view_hidden(macdrv_view v, bool hidden);
-extern void macdrv_attach_client_surface_layer(macdrv_view v, uint32_t context_id, CGRect frame, double scale);
+extern int macdrv_attach_client_surface_layer(macdrv_view v, uint32_t context_id, CGRect frame,
+                                             double scale, int visible);
 extern void macdrv_detach_client_surface_layer(macdrv_view v);
-extern uint32_t macdrv_client_surface_layer_context(macdrv_view v);
+extern void macdrv_client_surface_layer_changed(macdrv_view v);
+extern void macdrv_set_view_client_surface(macdrv_view v, void *client_surface);
+extern void *macdrv_get_view_client_surface(macdrv_view v);
 extern void macdrv_add_view_opengl_context(macdrv_view v, macdrv_opengl_context c);
 extern void macdrv_remove_view_opengl_context(macdrv_view v, macdrv_opengl_context c);
 extern macdrv_metal_device macdrv_create_metal_device(void);

@@ -284,6 +284,7 @@ struct desktop_layer
     struct rectangle rect;       /* layer rectangle relative to the desktop client area */
     unsigned int   z_order;      /* z-order of the layer */
     unsigned int   flags;        /* DESKTOP_LAYER_FLAG_* */
+    unsigned int   refresh;      /* producer layer tree generation */
 };
 
 /* structure for parameters of async I/O calls */
@@ -2654,6 +2655,7 @@ enum message_type
     struct rectangle rect;       /* layer rectangle relative to the desktop client area */
     unsigned int   z_order;      /* z-order of the layer */
     unsigned int   flags;        /* DESKTOP_LAYER_FLAG_* */
+    unsigned int   refresh;      /* producer layer tree generation */
 @END
 /* set_desktop_layer flags */
 #define DESKTOP_LAYER_FLAG_VISIBLE  0x01  /* layer is visible */

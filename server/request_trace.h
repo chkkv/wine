@@ -1723,6 +1723,7 @@ static void dump_set_desktop_layer_request( const struct set_desktop_layer_reque
     dump_rectangle( ", rect=", &req->rect );
     fprintf( stderr, ", z_order=%08x", req->z_order );
     fprintf( stderr, ", flags=%08x", req->flags );
+    fprintf( stderr, ", refresh=%08x", req->refresh );
 }
 
 static void dump_get_desktop_layers_request( const struct get_desktop_layers_request *req )

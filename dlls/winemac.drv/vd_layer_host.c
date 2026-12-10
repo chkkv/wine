@@ -548,6 +548,25 @@ static void vd_do_update(uint32_t context_id, CGRect rect, unsigned int z, int v
     layer->visible = visible ? YES : NO;
 }
 
+static void vd_do_refresh(uint32_t context_id)
+{
+    struct vd_host_layer *layer = vd_find_layer(context_id);
+
+    if (!layer) return;
+
+    if (layer->attached && layer->layer)
+        vd_msg_void(layer->layer, "removeFromSuperlayer");
+    vd_release(layer->layer);
+    layer->layer = NULL;
+    layer->attached = NO;
+    layout_dirty = YES;
+    if (getenv("VD_LAYER_DEBUG"))
+    {
+        fprintf(stderr, "vd_layer_host: re-mounting context %u\n", context_id);
+        fflush(stderr);
+    }
+}
+
 static void vd_do_remove(uint32_t context_id)
 {
     struct vd_host_layer *layer = vd_find_layer(context_id);
@@ -611,6 +630,11 @@ static void vd_handle_remove(struct vd_request *request)
     vd_do_remove(request->context_id);
 }
 
+static void vd_handle_refresh(struct vd_request *request)
+{
+    vd_do_refresh(request->context_id);
+}
+
 static void vd_handle_update_all(struct vd_request *request)
 {
     (void)request;
@@ -664,6 +688,18 @@ void macdrv_host_layer_remove(uint32_t context_id)
     memset(&request, 0, sizeof(request));
     request.context_id = context_id;
     request.handler = vd_handle_remove;
+    vd_submit(&request);
+}
+
+void macdrv_host_layer_refresh(uint32_t context_id)
+{
+    struct vd_request request;
+
+    if (!context_id) return;
+
+    memset(&request, 0, sizeof(request));
+    request.context_id = context_id;
+    request.handler = vd_handle_refresh;
     vd_submit(&request);
 }
 

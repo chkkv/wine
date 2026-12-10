@@ -25,6 +25,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdio.h>
 
 #import "cocoa_window.h"
@@ -393,6 +394,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     int backingSize[2];
 
 @public void *d3dmetal_client_surface;
+@public void *client_surface;
 
     WineMetalView *_metalView;
 }
@@ -4006,17 +4008,27 @@ void macdrv_set_view_superview(macdrv_view v, macdrv_view s, macdrv_window w, ma
  * This is what makes a Metal swap chain rendered by an off-screen client
  * view visible in the desktop process' CALayerHost.
  */
-void macdrv_attach_client_surface_layer(macdrv_view v, uint32_t context_id, CGRect frame, double scale)
+int macdrv_attach_client_surface_layer(macdrv_view v, uint32_t context_id, CGRect frame,
+                                        double scale, int visible)
 {
 @autoreleasepool
 {
     WineContentView* view = (WineContentView*)v;
+    __block int ret = FALSE;
 
-    if (!view || !context_id) return;
+    if (!view || !context_id) return FALSE;
 
-    OnMainThreadAsync(^{
-        macdrv_layer_context_attach_view(context_id, view, frame, scale);
-    });
+    /* Must be synchronous: the owner thread notifies the desktop process
+     * right after this returns, and the host must not re-read the tree before
+     * the sublayer was added.  The block does not touch Wine's window data,
+     * so waiting for it cannot deadlock against a caller holding that lock. */
+    if (pthread_main_np())
+        ret = macdrv_layer_context_attach_view(context_id, view, frame, scale, visible);
+    else
+        OnMainThread(^{
+            ret = macdrv_layer_context_attach_view(context_id, view, frame, scale, visible);
+        });
+    return ret;
 }
 }
 
@@ -4031,9 +4043,14 @@ void macdrv_detach_client_surface_layer(macdrv_view v)
 
     if (!view) return;
 
-    OnMainThreadAsync(^{
+    /* Synchronous so that the layer is gone before the context is destroyed
+     * or the host is asked to re-read it. */
+    if (pthread_main_np())
         macdrv_layer_context_detach_view(view);
-    });
+    else
+        OnMainThread(^{
+            macdrv_layer_context_detach_view(view);
+        });
 }
 }
 
@@ -4131,19 +4148,16 @@ macdrv_metal_view macdrv_view_create_metal_view(macdrv_view v, macdrv_metal_devi
                 metalLayer.contentsScale = contentLayer.contentsScale;
                 [contentLayer addSublayer:metalLayer];
                 [CATransaction commit];
-
-                /* The layer context is already hosted by the desktop
-                 * process; re-adding the client view's layer makes the
-                 * window server re-read the tree, so the newly added Metal
-                 * layer becomes visible without waiting for a GDI repaint. */
-                {
-                    uint32_t context_id = macdrv_client_surface_layer_context(view);
-                    if (context_id)
-                        macdrv_layer_context_touch_view(context_id, view);
-                }
             }
         }
     });
+
+    /* The layer tree of an off-screen client view changed after the view may
+     * already have been attached to the desktop CAContext.  Run this on the
+     * caller's (window owner) thread: it needs to send a wineserver request,
+     * which is not allowed from the Cocoa main thread, and the attach itself
+     * is synchronous, so the host notification is ordered after it. */
+    macdrv_client_surface_layer_changed(view);
 
     return (macdrv_metal_view)metalView;
 }
@@ -4203,6 +4217,23 @@ void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface
 
     if ([view isKindOfClass:[WineContentView class]])
         view->d3dmetal_client_surface = client_surface;
+}
+
+void macdrv_set_view_client_surface(macdrv_view v, void *client_surface)
+{
+    WineContentView* view = (WineContentView*)v;
+
+    if ([view isKindOfClass:[WineContentView class]])
+        view->client_surface = client_surface;
+}
+
+void *macdrv_get_view_client_surface(macdrv_view v)
+{
+    WineContentView* view = (WineContentView*)v;
+
+    if ([view isKindOfClass:[WineContentView class]])
+        return view->client_surface;
+    return NULL;
 }
 
 /***********************************************************************

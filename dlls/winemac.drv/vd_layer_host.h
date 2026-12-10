@@ -44,6 +44,13 @@ void macdrv_host_layer_update(uint32_t context_id, CGRect rect, unsigned int z, 
 void macdrv_host_layer_remove(uint32_t context_id);
 void macdrv_host_layer_update_all(void);
 
+/* Re-mount the CALayerHost of a context because the producer changed the
+ * context's layer tree (for example it added a Metal layer).  This creates a
+ * new CALayerHost for the same context id, which makes the window server
+ * re-read the remote layer tree; updating properties on the old host is not
+ * guaranteed to pick up sublayers added after the context was first hosted. */
+void macdrv_host_layer_refresh(uint32_t context_id);
+
 /* Integration hook for M0: bind the host to the Cocoa desktop window.
  * Passing NULL unbinds the current window but keeps the registered layers
  * so that they can be re-attached to a new window.  If this is never called,

@@ -8,6 +8,8 @@
 | `I2_notepad_inside` | Notepad is hosted as a `CALayerHost` layer inside the desktop window (host trace + no standalone Notepad `NSWindow` + screenshot), and the producer reports the Metal shared-surface path (`gpu=1`). |
 | `I8_normal_mode` | With the `Desktop` registry value deleted *before* Notepad starts, Notepad gets a normal, visible Cocoa window. Hidden 500x500 helper windows are not accepted as the Notepad window. |
 | `regress_cube32` | The checked-in 32-bit **D3D9 smoke** fixture creates a D3D9 device, clears/presents 120 frames and tears the device down. It draws no geometry (there is no rotating cube); only device creation, present and teardown safety are exercised. |
+| `d3d11_clear` | A 64-bit D3D11 clear/present fixture (`fixtures/d3d11clear.exe`, source `tools/d3d11clear.c`) creates a device and swap chain on a virtual desktop child, presents magenta frames, resizes the client area and swap chain, and keeps presenting. It asserts `feature_level=0xb100`, the `attach client layer` producer trace, the `re-mounting context` host trace (deterministic producer→host refresh notification), two non-black magenta screenshots with the expected aspect ratios, and that no standalone `NSWindow` was created. `D3D11_BACKEND` selects the backend (default `d3dmetal`). |
+| `d3d11_clear_dxmt` | Same fixture with `WINE_GFX_BACKEND=dxmt`. If the host cannot create `MTLSharedEvent` (`build/metal_event` prints `newSharedEvent=0x0`, which happens when the system-wide IOSurface shared-event pool is exhausted) the case records **SKIP** instead of failing; otherwise it runs the full `d3d11_clear` checks. |
 | `L1_sc_close` | Closing the desktop window through `SC_CLOSE` destroys its window, releases the desktop object and leaves the desktop name unlinked in the same wineserver. |
 | `L2_kill_recreate` | Killing the explorer process (abnormal termination) releases the desktop name even while another process holds an open desktop handle; the wineserver survives, and a fresh desktop with another size can be created. |
 | `L3_reuse_resize` | `CreateDesktopW()` on a running desktop name reuses the same object, keeps the virtual flag and resizes the existing window to the new size without creating a second desktop window; reusing a root desktop as virtual replaces the flags. |
@@ -182,6 +184,45 @@ $WINEGCC -o tests/virtual-desktop/fixtures/vdfocus.exe --wine-objdir /path/to/wi
     --winebuild "$WINEBUILD" -b x86_64-w64-mingw32 -mconsole -Iinclude \
     tests/virtual-desktop/tools/vdfocus.c -luser32 -lmsvcrt -lkernel32
 ```
+
+## D3D11 client surface (`d3d11_clear`)
+
+The case exercises the client-surface (DXMT/D3DMetal) path of the virtual
+desktop compositor.  The fixture source is `tools/d3d11clear.c`; the checked-in
+`fixtures/d3d11clear.exe` is built with `./build-d3d11clear.sh` (mingw-w64,
+64-bit; set `CC`/`OUT` to override).  It supports `--frames`, `--width`,
+`--height`, `--resize WxH`, `--resize-at N` and the constant color switches
+`--red`, `--green`, `--blue`, `--magenta`.
+
+`run.sh` starts the usual virtual desktop, runs the fixture with
+`WINE_GFX_BACKEND=d3dmetal`, and captures the desktop window while the fixture
+is presenting.  `build/pngstats` counts the clear-color pixels and their
+bounding box; the check fails if the magenta area is missing or has the wrong
+aspect ratio (which catches a wrong layer frame or a Retina contents-scale
+mistake).  The producer log must contain `attach client layer frame ...` and
+the desktop log the host's `re-mounting context <id>` line, proving that the
+host re-mounted its `CALayerHost` when the producer's layer tree changed.
+
+The case also moves the window and minimizes/restores it: the screenshot
+must follow the move and the desktop log must show the layer being removed on
+minimize and re-added on restore.  The fixture additionally supports
+`--child` (a swap chain on a child HWND, mapped into its position inside the
+toplevel context) and the `--minimize-at`/`--restore-at` options; see
+`fixtures/README.md`.
+
+Set `D3D11_RETINA=1` to run the case with
+`HKCU\Software\Wine\Mac Driver\RetinaMode=Y` (the previous value is
+restored afterwards).  The desktop is then started at 1600x1200 so it stays
+above `large_windows()`'s 500x500 threshold (AppKit bounds are in points).  The
+`--resize` step also verifies that the layer frame is expressed in points
+(`device pixels / 2`) while the screenshot bounding box stays in device
+pixels.
+
+The DXMT case checks the host first with `build/metal_event`.  When
+`newSharedEvent` returns `NULL` the IOSurface shared-event pool is exhausted
+system-wide; this is an environment limitation (DXMT aborts in
+`encodeSignalEvent:`), so the case prints `SKIP` and does not fail the suite.
+Set `D3D11_DXMT=0` to skip it unconditionally.
 
 ## Requirements
 
