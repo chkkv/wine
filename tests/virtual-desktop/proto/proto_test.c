@@ -2,8 +2,8 @@
  * Minimal wineserver protocol test for the virtual desktop layer registry.
  *
  * This is a console program run under Wine.  It creates a private desktop and
- * hidden windows positioned on a secondary monitor (or the primary monitor
- * when no secondary one exists) so that
+ * hidden windows positioned on the primary monitor (the test windows stay
+ * hidden) so that
  * nothing is ever shown on the primary screen.  It drives the
  * set_desktop_layer/get_desktop_layers requests directly.
  */
@@ -178,12 +178,9 @@ int main( void )
 
     printf( "virtual-desktop protocol test\n" );
 
-    EnumDisplayMonitors( NULL, NULL, find_secondary_monitor, (LPARAM)&secondary );
+    EnumDisplayMonitors( NULL, NULL, find_primary_monitor, (LPARAM)&secondary );
     if (!secondary.found)
-    {
-        printf( "no secondary monitor; falling back to the primary monitor\n" );
-        EnumDisplayMonitors( NULL, NULL, find_primary_monitor, (LPARAM)&secondary );
-    }
+        EnumDisplayMonitors( NULL, NULL, find_secondary_monitor, (LPARAM)&secondary );
     if (!secondary.found)
     {
         printf( "SKIP: no monitor available; windowed protocol test not run\n" );
