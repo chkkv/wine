@@ -541,6 +541,10 @@ extern void macdrv_set_cocoa_window_frame(macdrv_window w, const CGRect* new_fra
 extern void macdrv_get_cocoa_window_frame(macdrv_window w, CGRect* out_frame);
 extern void macdrv_set_cocoa_parent_window(macdrv_window w, macdrv_window parent);
 extern void macdrv_set_cocoa_window_virtual_desktop(macdrv_window w);
+/* Guest resolution of the virtual desktop, in Win32 device pixels.  Keeps
+ * the window's content aspect ratio equal to it and makes the green button
+ * perform an equal-aspect zoom instead of entering a separate full screen. */
+extern void macdrv_set_cocoa_window_virtual_desktop_size(macdrv_window w, CGSize size);
 extern void macdrv_window_set_color_image(macdrv_window w, CGImageRef image, CGRect rect, CGRect dirty);
 extern void macdrv_window_set_shape_image(macdrv_window w, CGImageRef image);
 extern void macdrv_set_window_shape(macdrv_window w, const CGRect *rects, int count);

@@ -251,6 +251,9 @@ extern void init_win_context(void);
 extern macdrv_window macdrv_get_cocoa_window(HWND hwnd, BOOL require_on_screen);
 extern BOOL macdrv_is_virtual_desktop(void);
 extern BOOL macdrv_is_virtual_desktop_child(HWND hwnd);
+/* ratio of the desktop window content size to the guest resolution; 1.0 when
+ * not zoomed.  Used to scale relative mouse movement. */
+extern double macdrv_get_virtual_desktop_scale(void);
 extern void macdrv_set_virtual_desktop_cursor_id(unsigned int id);
 extern unsigned int macdrv_get_virtual_desktop_cursor_id(void);
 extern void macdrv_apply_virtual_desktop_cursor(void);

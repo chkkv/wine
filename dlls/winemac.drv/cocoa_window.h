@@ -35,6 +35,9 @@
     BOOL maximized;
     BOOL fullscreen;
     BOOL virtualDesktop;
+    NSRect virtualDesktopZoomedFrame;
+    NSSize virtualDesktopSize;
+    NSRect virtualDesktopRestoreFrame;
     BOOL pendingMinimize;
     BOOL pendingOrderOut;
     BOOL savedVisibleState;
@@ -104,6 +107,9 @@
 
     - (NSInteger) minimumLevelForActive:(BOOL)active;
     - (void) updateFullscreen;
+
+    - (void) setVirtualDesktopSize:(NSSize)size;
+    - (void) virtualDesktopToggleZoom;
 
     - (void) postKeyEvent:(NSEvent *)theEvent;
     - (void) postBroughtForwardEvent;

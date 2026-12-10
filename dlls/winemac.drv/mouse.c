@@ -960,6 +960,10 @@ void macdrv_mouse_button(HWND hwnd, const macdrv_event *event)
 
     if (hwnd == NtUserGetDesktopWindow()) macdrv_apply_virtual_desktop_cursor();
 
+    /* The button position is a content-view point already mapped to guest
+     * desktop coordinates by -winePointFromScreenPoint:inWindow:, i.e. the
+     * virtual desktop content scale has been undone there.  Do not apply it
+     * again here. */
     TRACE("win %p button %d %s at (%d,%d) time %lu (%lu ticks ago)\n", hwnd, event->mouse_button.button,
           (event->mouse_button.pressed ? "pressed" : "released"),
           event->mouse_button.x, event->mouse_button.y,
@@ -1035,14 +1039,33 @@ void macdrv_mouse_button(HWND hwnd, const macdrv_event *event)
 void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
 {
     UINT flags = MOUSEEVENTF_MOVE;
+    int x = event->mouse_moved.x, y = event->mouse_moved.y;
 
     if (hwnd == NtUserGetDesktopWindow()) macdrv_apply_virtual_desktop_cursor();
 
+    /* Absolute events are already in guest desktop coordinates: the Cocoa
+     * side converted the content-view point through the virtual desktop
+     * content scale in -winePointFromScreenPoint:inWindow:.  Relative events
+     * carry raw Cocoa deltas (times the Retina factor), so the per-event
+     * scale must be undone here before either the normal input path or the
+     * window-move gesture consumes them. */
+    if (event->type == MOUSE_MOVED_RELATIVE && hwnd == NtUserGetDesktopWindow() &&
+        macdrv_is_virtual_desktop())
+    {
+        double scale = macdrv_get_virtual_desktop_scale();
+
+        if (scale > 0.001 && scale != 1.0)
+        {
+            x = x / scale;
+            y = y / scale;
+        }
+    }
+
     if (move_target && event->mouse_moved.drag)
     {
-        int x = move_rect.left + event->mouse_moved.x - move_start.x;
-        int y = move_rect.top + event->mouse_moved.y - move_start.y;
-        NtUserSetWindowPos(move_target, 0, x, y, 0, 0,
+        int mx = move_rect.left + x - move_start.x;
+        int my = move_rect.top + y - move_start.y;
+        NtUserSetWindowPos(move_target, 0, mx, my, 0, 0,
                            SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
         return;
     }
@@ -1055,7 +1078,7 @@ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
     if (event->type == MOUSE_MOVED_ABSOLUTE)
         flags |= MOUSEEVENTF_ABSOLUTE;
 
-    send_mouse_input(hwnd, event->window, flags, event->mouse_moved.x, event->mouse_moved.y,
+    send_mouse_input(hwnd, event->window, flags, x, y,
                      0, event->mouse_moved.drag, event->mouse_moved.time_ms);
 }
 

@@ -27,8 +27,10 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #import "cocoa_window.h"
+#include "vd_layer_host.h"
 #include "vd_layer_producer.h"
 
 
@@ -555,6 +557,19 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
         if (window.closing)
             return;
+
+        /* The virtual desktop background is painted into the desktop window's
+         * own surface, but it must be scaled together with the hosted child
+         * layers.  Hand it to the layer host, which renders it in the scaled
+         * content container, and do not let the content view's layer display
+         * an unscaled copy. */
+        if (window.virtualDesktop)
+        {
+            if (colorImage)
+                macdrv_host_layer_set_background(window, colorImage);
+            [window windowDidDrawContent];
+            return;
+        }
 
         imageRect = layer.bounds;
         imageRect.origin.x *= layer.contentsScale;
@@ -1256,6 +1271,14 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
         resizable = wf->resizable;
         [self adjustFeaturesForState];
+        if (virtualDesktop)
+        {
+            /* -setStyleMask: may recreate/reset the standard buttons. */
+            [self setCollectionBehavior:(([self collectionBehavior] | NSWindowCollectionBehaviorFullScreenNone)
+                                        & ~(NSWindowCollectionBehaviorFullScreenPrimary |
+                                            NSWindowCollectionBehaviorFullScreenAuxiliary))];
+            [self configureVirtualDesktopZoomButton];
+        }
         [self setHasShadow:wf->shadow];
     }
 
@@ -3027,6 +3050,8 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (void) windowDidEndLiveResize:(NSNotification *)notification
     {
+        if (virtualDesktop) return;
+
         if (!maximized)
         {
             macdrv_event* event = macdrv_create_event(WINDOW_RESIZE_ENDED, self);
@@ -3124,6 +3149,9 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
                             resizing:[self inLiveResize]
                         skipSizeMove:skipSizeMove];
 
+        if (virtualDesktop)
+            macdrv_host_layer_content_resized(self);
+
         [[[self contentView] inputContext] invalidateCharacterCoordinates];
         [self updateFullscreen];
     }
@@ -3131,6 +3159,110 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     - (void)windowDidResize:(NSNotification *)notification
     {
         [self windowDidResize:notification skipSizeMove:FALSE];
+    }
+
+    /* The green button of a resizable AppKit window normally enters a
+     * separate full-screen space.  The virtual desktop instead zooms to the
+     * largest rectangle with the guest aspect ratio that fits the screen. */
+    - (void) configureVirtualDesktopZoomButton
+    {
+        NSButton* button = [self standardWindowButton:NSWindowZoomButton];
+
+        if (button)
+        {
+            [button setTarget:self];
+            [button setAction:@selector(virtualDesktopZoomButton:)];
+        }
+    }
+
+    - (void) virtualDesktopZoomButton:(id)sender
+    {
+        [self virtualDesktopToggleZoom];
+    }
+
+    - (void) setVirtualDesktopSize:(NSSize)size
+    {
+        virtualDesktopSize = size;
+        virtualDesktopZoomedFrame = NSZeroRect;
+
+        /* Do not let AppKit turn the green button into full screen. */
+        [self setCollectionBehavior:(([self collectionBehavior] | NSWindowCollectionBehaviorFullScreenNone)
+                                    & ~(NSWindowCollectionBehaviorFullScreenPrimary |
+                                        NSWindowCollectionBehaviorFullScreenAuxiliary))];
+        [self configureVirtualDesktopZoomButton];
+    }
+
+    /* Constrain a content size to the guest aspect ratio. */
+    - (NSSize) virtualDesktopContentSizeForSize:(NSSize)size
+    {
+        NSSize aspect = virtualDesktopSize;
+        CGFloat scale;
+
+        if (aspect.width < 1 || aspect.height < 1)
+            return size;
+
+        scale = MIN(size.width / aspect.width, size.height / aspect.height);
+        if (scale <= 0)
+            return size;
+
+        return NSMakeSize(aspect.width * scale, aspect.height * scale);
+    }
+
+    /* The zoomed state is identified by the frame, not by a separate flag:
+     * -setFrame:animate: internally starts a live resize which would clear a
+     * flag, while a user resize of a zoomed window simply changes the frame
+     * (and therefore ends the zoomed state). */
+    - (BOOL) virtualDesktopIsZoomed
+    {
+        NSRect frame = self.frame;
+
+        if (NSIsEmptyRect(virtualDesktopZoomedFrame)) return NO;
+        /* The window server may clamp the zoomed frame's origin (for example
+         * to keep the title bar under the menu bar), so only the size is a
+         * reliable marker.  A user resize changes it. */
+        return fabs(frame.size.width - virtualDesktopZoomedFrame.size.width) < 2.0 &&
+               fabs(frame.size.height - virtualDesktopZoomedFrame.size.height) < 2.0;
+    }
+
+    - (void) virtualDesktopToggleZoom
+    {
+        NSRect target;
+
+        if (virtualDesktopSize.width < 1 || virtualDesktopSize.height < 1)
+            return;
+
+        if ([self virtualDesktopIsZoomed])
+        {
+            target = virtualDesktopRestoreFrame;
+            virtualDesktopZoomedFrame = NSZeroRect;
+        }
+        else
+        {
+            NSScreen* screen = self.screen ?: [NSScreen mainScreen];
+            NSRect visible = [screen visibleFrame];
+            NSRect maxContent;
+            CGFloat scale;
+            NSSize content;
+            NSRect contentRect;
+
+            /* Fit inside the content area of the screen's visible frame so
+             * the title bar stays on screen.  The remaining screen area on
+             * the sides or above/below the window is left uncovered. */
+            maxContent = [self contentRectForFrameRect:NSMakeRect(0, 0, visible.size.width,
+                                                                  visible.size.height)];
+            scale = MIN(maxContent.size.width / virtualDesktopSize.width,
+                        maxContent.size.height / virtualDesktopSize.height);
+            content = NSMakeSize(virtualDesktopSize.width * scale,
+                                 virtualDesktopSize.height * scale);
+            contentRect = NSMakeRect(NSMinX(visible) + (visible.size.width - content.width) / 2,
+                                     NSMinY(visible) + (visible.size.height - content.height) / 2,
+                                     content.width, content.height);
+            target = [self frameRectForContentRect:contentRect];
+            virtualDesktopRestoreFrame = self.frame;
+            virtualDesktopZoomedFrame = target;
+        }
+
+        [self setFrame:target display:YES animate:YES];
     }
 
     - (BOOL)windowShouldClose:(id)sender
@@ -3143,6 +3275,14 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (BOOL) windowShouldZoom:(NSWindow*)window toFrame:(NSRect)newFrame
     {
+        if (virtualDesktop)
+        {
+            /* -windowShouldZoom: is reached for the Option-click on the
+             * green button (and by -zoom:).  Do our own equal-aspect zoom
+             * and tell AppKit not to apply its standard frame. */
+            [self virtualDesktopToggleZoom];
+            return NO;
+        }
         if (maximized)
         {
             macdrv_event* event = macdrv_create_event(WINDOW_RESTORE_REQUESTED, self);
@@ -3200,6 +3340,19 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (NSSize) windowWillResize:(NSWindow*)sender toSize:(NSSize)frameSize
     {
+        if (virtualDesktop)
+        {
+            NSRect content = [self contentRectForFrameRect:NSMakeRect(0, 0, frameSize.width,
+                                                                       frameSize.height)];
+            NSSize constrained = [self virtualDesktopContentSizeForSize:content.size];
+            NSRect frame = [self frameRectForContentRect:NSMakeRect(0, 0, constrained.width,
+                                                                    constrained.height)];
+
+            /* Do not query the guest here: its desktop resolution is fixed
+             * and only the content scale changes. */
+            return frame.size;
+        }
+
         if ([self inLiveResize])
         {
             if (maximized)
@@ -3240,6 +3393,18 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     - (void) windowWillStartLiveResize:(NSNotification *)notification
     {
         [self endWindowDragging];
+
+        if (virtualDesktop)
+        {
+            /* Resizing a zoomed desktop returns to the free size; there is no
+             * guest resize query to run.  Do not clear virtualDesktopZoomedFrame
+             * here: -setFrame:animate: also starts a live resize, and the frame
+             * comparison in -virtualDesktopIsZoomed handles a real user
+             * resize. */
+            frameAtResizeStart = [self frame];
+            resizingFromLeft = resizingFromTop = FALSE;
+            return;
+        }
 
         if (maximized)
         {
@@ -4356,4 +4521,24 @@ void macdrv_set_cocoa_window_virtual_desktop(macdrv_window w)
 
     if ([window isKindOfClass:[WineWindow class]])
         window.virtualDesktop = YES;
+}
+
+
+/***********************************************************************
+ *              macdrv_set_cocoa_window_virtual_desktop_size
+ *
+ * The virtual desktop has a fixed guest resolution while its Cocoa window
+ * can be resized.  Remember the resolution's aspect ratio and let the green
+ * button zoom instead of entering a separate full-screen space.
+ */
+void macdrv_set_cocoa_window_virtual_desktop_size(macdrv_window w, CGSize size)
+{
+    WineWindow* window = (WineWindow*)w;
+
+    if (size.width < 1.0 || size.height < 1.0) return;
+
+    OnMainThreadAsync(^{
+        if ([window isKindOfClass:[WineWindow class]])
+            [window setVirtualDesktopSize:NSSizeFromCGSize(size)];
+    });
 }

@@ -57,6 +57,26 @@ void macdrv_host_layer_refresh(uint32_t context_id);
  * the host falls back to the largest visible layer-backed NSWindow. */
 void macdrv_host_layer_set_window(void *window);
 
+/* Size of the virtual desktop in Win32 device pixels (the resolution the
+ * guest sees).  The layer host uses it to derive the uniform scale factor
+ * that maps the fixed-size desktop onto the (user-resizable) content view. */
+void macdrv_host_layer_set_desktop_size(CGSize size);
+
+/* Give the desktop window's own surface (the desktop background painted by
+ * explorer) to the layer host so it is rendered inside the scaled content
+ * container instead of the content view's layer.  The image is retained. */
+void macdrv_host_layer_set_background(void *window, CGImageRef image);
+
+/* Notify the host that the content view size of the bound desktop window
+ * changed (live resize, zoom) so the content can be re-scaled immediately. */
+void macdrv_host_layer_content_resized(void *window);
+
+/* Convert a point in the desktop window's content view coordinates (points,
+ * top-left origin) to virtual desktop Win32 coordinates, undoing the content
+ * scale and the letterbox offset.  Returns FALSE if @window is not the bound
+ * desktop window or its geometry is not known yet. */
+BOOL macdrv_virtual_desktop_view_to_win(void *window, CGPoint *point);
+
 #ifdef __cplusplus
 }
 #endif

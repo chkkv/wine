@@ -28,6 +28,7 @@
 #endif
 
 #include <CoreGraphics/CoreGraphics.h>
+#include <QuartzCore/CATransform3D.h>
 #include <dispatch/dispatch.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -58,6 +59,9 @@ static unsigned int host_layer_seq;
 static id desktop_window;    /* NSWindow */
 static id desktop_view;      /* desktop_window.contentView */
 static id desktop_layer;     /* desktop_view.layer */
+static id desktop_content;   /* scaled container layer inside desktop_layer */
+static CGSize desktop_size;  /* virtual desktop size, Win32 device pixels */
+static CGImageRef desktop_background; /* desktop window surface, owned */
 static BOOL layout_dirty = YES;
 static BOOL auto_bind = YES; /* discover a window when none was bound */
 
@@ -119,6 +123,24 @@ static void vd_msg_set_double(id obj, const char *name, double value)
 {
     if (!obj) return;
     ((void (*)(id, SEL, double))objc_msgSend)(obj, vd_sel(name), value);
+}
+
+static void vd_msg_set_point(id obj, const char *name, CGPoint value)
+{
+    if (!obj) return;
+    ((void (*)(id, SEL, CGPoint))objc_msgSend)(obj, vd_sel(name), value);
+}
+
+static void vd_msg_set_id(id obj, const char *name, id value)
+{
+    if (!obj) return;
+    ((void (*)(id, SEL, id))objc_msgSend)(obj, vd_sel(name), value);
+}
+
+static void vd_msg_set_transform(id obj, const char *name, CATransform3D value)
+{
+    if (!obj) return;
+    ((void (*)(id, SEL, CATransform3D))objc_msgSend)(obj, vd_sel(name), value);
 }
 
 static double vd_msg_double(id obj, const char *name)
@@ -282,22 +304,121 @@ static double vd_layer_scale(void)
     return scale > 0.01 ? scale : 1.0;
 }
 
-static CGRect vd_layer_frame(CGRect rect)
+/* Geometry of the scaled desktop content inside the content view.
+ *
+ * The container layer is sized to the *unscaled* virtual desktop (in points)
+ * and a uniform transform blows it up to the content view, centered.  The
+ * same geometry is used by the input code to invert the transformation.
+ * Returns FALSE while the window/desktop size is not known yet. */
+static BOOL vd_content_geometry(CGRect *content, CGSize *base, double *scale,
+                                CGPoint *offset)
 {
     CGRect bounds;
+    double sx, sy, s;
+
+    if (!desktop_view || !desktop_layer) return FALSE;
+    if (desktop_size.width < 1.0 || desktop_size.height < 1.0) return FALSE;
+
+    bounds = vd_msg_rect(desktop_view, "bounds");
+    if (bounds.size.width < 1.0 || bounds.size.height < 1.0) return FALSE;
+
+    base->width = desktop_size.width / vd_layer_scale();
+    base->height = desktop_size.height / vd_layer_scale();
+    if (base->width < 1.0 || base->height < 1.0) return FALSE;
+
+    sx = bounds.size.width / base->width;
+    sy = bounds.size.height / base->height;
+    s = sx < sy ? sx : sy;
+    if (s < 0.001) s = 0.001;
+
+    if (content) *content = bounds;
+    if (scale) *scale = s;
+    if (offset)
+    {
+        offset->x = (bounds.size.width - base->width * s) / 2.0;
+        offset->y = (bounds.size.height - base->height * s) / 2.0;
+    }
+    return TRUE;
+}
+
+/* Position of a host layer inside the scaled container.  The desktop
+ * rectangles use a top-left origin; the container's sublayer coordinate
+ * system is bottom-left, so the vertical axis is flipped here. */
+static CGRect vd_layer_frame(CGRect rect)
+{
     double scale = vd_layer_scale();
-    CGRect frame = CGRectMake(rect.origin.x / scale, rect.origin.y / scale,
-                              rect.size.width / scale, rect.size.height / scale);
+    double height = desktop_size.height / scale;
 
-    if (!desktop_layer) return frame;
-    if (vd_msg_bool(desktop_view, "isFlipped")) return frame;
+    return CGRectMake(rect.origin.x / scale,
+                      height - rect.origin.y / scale - rect.size.height / scale,
+                      rect.size.width / scale, rect.size.height / scale);
+}
 
-    /* The desktop content view is flipped in winemac, but do not rely on
-     * that: convert the Win32 top-left rectangle to the layer's bottom-left
-     * coordinate system when the backing layer is not flipped. */
-    bounds = vd_msg_rect(desktop_layer, "bounds");
-    frame.origin.y = bounds.origin.y + bounds.size.height - frame.origin.y - frame.size.height;
-    return frame;
+static id vd_create_content_layer(void)
+{
+    id layer_class = vd_class("CALayer");
+    id layer;
+
+    if (!layer_class) return NULL;
+
+    layer = vd_msg_id(layer_class, "layer");
+    if (!layer) return NULL;
+
+    vd_retain(layer);
+    vd_msg_set_bool(layer, "setMasksToBounds:", YES);
+    /* The container carries the desktop background as its contents and the
+     * hosted child windows as sublayers.  Their guest rectangles are
+     * top-left based and are converted by vd_layer_frame(). */
+    vd_msg_set_bool(layer, "setGeometryFlipped:", YES);
+    vd_msg_set_point(layer, "setAnchorPoint:", CGPointMake(0.5, 0.5));
+    return layer;
+}
+
+/* Keep the container attached to the current content view layer. */
+static void vd_attach_content_layer(void)
+{
+    id superlayer;
+
+    if (!desktop_layer || !desktop_content) return;
+
+    superlayer = vd_msg_id(desktop_content, "superlayer");
+    if (superlayer != desktop_layer)
+    {
+        vd_msg_void(desktop_content, "removeFromSuperlayer");
+        vd_msg_add_sublayer(desktop_layer, desktop_content);
+    }
+}
+
+/* Recompute the uniform scale factor and the centered position of the
+ * container layer.  Called whenever the content view or the desktop size
+ * changes. */
+static void vd_update_content_geometry(void)
+{
+    CGRect content;
+    CGSize base;
+    double scale;
+    CGPoint offset;
+
+    if (!desktop_content) return;
+    if (!vd_content_geometry(&content, &base, &scale, &offset)) return;
+
+    vd_msg_set_rect(desktop_content, "setBounds:", CGRectMake(0.0, 0.0, base.width, base.height));
+    vd_msg_set_double(desktop_content, "setContentsScale:", vd_layer_scale());
+    /* The content view is flipped in winemac, but position is the center of
+     * the layer, which is the same point in either coordinate system. */
+    vd_msg_set_point(desktop_content, "setPosition:",
+                     CGPointMake(CGRectGetMidX(content), CGRectGetMidY(content)));
+    vd_msg_set_transform(desktop_content, "setTransform:",
+                         CATransform3DMakeScale(scale, scale, 1.0));
+
+    if (getenv("VD_LAYER_DEBUG"))
+    {
+        fprintf(stderr, "vd_layer_host: desktop %gx%g device px, base %gx%g points, "
+                "content %gx%g points, scale %g, offset %g,%g\n",
+                desktop_size.width, desktop_size.height, base.width, base.height,
+                content.size.width, content.size.height, scale, offset.x, offset.y);
+        fflush(stderr);
+    }
 }
 
 static void vd_apply_layer(struct vd_host_layer *entry)
@@ -352,7 +473,7 @@ static void vd_reorder_layers(void)
 {
     unsigned int i;
 
-    if (!desktop_layer || !host_layer_count) return;
+    if (!desktop_layer || !desktop_content || !host_layer_count) return;
 
     qsort(host_layers, host_layer_count, sizeof(*host_layers), vd_compare_layers);
 
@@ -367,7 +488,7 @@ static void vd_reorder_layers(void)
             host_layers[i].layer = vd_create_layer(host_layers[i].context_id);
         if (!host_layers[i].layer) continue;
 
-        vd_msg_add_sublayer(desktop_layer, host_layers[i].layer);
+        vd_msg_add_sublayer(desktop_content, host_layers[i].layer);
         host_layers[i].attached = YES;
     }
 }
@@ -376,9 +497,12 @@ static void vd_apply_all(void)
 {
     unsigned int i;
 
-    if (!desktop_layer) return;
+    if (!desktop_layer || !desktop_content) return;
 
+    vd_attach_content_layer();
     vd_msg_set_bool(desktop_layer, "setMasksToBounds:", YES);
+    vd_update_content_geometry();
+
     for (i = 0; i < host_layer_count; i++)
         vd_apply_layer(&host_layers[i]);
 }
@@ -390,10 +514,17 @@ static void vd_bind_window(id window)
     if (window) vd_retain(window);
 
     vd_detach_all();
+    vd_release(desktop_content);
+    desktop_content = NULL;
     vd_release(desktop_layer);
     desktop_layer = NULL;
     vd_release(desktop_view);
     desktop_view = NULL;
+    if (window != desktop_window)
+    {
+        if (desktop_background) CGImageRelease(desktop_background);
+        desktop_background = NULL;
+    }
     vd_release(desktop_window);
     desktop_window = NULL;
 
@@ -425,6 +556,22 @@ static void vd_bind_window(id window)
     vd_retain(layer);
     desktop_layer = layer;
     vd_msg_set_bool(desktop_layer, "setMasksToBounds:", YES);
+
+    desktop_content = vd_create_content_layer();
+    if (desktop_content)
+    {
+        CGRect content;
+        CGSize base;
+        double scale;
+        CGPoint offset;
+
+        /* Give the container its initial geometry before adding it, so the
+         * very first frame is not shown unscaled. */
+        if (vd_content_geometry(&content, &base, &scale, &offset))
+            vd_msg_set_rect(desktop_content, "setBounds:", CGRectMake(0.0, 0.0, base.width, base.height));
+        vd_msg_add_sublayer(desktop_layer, desktop_content);
+        vd_msg_set_id(desktop_content, "setContents:", (id)desktop_background);
+    }
     layout_dirty = YES;
 }
 
@@ -482,10 +629,21 @@ static void vd_refresh_binding(void)
     if (layer != desktop_layer)
     {
         vd_detach_all();
+        vd_release(desktop_content);
+        desktop_content = NULL;
         vd_release(desktop_layer);
         desktop_layer = vd_retain(layer);
         if (desktop_layer)
             vd_msg_set_bool(desktop_layer, "setMasksToBounds:", YES);
+        if (desktop_layer)
+        {
+            desktop_content = vd_create_content_layer();
+            if (desktop_content)
+            {
+                vd_msg_add_sublayer(desktop_layer, desktop_content);
+                vd_msg_set_id(desktop_content, "setContents:", (id)desktop_background);
+            }
+        }
         layout_dirty = YES;
     }
 }
@@ -593,6 +751,8 @@ struct vd_request
     unsigned int z;
     int visible;
     void *window;
+    CGSize size;
+    CGImageRef image;
     void (*handler)(struct vd_request *request);
 };
 
@@ -648,6 +808,36 @@ static void vd_handle_set_window(struct vd_request *request)
     auto_bind = request->window != NULL;
     vd_bind_window(request->window);
     layout_dirty = YES;
+}
+
+static void vd_handle_set_desktop_size(struct vd_request *request)
+{
+    if (request->size.width == desktop_size.width &&
+        request->size.height == desktop_size.height)
+        return;
+
+    desktop_size = request->size;
+    layout_dirty = YES;
+}
+
+static void vd_handle_set_background(struct vd_request *request)
+{
+    if (request->window != desktop_window) return;
+    if (request->image == desktop_background) return;
+
+    if (request->image) CGImageRetain(request->image);
+    if (desktop_background) CGImageRelease(desktop_background);
+    desktop_background = request->image;
+
+    if (desktop_content)
+        vd_msg_set_id(desktop_content, "setContents:", (id)desktop_background);
+}
+
+static void vd_handle_content_resized(struct vd_request *request)
+{
+    /* vd_run_request() re-syncs after the handler; the geometry is derived
+     * from the current content view bounds. */
+    (void)request;
 }
 
 void macdrv_host_layer_add(uint32_t context_id, CGRect rect, unsigned int z)
@@ -720,4 +910,67 @@ void macdrv_host_layer_set_window(void *window)
     request.window = window;
     request.handler = vd_handle_set_window;
     vd_submit(&request);
+}
+
+void macdrv_host_layer_set_desktop_size(CGSize size)
+{
+    struct vd_request request;
+
+    memset(&request, 0, sizeof(request));
+    request.size = size;
+    request.handler = vd_handle_set_desktop_size;
+    vd_submit(&request);
+}
+
+void macdrv_host_layer_set_background(void *window, CGImageRef image)
+{
+    struct vd_request request;
+
+    memset(&request, 0, sizeof(request));
+    request.window = window;
+    request.image = image;
+    request.handler = vd_handle_set_background;
+    vd_submit(&request);
+}
+
+void macdrv_host_layer_content_resized(void *window)
+{
+    struct vd_request request;
+
+    if (!window || window != desktop_window) return;
+
+    memset(&request, 0, sizeof(request));
+    request.window = window;
+    request.handler = vd_handle_content_resized;
+    vd_submit(&request);
+}
+
+BOOL macdrv_virtual_desktop_view_to_win(void *window, CGPoint *point)
+{
+    CGRect content;
+    CGSize base;
+    double scale;
+    CGPoint offset;
+    double rs = vd_layer_scale();
+    CGPoint view = *point;
+
+    /* Called from Cocoa's main thread while handling an input event. */
+    if (!pthread_main_np()) return FALSE;
+    if (!window || window != desktop_window) return FALSE;
+    if (!vd_content_geometry(&content, &base, &scale, &offset)) return FALSE;
+    if (scale < 0.001 || rs < 0.01) return FALSE;
+
+    point->x = (point->x - offset.x) / scale * rs;
+    point->y = (point->y - offset.y) / scale * rs;
+
+    if (getenv("VD_LAYER_DEBUG"))
+    {
+        fprintf(stderr, "vd_layer_host: view_to_win view %g,%g content %gx%g base %gx%g "
+                "scale %g offset %g,%g contentsScale %g -> %g,%g\n",
+                view.x, view.y, content.size.width, content.size.height,
+                base.width, base.height, scale, offset.x, offset.y, rs,
+                point->x, point->y);
+        fflush(stderr);
+    }
+    return TRUE;
 }

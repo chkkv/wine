@@ -23,6 +23,7 @@
 #import "cocoa_event.h"
 #import "cocoa_window.h"
 #include "macdrv_cocoa.h"
+#include "vd_layer_host.h"
 
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -861,13 +862,19 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
            layers.  Its Cocoa frame is placed on one of the Mac screens while
            its Win32 rectangle stays at the desktop origin, so global screen
            coordinates must be translated to the desktop's client space before
-           they can be used for Win32 hit-testing. */
+           they can be used for Win32 hit-testing.  The content may be scaled
+           to fit a user-resized window, so invert that scale as well. */
         if (window.virtualDesktop)
         {
             NSPoint screenPoint = NSMakePoint(point.x, [self primaryScreenHeight] - point.y);
             NSPoint windowPoint = [window convertPointFromScreen:screenPoint];
             NSPoint viewPoint = [[window contentView] convertPoint:windowPoint fromView:nil];
-            point = NSPointToCGPoint(viewPoint);
+            CGPoint desktopPoint = NSPointToCGPoint(viewPoint);
+
+            if (macdrv_virtual_desktop_view_to_win(window, &desktopPoint))
+                return desktopPoint;
+
+            point = desktopPoint;
         }
         return cgpoint_win_from_mac(point);
     }

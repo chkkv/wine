@@ -68,6 +68,18 @@ static uint32_t *hosted_layer_contexts;         /* CAContext ids currently hoste
 static unsigned int *hosted_layer_refreshes;    /* producer layer-tree generation per context */
 static unsigned int hosted_layer_count;
 
+/* The virtual desktop window has its Win32 origin at (0,0), independent of
+ * where the Cocoa window lives, and a fixed guest resolution.  Its Cocoa
+ * frame is therefore not derived from its Win32 rectangle: it is remembered
+ * here so that user moves and resizes (and the equal-aspect zoom) survive
+ * the many sync_window_position() calls the driver makes.  frame holds a
+ * content rectangle in Wine window coordinates, the same convention as
+ * macdrv_set_cocoa_window_frame(). */
+static CGRect virtual_desktop_frame;
+static BOOL virtual_desktop_frame_valid;
+static SIZE virtual_desktop_base_size;          /* guest resolution the frame was based on */
+static double virtual_desktop_scale = 1.0;      /* frame content width / guest width */
+
 
 /* Re-apply the hosted layers after their container window changed visibility
  * or stacking.  Only the virtual desktop window is of interest here. */
@@ -560,6 +572,70 @@ static CGRect get_virtual_desktop_frame(const RECT *visible)
     }
 
     return frame;
+}
+
+
+/***********************************************************************
+ *              update_virtual_desktop_geometry
+ *
+ * Remember the guest resolution the remembered frame corresponds to and
+ * derive the content scale factor used by the layer host and the input
+ * code.  A change of guest resolution (a desktop resize) discards the
+ * remembered frame so the window is re-centered at the new size.
+ */
+static void update_virtual_desktop_geometry(struct macdrv_win_data *data,
+                                            const struct window_rects *rects)
+{
+    SIZE size = { rects->visible.right - rects->visible.left,
+                  rects->visible.bottom - rects->visible.top };
+
+    if (size.cx < 1 || size.cy < 1) return;
+
+    if (size.cx != virtual_desktop_base_size.cx || size.cy != virtual_desktop_base_size.cy)
+    {
+        virtual_desktop_base_size = size;
+        virtual_desktop_frame = get_virtual_desktop_frame(&rects->visible);
+        virtual_desktop_frame_valid = TRUE;
+        /* Keep the Cocoa side in sync so an interactive resize or the green
+         * button uses the new aspect ratio. */
+        if (data->cocoa_window)
+            macdrv_set_cocoa_window_virtual_desktop_size(data->cocoa_window,
+                                                         CGSizeMake(size.cx, size.cy));
+    }
+
+    if (virtual_desktop_frame_valid && virtual_desktop_frame.size.width > 0.0)
+        virtual_desktop_scale = virtual_desktop_frame.size.width / size.cx;
+    else
+        virtual_desktop_scale = 1.0;
+    if (virtual_desktop_scale < 0.001) virtual_desktop_scale = 0.001;
+
+    macdrv_host_layer_set_desktop_size(CGSizeMake(size.cx, size.cy));
+}
+
+
+/***********************************************************************
+ *              virtual_desktop_set_frame
+ *
+ * Record a user-provided (moved/resized/zoomed) frame.  The frame is a
+ * content rectangle in Wine window coordinates, as delivered by the
+ * WINDOW_FRAME_CHANGED event.
+ */
+static void virtual_desktop_set_frame(const CGRect *frame)
+{
+    if (CGRectIsEmpty(*frame)) return;
+    if (frame->size.width < 1.0 || frame->size.height < 1.0) return;
+
+    virtual_desktop_frame = *frame;
+    virtual_desktop_frame_valid = TRUE;
+    if (virtual_desktop_base_size.cx > 0)
+        virtual_desktop_scale = frame->size.width / virtual_desktop_base_size.cx;
+    if (virtual_desktop_scale < 0.001) virtual_desktop_scale = 0.001;
+}
+
+
+double macdrv_get_virtual_desktop_scale(void)
+{
+    return virtual_desktop_scale;
 }
 
 
@@ -1296,9 +1372,18 @@ static void sync_window_position(struct macdrv_win_data *data, UINT swp_flags, c
         if (data->minimized) return;
 
         /* The virtual desktop window has its Win32 origin at (0,0) but lives
-         * on the secondary screen; do not move it back to the primary one. */
+         * on the Mac screen the user put it on.  Its Cocoa frame is
+         * user-controlled (moved, resized, zoomed) and must not be reset to
+         * the guest rectangle, or the resize would be undone. */
         if (virtual_desktop_hwnd && data->hwnd == virtual_desktop_hwnd)
-            frame = get_virtual_desktop_frame(&data->rects.visible);
+        {
+            if (!virtual_desktop_frame_valid)
+            {
+                virtual_desktop_frame = get_virtual_desktop_frame(&data->rects.visible);
+                virtual_desktop_frame_valid = TRUE;
+            }
+            frame = virtual_desktop_frame;
+        }
 
         constrain_window_frame(&frame.origin, &frame.size);
         if (frame.size.width < 1 || frame.size.height < 1)
@@ -1783,10 +1868,13 @@ static void create_virtual_desktop_window(HWND hwnd, const struct window_rects *
             macdrv_set_cocoa_window_virtual_desktop(data->cocoa_window);
             {
                 struct macdrv_window_features wf = {.title_bar = 1, .close_button = 1,
-                                                    .minimize_button = 1, .resizable = 1,
-                                                    .shadow = 1};
+                                                    .minimize_button = 1, .maximize_button = 1,
+                                                    .resizable = 1, .shadow = 1};
                 macdrv_set_cocoa_window_features(data->cocoa_window, &wf);
             }
+            virtual_desktop_frame = frame;
+            virtual_desktop_frame_valid = TRUE;
+            update_virtual_desktop_geometry(data, rects);
             macdrv_set_cocoa_window_frame(data->cocoa_window, &frame);
             macdrv_order_cocoa_window(data->cocoa_window, NULL, NULL, TRUE);
             desktop_layer_hwnd = hwnd;
@@ -1796,6 +1884,7 @@ static void create_virtual_desktop_window(HWND hwnd, const struct window_rects *
     else
     {
         data->rects = *rects;
+        update_virtual_desktop_geometry(data, rects);
         sync_window_position(data, FALSE, FALSE);
         if (data->cocoa_window && desktop_layer_hwnd != hwnd)
         {
@@ -2092,6 +2181,11 @@ UINT macdrv_ShowWindow(HWND hwnd, INT cmd, RECT *rect, UINT swp)
           hwnd, data ? data->cocoa_window : NULL, cmd, wine_dbgstr_rect(rect), swp);
 
     if (!data || !data->cocoa_window) goto done;
+
+    /* The virtual desktop window's Cocoa frame has nothing to do with its
+     * Win32 rectangle; never resize the guest desktop from it. */
+    if (virtual_desktop_hwnd && hwnd == virtual_desktop_hwnd) goto done;
+
     if (NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_MINIMIZE)
     {
         if (rect->left != -32000 || rect->top != -32000)
@@ -2608,8 +2702,26 @@ void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event)
     if (virtual_desktop_hwnd && hwnd == virtual_desktop_hwnd)
     {
         /* The desktop window is deliberately placed on another screen than
-         * the one its Win32 coordinates point at; ignore its frame events so
-         * that it is not moved back. */
+         * the one its Win32 coordinates point at.  Its guest resolution is
+         * fixed; a user move/resize/zoom only changes the Cocoa frame and
+         * the content scale, never the Win32 window. */
+        struct macdrv_win_data *data;
+
+        /* A frame event generated by our own macdrv_set_cocoa_window_frame()
+         * (skip_size_move_loop) echoes a frame we already know about; do not
+         * let an AppKit-adjusted echo overwrite the remembered user frame. */
+        if (event->window_frame_changed.skip_size_move_loop)
+        {
+            macdrv_host_layer_update_all();
+            return;
+        }
+
+        if ((data = get_win_data(hwnd)))
+        {
+            virtual_desktop_set_frame(&event->window_frame_changed.frame);
+            release_win_data(data);
+        }
+        macdrv_host_layer_update_all();
         return;
     }
     if (!(data = get_win_data(hwnd))) return;
