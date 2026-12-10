@@ -1776,6 +1776,12 @@ static void create_virtual_desktop_window(HWND hwnd, const struct window_rects *
         {
             CGRect frame = get_virtual_desktop_frame(&rects->visible);
             macdrv_set_cocoa_window_virtual_desktop(data->cocoa_window);
+            {
+                struct macdrv_window_features wf = {.title_bar = 1, .close_button = 1,
+                                                    .minimize_button = 1, .resizable = 1,
+                                                    .shadow = 1};
+                macdrv_set_cocoa_window_features(data->cocoa_window, &wf);
+            }
             macdrv_set_cocoa_window_frame(data->cocoa_window, &frame);
             macdrv_order_cocoa_window(data->cocoa_window, NULL, NULL, TRUE);
             desktop_layer_hwnd = hwnd;
