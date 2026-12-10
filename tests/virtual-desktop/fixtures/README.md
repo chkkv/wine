@@ -60,3 +60,67 @@ Output lines start with `PROBE ` and are parsed by `run.sh`.
       -mconsole -municode -Iinclude tests/virtual-desktop/tools/deskprobe.c \
       -luser32 -lmsvcrt -lkernel32
   ```
+
+## winctl.exe
+
+64-bit Windows console helper used by `../mouse.sh`.  It runs in a separate
+Wine process from the fixture and inspects it: window rectangles, the
+`EM_GETSEL` selection and caret, `EM_GETFIRSTVISIBLELINE`, the text length, the
+foreground window, and a `WM_NULL` round trip with a timeout (to detect a busy
+UI thread).  Output lines are key=value and are parsed by `mouse.sh`; a
+non-zero exit or a missing line makes the corresponding mouse check fail.
+
+* Source: `../tools/winctl.c`.
+* SHA-256: `65bb057173dc92fbdf1373c0396a0d37f7decd9e82cf976b526eb1eccd16802d`
+* Build (same `winegcc` invocation as the other console fixtures):
+
+  ```sh
+  $WINEGCC -o tests/virtual-desktop/fixtures/winctl.exe --wine-objdir /path/to/wine-build \
+      --winebuild "$WINEBUILD" -b x86_64-w64-mingw32 -mconsole -Iinclude \
+      tests/virtual-desktop/tools/winctl.c -luser32 -lmsvcrt -lkernel32
+  ```
+
+## vdinput.exe
+
+64-bit Windows test window for `../mouse.sh`: an edit control (with a context
+menu) and a status line in one top-level window.  The script drives real macOS
+mouse events at it and uses `winctl.exe` to observe the caret, selection,
+scroll position and context-menu command.  It is a passive fixture: it starts,
+creates the window, pumps messages and exits when the prefix is killed.
+
+* Source: `../tools/vdinput.c`.
+* SHA-256: `5068736d1c3fa2da0b460433dd7e44004ce0fc9805069b7a7b7b3a82e839d8a1`
+* Build:
+
+  ```sh
+  $WINEGCC -o tests/virtual-desktop/fixtures/vdinput.exe --wine-objdir /path/to/wine-build \
+      --winebuild "$WINEBUILD" -b x86_64-w64-mingw32 -mconsole -Iinclude \
+      tests/virtual-desktop/tools/vdinput.c -luser32 -lmsvcrt -lkernel32
+  ```
+
+## vdfocus.exe
+
+64-bit Windows keyboard/focus fixture used by `../focus.sh`.  Modes:
+
+* `host` – starts two target processes, injects mouse and keyboard input with
+  `SendInput`, then checks foreground/focus/capture and the keyboard messages
+  received by the child windows.  Prints `PASS:`/`FAIL:` lines and a final
+  `RESULT: PASS` or `RESULT: FAIL`.
+* `target <title> <x> <y> [fg]` – runs one target window used by the real
+  CGEvent trace check; `fg` makes it the foreground window.
+* `query <title>` – prints the target's `window=` handle and `keydown=` count
+  for the script.
+
+The fixture is deterministic: it does not depend on the user's keyboard layout
+or on synthesised macOS events for the main checks, and it never caches the
+focus, so a stale focus cannot silently pass.
+
+* Source: `../tools/vdfocus.c`.
+* SHA-256: `b4f272d446474b6e4182b1f05ac219cecbc28e9e7af3d7a6381a3f591ab7d58c`
+* Build:
+
+  ```sh
+  $WINEGCC -o tests/virtual-desktop/fixtures/vdfocus.exe --wine-objdir /path/to/wine-build \
+      --winebuild "$WINEBUILD" -b x86_64-w64-mingw32 -mconsole -Iinclude \
+      tests/virtual-desktop/tools/vdfocus.c -luser32 -lmsvcrt -lkernel32
+  ```

@@ -7,7 +7,17 @@
 #   WINEPREFIX=/tmp/vd-test-prefix \
 #   WINE=/tmp/vd-install/bin/wine \
 #   ./run.sh [I1_desktop_window] [I2_notepad_inside] [I8_normal_mode] [regress_cube32] \
-#            [L1_sc_close] [L2_kill_recreate] [L3_reuse_resize] [L4_cycles]
+#            [L1_sc_close] [L2_kill_recreate] [L3_reuse_resize] [L4_cycles] \
+#            [mouse] [focus]
+#
+# The `mouse` and `focus` cases are entry points for the Phase 3 input suites
+# `mouse.sh` and `focus.sh`: they run that script with the same prefix and
+# Wine binary, keep its output in $ARTIFACTS/<case>/, and report the suite as
+# one run.sh check.  Both scripts keep their own PASS/FAIL accounting and
+# accept the same WINEPREFIX/WINE environment; their DESKTOP_NAME defaults
+# (Default for mouse.sh, vdf for focus.sh) are used unless one is exported.
+# The default run.sh invocation does not include them, so the full functional
+# suite can be run with or without the input suites.
 #
 # The L* cases exercise the virtual desktop object lifecycle with
 # fixtures/deskprobe.exe (source in tools/deskprobe.c): they remove the
@@ -620,6 +630,35 @@ case_L4_cycles()
     fi
     stop_prefix
 }
+
+# --- Phase 3 input suites -------------------------------------------------
+# Thin entry points for mouse.sh / focus.sh.  The scripts are self-contained
+# (they start and stop their own desktop and fixture), so run.sh only forwards
+# the shared environment and folds their result into its own summary.
+run_input_suite()
+{
+    local script=$1 label=$2 log status
+    log="$ARTIFACTS/$label.log"
+    if [ ! -x "$HERE/$script" ]; then
+        bad "$label suite script $script is executable"
+        return
+    fi
+    echo "  running $HERE/$script (suite log: $log)"
+    mkdir -p "$ARTIFACTS/$label"
+    ARTIFACTS="$ARTIFACTS/$label" WINEPREFIX="$PREFIX" WINE="$WINE" \
+        WINESERVER="$WINESERVER" "$HERE/$script" >"$log" 2>&1
+    status=$?
+    if [ "$status" -eq 0 ]; then
+        tail -3 "$log" | sed 's/^/  /'
+        ok "$label acceptance suite passed"
+    else
+        tail -20 "$log" | sed 's/^/  /'
+        bad "$label acceptance suite failed (status $status, see $log)"
+    fi
+}
+
+case_mouse() { run_input_suite mouse.sh mouse; }
+case_focus() { run_input_suite focus.sh focus; }
 
 CASES=${*:-I1_desktop_window I2_notepad_inside I8_normal_mode regress_cube32 L1_sc_close L2_kill_recreate L3_reuse_resize L4_cycles}
 for c in $CASES; do

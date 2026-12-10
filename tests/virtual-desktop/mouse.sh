@@ -175,8 +175,8 @@ sel_start() { winctl sel "$EDIT_HWND" | sed -n 's/^sel=\([0-9]*\),.*/\1/p'; }
 sel_end()   { winctl sel "$EDIT_HWND" | sed -n 's/^sel=[0-9]*,\([0-9]*\).*/\1/p'; }
 first_line() { winctl line "$EDIT_HWND" | sed -n 's/^firstvisible=//p'; }
 text_len() { winctl textlen "$EDIT_HWND" | sed -n 's/^textlen=//p'; }
-win_left() { winctl rect "$NP_HWND" | sed -n 's/^hwnd=[^ ]* winrect=\([-0-9]*\),.*/\1/p'; }
-win_top()  { winctl rect "$NP_HWND" | sed -n 's/^hwnd=[^ ]* winrect=[-0-9]*,\([-0-9]*\).*/\1/p'; }
+win_left() { winctl rect "$NP_HWND" | sed -n 's/^hwnd=[^ ]* winrect=\(-\{0,1\}[0-9]*\),.*/\1/p'; }
+win_top()  { winctl rect "$NP_HWND" | sed -n 's/^hwnd=[^ ]* winrect=[^,]*,\(-\{0,1\}[0-9]*\)-[0-9]*,.*/\1/p'; }
 
 # Wait until the fixture UI thread responds to a cross-process message.  The
 # display mode change which follows the desktop window creation can keep the

@@ -148,6 +148,41 @@ WINEPREFIX=/tmp/vd-test-prefix WINE=/tmp/vd-install/bin/wine ./mouse.sh
 Note that synthetic mouse events require the process running the test (the
 terminal) to have macOS Accessibility permission.
 
+## Keyboard and focus input (`focus.sh`)
+
+`focus.sh` exercises the Phase 3 keyboard routing of a virtual desktop with
+`fixtures/vdfocus.exe` (source `tools/vdfocus.c`), a deterministic Win32
+fixture that starts two target processes, injects input with `SendInput` and
+inspects the server state with `GetGUIThreadInfo`.  It verifies cross-process
+foreground/focus/capture, ordinary keys, modifiers, combinations, hotkeys and
+the Cocoa Edit menu path through `macdrv_send_keyboard_input()`.  The fixture
+does not cache the focus, so a vanished or unrelated focus falls back to the
+desktop window instead of being misrouted.
+
+A final check sends one real macOS key event with `build/keyinput` (built from
+`tools/keyinput.c`) to the desktop process.  The event's original target is
+the desktop window; the test asserts both the fixture counter and the winemac
+`+key` trace line `get_virtual_desktop_key_target ...` /
+`macdrv_send_keyboard_input hwnd ...` for the focused child.
+
+The script uses its own desktop name (`DESKTOP_NAME`, default `vdf`) and size
+(`DESKTOP_SIZE`, default `900x700`), starts and stops its prefix itself, and
+prints `RESULT: PASS (<n> checks)` on success.  It needs no Accessibility
+permission and no real keyboard layout beyond the US mapping used by
+`keyinput`:
+
+```sh
+WINEPREFIX=/tmp/vd-test-prefix WINE=/tmp/vd-install/bin/wine ./focus.sh
+```
+
+Rebuild `fixtures/vdfocus.exe` after changing `tools/vdfocus.c`:
+
+```sh
+$WINEGCC -o tests/virtual-desktop/fixtures/vdfocus.exe --wine-objdir /path/to/wine-build \
+    --winebuild "$WINEBUILD" -b x86_64-w64-mingw32 -mconsole -Iinclude \
+    tests/virtual-desktop/tools/vdfocus.c -luser32 -lmsvcrt -lkernel32
+```
+
 ## Requirements
 
 * A Wine build from this tree (`WINE=/path/to/build/bin/wine`).
@@ -177,6 +212,21 @@ WINEPREFIX=/tmp/vd-test-prefix \
 WINE=/tmp/vd-install/bin/wine \
 ./run.sh
 ```
+
+The Phase 3 input suites are reachable through the same entry point; they are
+not part of the default case list because `mouse.sh` needs Accessibility
+permission and real CGEvent timing:
+
+```sh
+WINEPREFIX=/tmp/vd-test-prefix WINE=/tmp/vd-install/bin/wine ./run.sh mouse
+WINEPREFIX=/tmp/vd-test-prefix WINE=/tmp/vd-install/bin/wine ./run.sh focus
+```
+
+`run.sh mouse` / `run.sh focus` run `mouse.sh` / `focus.sh` with the same
+prefix and Wine binary, write the suite output under `$ARTIFACTS/<case>/`
+(with the suite log at `$ARTIFACTS/<case>.log`) and count the suite as one
+check in `run.sh`'s summary.  Each suite keeps its own PASS/FAIL list and
+`RESULT` line, and can still be run directly as shown below.
 
 `ARTIFACTS` defaults to `/tmp/vd-final-artifacts`; desktop/notepad/probe traces,
 screenshots and the D3D9 smoke logs are written there.  The script cleans up
