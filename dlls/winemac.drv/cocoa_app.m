@@ -855,6 +855,23 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
         return point;
     }
 
+    - (CGPoint) winePointFromScreenPoint:(CGPoint)point inWindow:(WineWindow*)window
+    {
+        /* A virtual desktop window hosts the windows of other processes as
+           layers.  Its Cocoa frame is placed on one of the Mac screens while
+           its Win32 rectangle stays at the desktop origin, so global screen
+           coordinates must be translated to the desktop's client space before
+           they can be used for Win32 hit-testing. */
+        if (window.virtualDesktop)
+        {
+            NSPoint screenPoint = NSMakePoint(point.x, [self primaryScreenHeight] - point.y);
+            NSPoint windowPoint = [window convertPointFromScreen:screenPoint];
+            NSPoint viewPoint = [[window contentView] convertPoint:windowPoint fromView:nil];
+            point = NSPointToCGPoint(viewPoint);
+        }
+        return cgpoint_win_from_mac(point);
+    }
+
     - (void) flipRect:(NSRect*)rect
     {
         // We don't use -primaryScreenHeight here so there's no chance of having
@@ -1755,7 +1772,7 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
             {
                 if (self.clippingCursor)
                     [clipCursorHandler clipCursorLocation:&point];
-                point = cgpoint_win_from_mac(point);
+                point = [self winePointFromScreenPoint:point inWindow:targetWindow];
 
                 event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, targetWindow);
                 event->mouse_moved.x = floor(point.x);
@@ -1900,13 +1917,14 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
             {
                 macdrv_event* event;
 
-                pt = cgpoint_win_from_mac(pt);
+                pt = [self winePointFromScreenPoint:pt inWindow:window];
 
                 event = macdrv_create_event(MOUSE_BUTTON, window);
                 event->mouse_button.button = [theEvent buttonNumber];
                 event->mouse_button.pressed = pressed;
                 event->mouse_button.x = floor(pt.x);
                 event->mouse_button.y = floor(pt.y);
+                event->mouse_button.modifiers = [theEvent modifierFlags];
                 event->mouse_button.time_ms = [self ticksForEventTime:[theEvent timestamp]];
 
                 [window.queue postEvent:event];
@@ -1983,7 +2001,7 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
                 double x, y;
                 BOOL continuous = FALSE;
 
-                pt = cgpoint_win_from_mac(pt);
+                pt = [self winePointFromScreenPoint:pt inWindow:window];
 
                 event = macdrv_create_event(MOUSE_SCROLL, window);
                 event->mouse_scroll.x = floor(pt.x);

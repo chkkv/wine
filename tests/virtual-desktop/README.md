@@ -99,6 +99,55 @@ WINEPREFIX=/tmp/vd-test-prefix WINE=/tmp/vd-install/bin/wine \
   ./run.sh L1_sc_close L2_kill_recreate L3_reuse_resize L4_cycles
 ```
 
+## Mouse input (`mouse.sh`)
+
+`mouse.sh` exercises the Phase 3 mouse routing of a virtual desktop.  It
+starts a virtual desktop and the `fixtures/vdinput.exe` test window (an edit
+control with a context menu and a status line) and drives real macOS mouse
+events with `build/input` (built from `tools/input.c`):
+
+| check | expectation |
+| --- | --- |
+| focus | clicking the empty desktop defocuses the child; clicking the edit makes its process the foreground window |
+| click | the caret moves to the clicked character offset |
+| double click | a word is selected (`EM_GETSEL` start < end) |
+| drag | a press-drag selects a text range |
+| wheel | `EM_GETFIRSTVISIBLELINE` advances |
+| right click | the edit context menu is hosted inside the desktop and its "Select All" item can be clicked |
+| window move | Alt(Option)+drag moves the child window; the layer follows |
+| cursor | the desktop process applies the child's I-beam cursor and restores the arrow over the desktop |
+
+The desktop window is located with `build/winlist`; desktop coordinates are
+converted to global macOS points by adding its origin.  Screenshots of the
+selection, context menu and moved window are written to `$ARTIFACTS`.
+`fixtures/winctl.exe` (source `tools/winctl.c`) inspects the fixture from a
+separate Wine process: it reports window rectangles, `EM_GETSEL`,
+`EM_GETFIRSTVISIBLELINE`, the text length, the foreground window and sends
+`WM_NULL` with a timeout to detect a busy UI thread.
+
+Rebuild the fixtures after changing their sources (64-bit Windows console
+programs):
+
+```sh
+WINEBUILD=/path/to/wine/build/toolchain/wine-tools/tools/winebuild/winebuild
+WINEGCC=/path/to/wine/build/toolchain/wine-tools/tools/winegcc/winegcc
+$WINEGCC -o tests/virtual-desktop/fixtures/winctl.exe --wine-objdir /path/to/wine-build \
+    --winebuild "$WINEBUILD" -b x86_64-w64-mingw32 -mconsole -Iinclude \
+    tests/virtual-desktop/tools/winctl.c -luser32 -lmsvcrt -lkernel32
+$WINEGCC -o tests/virtual-desktop/fixtures/vdinput.exe --wine-objdir /path/to/wine-build \
+    --winebuild "$WINEBUILD" -b x86_64-w64-mingw32 -mconsole -Iinclude \
+    tests/virtual-desktop/tools/vdinput.c -luser32 -lmsvcrt -lkernel32
+```
+
+Run it like the other cases:
+
+```sh
+WINEPREFIX=/tmp/vd-test-prefix WINE=/tmp/vd-install/bin/wine ./mouse.sh
+```
+
+Note that synthetic mouse events require the process running the test (the
+terminal) to have macOS Accessibility permission.
+
 ## Requirements
 
 * A Wine build from this tree (`WINE=/path/to/build/bin/wine`).

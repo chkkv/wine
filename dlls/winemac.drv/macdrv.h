@@ -100,6 +100,7 @@ enum macdrv_window_messages
 {
     WM_MACDRV_SET_WIN_REGION = WM_WINE_FIRST_DRIVER_MSG,
     WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS,
+    WM_MACDRV_CURSOR_CHANGED,
 };
 
 struct macdrv_thread_data
@@ -223,6 +224,11 @@ extern struct macdrv_win_data *get_win_data(HWND hwnd);
 extern void release_win_data(struct macdrv_win_data *data);
 extern void init_win_context(void);
 extern macdrv_window macdrv_get_cocoa_window(HWND hwnd, BOOL require_on_screen);
+extern BOOL macdrv_is_virtual_desktop(void);
+extern BOOL macdrv_is_virtual_desktop_child(HWND hwnd);
+extern void macdrv_set_virtual_desktop_cursor_id(unsigned int id);
+extern unsigned int macdrv_get_virtual_desktop_cursor_id(void);
+extern void macdrv_apply_virtual_desktop_cursor(void);
 extern RGNDATA *get_region_data(HRGN hrgn, HDC hdc_lptodp);
 extern void activate_on_following_focus(void);
 
