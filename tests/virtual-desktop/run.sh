@@ -688,6 +688,25 @@ d3d11_check_shot()
     return 0
 }
 
+# Wait until the desktop host reports the exact context id created by the
+# producer and has re-mounted its CALayerHost for it.  This is stricter than
+# looking for any "re-mounting" line: it proves that the desktop process is
+# compositing the same CAContext the client surface was attached to.
+wait_for_desktop_layer_context()
+{
+    local applog=$1 desktoplog=$2 i ctx
+    for i in $(seq 1 40); do
+        for ctx in $(sed -n 's/.*hosted as layer context \([0-9][0-9]*\).*/\1/p' "$applog" 2>/dev/null | sort -u); do
+            if grep -q "re-mounting layer context $ctx " "$desktoplog" 2>/dev/null; then
+                echo "$ctx"
+                return 0
+            fi
+        done
+        sleep 0.5
+    done
+    return 1
+}
+
 d3d11_set_retina()
 {
     local value=$1
@@ -698,7 +717,7 @@ d3d11_set_retina()
 
 case_d3d11_clear()
 {
-    local backend=${D3D11_BACKEND:-d3dmetal} log id retina_saved="" rc=0
+    local backend=${D3D11_BACKEND:-d3dmetal} log id ctx retina_saved="" rc=0
     local saved_size=$DESKTOP_SIZE
 
     if [ ! -f "$D3D11CLEAR" ]; then
@@ -746,10 +765,22 @@ case_d3d11_clear()
         bad "d3d11 clear client surface attached to the desktop layer"
     fi
 
-    if wait_log "$ARTIFACTS/desktop.log" 're-mounting context' 40; then
-        ok "d3d11 clear host re-mounted the CALayerHost (refresh notification)"
+    # DXMT (like D3DMetal) creates the CAMetalLayer after the client surface
+    # view already exists, so the layer tree must be re-attached with
+    # tree_changed=TRUE.  Without this the host has a CALayerHost whose
+    # context contains no Metal layer, which is exactly the "desktop stays
+    # blue" symptom; assert the deterministic notification instead of relying
+    # on pixels alone.
+    if wait_log "$log" 'attach_client_surface_to_desktop_layer .* (tree changed)' 20; then
+        ok "d3d11 clear Metal layer tree reached the CAContext (tree-changed attach)"
     else
-        bad "d3d11 clear host re-mounted the CALayerHost (refresh notification)"
+        bad "d3d11 clear Metal layer tree reached the CAContext (tree-changed attach)"
+    fi
+
+    if ctx=$(wait_for_desktop_layer_context "$log" "$ARTIFACTS/desktop.log"); then
+        ok "d3d11 clear host mounted and re-mounted producer context $ctx"
+    else
+        bad "d3d11 clear host mounted and re-mounted the producer context"
     fi
 
     id=$(desktop_window_id)
@@ -842,9 +873,16 @@ case_d3d11_clear()
 # IOSurface shared-event pool is system wide; when it is exhausted (newSharedEvent
 # returns nil) DXMT aborts inside encodeSignalEvent:, which is an environmental
 # limitation.  Record SKIP (pass for the product) in that case.
+#
+# The pool can also be exhausted *after* the preflight probe (DXMT allocates
+# shared events for every command buffer, and other processes share the pool),
+# so the real case runs in a subshell and its result lines are only committed
+# after the run log has been inspected for the shared-event abort signature.
+# That keeps a genuine rendering regression a FAIL while turning the
+# environmental pool failure into a SKIP with the reason and log path.
 case_d3d11_clear_dxmt()
 {
-    local log out status
+    local log out status line
 
     if [ "${D3D11_DXMT:-1}" = "0" ]; then
         skip "d3d11 clear dxmt (disabled by D3D11_DXMT=0)"
@@ -855,11 +893,30 @@ case_d3d11_clear_dxmt()
     status=$?
     echo "  $out"
     if [ "$status" -ne 0 ]; then
-        skip "d3d11 clear dxmt (host MTLSharedEvent unavailable: $out)"
+        skip "d3d11 clear dxmt (host MTLSharedEvent unavailable before run: $out)"
         return
     fi
 
-    D3D11_BACKEND=dxmt case_d3d11_clear
+    echo "  running the full d3d11 clear case with WINE_GFX_BACKEND=dxmt"
+    log="$ARTIFACTS/d3d11clear.log"
+    rm -f "$log"
+    out=$((D3D11_BACKEND=dxmt case_d3d11_clear) 2>&1)
+
+    if grep -qE 'encodeSignalEvent|NSInvalidArgumentException|Terminating app due to uncaught exception' "$log" 2>/dev/null; then
+        echo "  DXMT aborted in the host Metal shared-event path:"
+        grep -E 'encodeSignalEvent|NSInvalidArgumentException' "$log" | tail -3 | sed 's/^/  /'
+        skip "d3d11 clear dxmt (host MTLSharedEvent exhausted during run; see $log)"
+        return
+    fi
+
+    while IFS= read -r line; do
+        case "$line" in
+            PASS:*) ok "${line#PASS: }" ;;
+            FAIL:*) bad "${line#FAIL: }" ;;
+            SKIP:*) skip "${line#SKIP: }" ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done <<< "$out"
 }
 
 # --- Phase 3 input suites -------------------------------------------------

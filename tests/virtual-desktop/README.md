@@ -8,8 +8,8 @@
 | `I2_notepad_inside` | Notepad is hosted as a `CALayerHost` layer inside the desktop window (host trace + no standalone Notepad `NSWindow` + screenshot), and the producer reports the Metal shared-surface path (`gpu=1`). |
 | `I8_normal_mode` | With the `Desktop` registry value deleted *before* Notepad starts, Notepad gets a normal, visible Cocoa window. Hidden 500x500 helper windows are not accepted as the Notepad window. |
 | `regress_cube32` | The checked-in 32-bit **D3D9 smoke** fixture creates a D3D9 device, clears/presents 120 frames and tears the device down. It draws no geometry (there is no rotating cube); only device creation, present and teardown safety are exercised. |
-| `d3d11_clear` | A 64-bit D3D11 clear/present fixture (`fixtures/d3d11clear.exe`, source `tools/d3d11clear.c`) creates a device and swap chain on a virtual desktop child, presents magenta frames, resizes the client area and swap chain, and keeps presenting. It asserts `feature_level=0xb100`, the `attach client layer` producer trace, the `re-mounting context` host trace (deterministic producer→host refresh notification), two non-black magenta screenshots with the expected aspect ratios, and that no standalone `NSWindow` was created. `D3D11_BACKEND` selects the backend (default `d3dmetal`). |
-| `d3d11_clear_dxmt` | Same fixture with `WINE_GFX_BACKEND=dxmt`. If the host cannot create `MTLSharedEvent` (`build/metal_event` prints `newSharedEvent=0x0`, which happens when the system-wide IOSurface shared-event pool is exhausted) the case records **SKIP** instead of failing; otherwise it runs the full `d3d11_clear` checks. |
+| `d3d11_clear` | A 64-bit D3D11 clear/present fixture (`fixtures/d3d11clear.exe`, source `tools/d3d11clear.c`) creates a device and swap chain on a virtual desktop child, presents magenta frames, resizes the client area and swap chain, and keeps presenting. It asserts `feature_level=0xb100`, the `attach client layer` producer trace, the tree-changed re-attach that exposes the lazily created `CAMetalLayer` to the `CAContext`, the host's `re-mounting layer context <cid>` for the **same** context id the producer created, magenta screenshots of the presenting and resized/moved/restored window with the expected aspect ratios, and that no standalone `NSWindow` was created. `D3D11_BACKEND` selects the backend (default `d3dmetal`). |
+| `d3d11_clear_dxmt` | Runs the full `d3d11_clear` case with `WINE_GFX_BACKEND=dxmt` (the DXMT overlay creates its swap chain through `macdrv_functions.get_win_data`, so the same client-surface/`CAContext` path must be exercised). The case is real, not a placeholder: when the shared-event pool is healthy it must produce the same magenta assertions as `d3d11_clear`. If `build/metal_event` reports `newSharedEvent=0x0` the pool is exhausted before the run and the case records **SKIP** with that reason. The full case runs in an isolated result set so an exhaustion *during* the run (DXMT aborts in `encodeSignalEvent:`) is also reported as **SKIP** with the log path instead of failing the suite. |
 | `L1_sc_close` | Closing the desktop window through `SC_CLOSE` destroys its window, releases the desktop object and leaves the desktop name unlinked in the same wineserver. |
 | `L2_kill_recreate` | Killing the explorer process (abnormal termination) releases the desktop name even while another process holds an open desktop handle; the wineserver survives, and a fresh desktop with another size can be created. |
 | `L3_reuse_resize` | `CreateDesktopW()` on a running desktop name reuses the same object, keeps the virtual flag and resizes the existing window to the new size without creating a second desktop window; reusing a root desktop as virtual replaces the flags. |
@@ -218,15 +218,24 @@ above `large_windows()`'s 500x500 threshold (AppKit bounds are in points).  The
 (`device pixels / 2`) while the screenshot bounding box stays in device
 pixels.
 
-The DXMT case checks the host first with `build/metal_event`.  When
+The DXMT case first probes the host with `build/metal_event`.  When
 `newSharedEvent` returns `NULL` the IOSurface shared-event pool is exhausted
 system-wide; this is an environment limitation (DXMT aborts in
 `encodeSignalEvent:`), so the case prints `SKIP` and does not fail the suite.
+The probe is not trusted exclusively: the real case runs in a subshell and its
+`PASS`/`FAIL` lines are only committed after `d3d11clear.log` has been checked
+for the `encodeSignalEvent`/`NSInvalidArgumentException` abort signature, so a
+pool that fills up while DXMT is running is still a `SKIP` with the reason,
+whereas a missing magenta layer remains a `FAIL`.
 Set `D3D11_DXMT=0` to skip it unconditionally.
 
 ## Requirements
 
 * A Wine build from this tree (`WINE=/path/to/build/bin/wine`).
+* An awake, unlocked macOS session for the screenshot assertions.
+  `screencapture -l` cannot capture a window while the session is locked, so
+  the D3D11 and screenshot checks must run with the display awake (for
+  example, run `caffeinate -d -i -u` alongside the suite).
 * An existing, disposable prefix copy.  The tests intentionally require
   `WINEPREFIX` to be set and never create or modify `~/.wine`:
 
