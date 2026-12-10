@@ -48,7 +48,7 @@ if [ ! -f "$WINCTL" ]; then
 fi
 
 wine() { WINEPREFIX="$PREFIX" "$WINE" "$@"; }
-winctl() { timeout 15 wine "$WINCTL" "$@" 2>/dev/null | tr -d "\r"; }
+winctl() { timeout 15 "$WINE" "$WINCTL" "$@" 2>/dev/null | tr -d "\r"; }
 windows() { "$BUILD/winlist"; }
 shot_window() { screencapture -x -l "$1" "$2" 2>/dev/null; }
 ok() { echo "PASS: $1"; PASS=$((PASS+1)); }
