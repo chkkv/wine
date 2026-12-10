@@ -46,6 +46,8 @@ if grep -q '^FAIL:' "$LOG"; then
 fi
 if grep -q '^SKIP:' "$LOG"; then
     echo "note: windowed protocol test skipped (no secondary monitor)"
+    echo "RESULT: SKIP (windowed protocol test requires a secondary monitor)"
+    exit 0
 fi
 if ! grep -q '^RESULT: PASS' "$LOG"; then
     echo "FAIL: test did not report a passing result (see $LOG)" >&2
