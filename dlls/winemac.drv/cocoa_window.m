@@ -1030,7 +1030,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     static WineWindow* causing_becomeKeyWindow;
 
-    @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, fakingClose, closing, latentParentWindow, hwnd, queue;
+    @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, virtualDesktop, fakingClose, closing, latentParentWindow, hwnd, queue;
     @synthesize drawnSinceShown;
     @synthesize shapeChangedSinceLastDraw;
     @synthesize usePerPixelAlpha;
@@ -4239,4 +4239,21 @@ void macdrv_clear_ime_text(void)
         if (window)
             [[window contentView] clearMarkedText];
     });
+}
+
+
+/***********************************************************************
+ *              macdrv_set_cocoa_window_virtual_desktop
+ *
+ * Mark a Cocoa window as the container of a virtual desktop.  Input
+ * events for the whole desktop are delivered to this window, so their
+ * coordinates must be converted from screen coordinates to the Win32
+ * coordinate space of the desktop window.
+ */
+void macdrv_set_cocoa_window_virtual_desktop(macdrv_window w)
+{
+    WineWindow* window = (WineWindow*)w;
+
+    if ([window isKindOfClass:[WineWindow class]])
+        window.virtualDesktop = YES;
 }

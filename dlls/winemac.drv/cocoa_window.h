@@ -34,6 +34,7 @@
     BOOL resizable;
     BOOL maximized;
     BOOL fullscreen;
+    BOOL virtualDesktop;
     BOOL pendingMinimize;
     BOOL pendingOrderOut;
     BOOL savedVisibleState;
@@ -92,6 +93,7 @@
 @property (readonly, nonatomic) BOOL preventsAppActivation;
 @property (readonly, nonatomic) BOOL floating;
 @property (readonly, getter=isFullscreen, nonatomic) BOOL fullscreen;
+@property (nonatomic) BOOL virtualDesktop;
 @property (readonly, getter=isFakingClose, nonatomic) BOOL fakingClose;
 @property (readonly, nonatomic) NSRect wine_fractionalFrame;
 

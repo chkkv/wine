@@ -43,6 +43,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 /* Window property set by explorer on the desktop window of a virtual desktop
  * (see programs/explorer/desktop.c).  It is visible from every process. */
 static const WCHAR virtual_desktop_propW[] = {'_','_','w','i','n','e','_','v','i','r','t','u','a','l','_','d','e','s','k','t','o','p',0};
+static const WCHAR virtual_desktop_cursor_propW[] = {'_','_','w','i','n','e','_','v','d','_','c','u','r','s','o','r',0};
 
 
 static BOOL is_virtual_desktop_window(HWND desktop)
@@ -90,6 +91,53 @@ static BOOL is_virtual_desktop_child(HWND hwnd)
         return FALSE;
     if (!is_virtual_desktop_window(desktop)) return FALSE;
     return NtUserGetAncestor(hwnd, GA_PARENT) == desktop;
+}
+
+
+/***********************************************************************
+ *              macdrv_is_virtual_desktop / macdrv_is_virtual_desktop_child
+ *
+ * Internal helpers for the input code: a virtual desktop is detected by
+ * the property explorer sets on its desktop window, and a child is a
+ * top-level window of that desktop.
+ */
+BOOL macdrv_is_virtual_desktop(void)
+{
+    return is_virtual_desktop_window(NtUserGetDesktopWindow());
+}
+
+BOOL macdrv_is_virtual_desktop_child(HWND hwnd)
+{
+    return is_virtual_desktop_child(hwnd);
+}
+
+
+/***********************************************************************
+ *              virtual desktop cursor propagation
+ *
+ * The cursor is owned by the Cocoa application, which is the desktop
+ * process for a virtual desktop, while the window which wants a cursor
+ * may live in another process.  The process calling SetCursor resolves
+ * the cursor to one of the standard Cocoa cursor names and publishes it
+ * as a property of the desktop window.  The desktop process then applies
+ * it to its own Cocoa application, where it is actually visible.
+ */
+void macdrv_set_virtual_desktop_cursor_id(unsigned int id)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+
+    if (!is_virtual_desktop_window(desktop)) return;
+    if ((ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_propW) == id) return;
+    NtUserSetProp(desktop, virtual_desktop_cursor_propW, (HANDLE)(ULONG_PTR)id);
+    NtUserPostMessage(desktop, WM_MACDRV_CURSOR_CHANGED, 0, 0);
+}
+
+unsigned int macdrv_get_virtual_desktop_cursor_id(void)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+
+    if (!is_virtual_desktop_window(desktop)) return 0;
+    return (unsigned int)(ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_propW);
 }
 
 
@@ -1435,6 +1483,7 @@ static void create_virtual_desktop_window(HWND hwnd, const struct window_rects *
         if (data->cocoa_window)
         {
             CGRect frame = get_virtual_desktop_frame(&rects->visible);
+            macdrv_set_cocoa_window_virtual_desktop(data->cocoa_window);
             macdrv_set_cocoa_window_frame(data->cocoa_window, &frame);
             macdrv_order_cocoa_window(data->cocoa_window, NULL, NULL, TRUE);
             desktop_layer_hwnd = hwnd;
@@ -2004,6 +2053,9 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS:
         activate_on_following_focus();
         TRACE("WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS time %u\n", activate_on_focus_time);
+        return 0;
+    case WM_MACDRV_CURSOR_CHANGED:
+        macdrv_apply_virtual_desktop_cursor();
         return 0;
     case WM_WINE_DESKTOP_LAYER_CHANGED:
         /* wparam is the layer registration sequence at the time the server

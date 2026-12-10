@@ -387,6 +387,7 @@ typedef struct macdrv_event {
             bool            pressed;
             int             x;
             int             y;
+            CGEventFlags    modifiers;
             unsigned long   time_ms;
         }                                           mouse_button;
         struct {
@@ -539,6 +540,7 @@ extern void macdrv_hide_cocoa_window(macdrv_window w);
 extern void macdrv_set_cocoa_window_frame(macdrv_window w, const CGRect* new_frame);
 extern void macdrv_get_cocoa_window_frame(macdrv_window w, CGRect* out_frame);
 extern void macdrv_set_cocoa_parent_window(macdrv_window w, macdrv_window parent);
+extern void macdrv_set_cocoa_window_virtual_desktop(macdrv_window w);
 extern void macdrv_window_set_color_image(macdrv_window w, CGImageRef image, CGRect rect, CGRect dirty);
 extern void macdrv_window_set_shape_image(macdrv_window w, CGImageRef image);
 extern void macdrv_set_window_shape(macdrv_window w, const CGRect *rects, int count);

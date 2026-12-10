@@ -122,6 +122,70 @@ static const CFStringRef cocoa_cursor_names[] =
 
 
 /***********************************************************************
+ *              get_virtual_desktop_target
+ *
+ * The virtual desktop is a single Cocoa window owned by the desktop
+ * process, so all mouse events are delivered to the desktop window even
+ * when they land on a child window of another process.  Resolve the
+ * top-level window which should receive the input:
+ *
+ *  - the Wine-level capture window wins (e.g. while an application drags
+ *    a window or a scrollbar after SetCapture),
+ *  - otherwise the top-level window under the pointer is hit-tested in
+ *    the desktop process; the server queues the message to the thread
+ *    that owns that window (the per-window hit test for child controls
+ *    then happens in the receiving process as usual),
+ *  - an empty area of the desktop targets the desktop window itself.
+ *
+ * Relative moves don't carry an absolute position; they keep targeting
+ * the window resolved by the previous event.
+ */
+static HWND last_virtual_desktop_target;
+
+/* host-side window move started with Alt(Option)+drag */
+static HWND move_target;
+static POINT move_start;
+static RECT move_rect;
+
+static HWND get_virtual_desktop_target(HWND hwnd, UINT flags, int x, int y)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    GUITHREADINFO info;
+    HWND target;
+
+    if (hwnd != desktop || !macdrv_is_virtual_desktop()) return 0;
+
+    info.cbSize = sizeof(info);
+    if (NtUserGetGUIThreadInfo(0, &info) && info.hwndCapture)
+    {
+        /* Capture is desktop-wide in the server, but it is stored in the
+         * thread input of the process which called SetCapture.  Query the
+         * foreground input so a child process's capture is honoured. */
+        if (macdrv_is_virtual_desktop_child(NtUserGetAncestor(info.hwndCapture, GA_ROOT)))
+            return NtUserGetAncestor(info.hwndCapture, GA_ROOT);
+    }
+
+    if ((flags & MOUSEEVENTF_MOVE) && (flags & MOUSEEVENTF_ABSOLUTE))
+    {
+        HWND hit = NtUserWindowFromPoint(x, y);
+        TRACE("virtual desktop target: at %d,%d hit %p capture %p\n", x, y, hit, info.hwndCapture);
+        if ((target = hit))
+        {
+            target = NtUserGetAncestor(target, GA_ROOT);
+            if (macdrv_is_virtual_desktop_child(target)) last_virtual_desktop_target = target;
+            else last_virtual_desktop_target = desktop;
+            TRACE("virtual desktop target: top %p -> %p\n", target, last_virtual_desktop_target);
+            return last_virtual_desktop_target;
+        }
+        last_virtual_desktop_target = desktop;
+        return desktop;
+    }
+
+    return last_virtual_desktop_target ? last_virtual_desktop_target : desktop;
+}
+
+
+/***********************************************************************
  *              send_mouse_input
  *
  * Update the various window states on a mouse event.
@@ -130,9 +194,11 @@ static void send_mouse_input(HWND hwnd, macdrv_window cocoa_window, UINT flags, 
                              DWORD mouse_data, BOOL drag, unsigned long time)
 {
     INPUT input;
-    HWND top_level_hwnd;
+    HWND top_level_hwnd, target;
 
     top_level_hwnd = NtUserGetAncestor(hwnd, GA_ROOT);
+    if ((target = get_virtual_desktop_target(hwnd, flags, x, y)))
+        top_level_hwnd = target;
 
     if ((flags & MOUSEEVENTF_MOVE) && (flags & MOUSEEVENTF_ABSOLUTE) && !drag &&
         cocoa_window != macdrv_thread_data()->capture_window)
@@ -828,6 +894,18 @@ void macdrv_SetCursor(HWND hwnd, HCURSOR cursor)
 
 done:
     TRACE("setting cursor with cursor_name %s cursor_frames %p\n", debugstr_cf(cursor_name), cursor_frames);
+    if (cursor_name)
+    {
+        unsigned int i;
+        for (i = 0; i < ARRAY_SIZE(cocoa_cursor_names); i++)
+        {
+            if (CFEqual(cursor_name, cocoa_cursor_names[i]))
+            {
+                macdrv_set_virtual_desktop_cursor_id(i + 1);
+                break;
+            }
+        }
+    }
     macdrv_set_cursor(cursor_name, cursor_frames);
     if (cursor_name) CFRelease(cursor_name);
     if (cursor_frames) CFRelease(cursor_frames);
@@ -849,6 +927,28 @@ BOOL macdrv_SetCursorPos(INT x, INT y)
 
 
 /***********************************************************************
+ *              macdrv_apply_virtual_desktop_cursor
+ *
+ * The cursor of a virtual desktop is applied by the process which owns
+ * the Cocoa desktop window.  Read the cursor published by whichever
+ * process called SetCursor and apply it to our own Cocoa application.
+ */
+static unsigned int applied_virtual_desktop_cursor;
+
+void macdrv_apply_virtual_desktop_cursor(void)
+{
+    unsigned int id = macdrv_get_virtual_desktop_cursor_id();
+    CFStringRef name;
+
+    if (id == applied_virtual_desktop_cursor) return;
+    applied_virtual_desktop_cursor = id;
+    name = (id && id <= ARRAY_SIZE(cocoa_cursor_names)) ? cocoa_cursor_names[id - 1] : CFSTR("arrowCursor");
+    TRACE("applying virtual desktop cursor id %u (%s)\n", id, debugstr_cf(name));
+    macdrv_set_cursor(name, NULL);
+}
+
+
+/***********************************************************************
  *              macdrv_mouse_button
  *
  * Handler for MOUSE_BUTTON events.
@@ -858,10 +958,41 @@ void macdrv_mouse_button(HWND hwnd, const macdrv_event *event)
     UINT flags = 0;
     WORD data = 0;
 
+    if (hwnd == NtUserGetDesktopWindow()) macdrv_apply_virtual_desktop_cursor();
+
     TRACE("win %p button %d %s at (%d,%d) time %lu (%lu ticks ago)\n", hwnd, event->mouse_button.button,
           (event->mouse_button.pressed ? "pressed" : "released"),
           event->mouse_button.x, event->mouse_button.y,
           event->mouse_button.time_ms, (NtGetTickCount() - event->mouse_button.time_ms));
+
+    /* Virtual desktop child windows have no Cocoa frame, hence no title
+     * bar to grab.  Alt(Option)+drag anywhere on a child window is the
+     * window manager gesture to move it.  The desktop process performs the
+     * move directly (it can move windows of other processes), so the child
+     * application doesn't see the gesture as a click. */
+    if (event->mouse_button.pressed && event->mouse_button.button == 0 &&
+        (event->mouse_button.modifiers & (1u << 19)) &&
+        (hwnd == NtUserGetDesktopWindow()) && macdrv_is_virtual_desktop())
+    {
+        HWND target = get_virtual_desktop_target(hwnd, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                                                 event->mouse_button.x, event->mouse_button.y);
+        if (target && target != hwnd && macdrv_is_virtual_desktop_child(target))
+        {
+            TRACE("alternate-drag: starting move of %p at %d,%d\n", target,
+                  event->mouse_button.x, event->mouse_button.y);
+            NtUserGetWindowRect(target, &move_rect, NtUserGetWinMonitorDpi(target, MDT_DEFAULT));
+            move_start.x = event->mouse_button.x;
+            move_start.y = event->mouse_button.y;
+            move_target = target;
+            last_virtual_desktop_target = target;
+            return;
+        }
+    }
+    if (move_target && !event->mouse_button.pressed && event->mouse_button.button == 0)
+    {
+        move_target = 0;
+        return;
+    }
 
     if (event->mouse_button.pressed)
     {
@@ -905,6 +1036,17 @@ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
 {
     UINT flags = MOUSEEVENTF_MOVE;
 
+    if (hwnd == NtUserGetDesktopWindow()) macdrv_apply_virtual_desktop_cursor();
+
+    if (move_target && event->mouse_moved.drag)
+    {
+        int x = move_rect.left + event->mouse_moved.x - move_start.x;
+        int y = move_rect.top + event->mouse_moved.y - move_start.y;
+        NtUserSetWindowPos(move_target, 0, x, y, 0, 0,
+                           SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+        return;
+    }
+
     TRACE("win %p/%p %s (%d,%d) drag %d time %lu (%lu ticks ago)\n", hwnd, event->window,
           (event->type == MOUSE_MOVED_RELATIVE) ? "relative" : "absolute",
           event->mouse_moved.x, event->mouse_moved.y, event->mouse_moved.drag,
@@ -925,6 +1067,8 @@ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
  */
 void macdrv_mouse_scroll(HWND hwnd, const macdrv_event *event)
 {
+    if (hwnd == NtUserGetDesktopWindow()) macdrv_apply_virtual_desktop_cursor();
+
     TRACE("win %p/%p scroll (%d,%d) at (%d,%d) time %lu (%lu ticks ago)\n", hwnd,
           event->window, event->mouse_scroll.x_scroll, event->mouse_scroll.y_scroll,
           event->mouse_scroll.x, event->mouse_scroll.y,
