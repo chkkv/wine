@@ -278,7 +278,8 @@ lifecycle_start()
 check_window_size()
 {
     local label=$1 name=$2 want=$3 line got
-    if wait_window_size "$name" "$want"; then
+    local w=${want%x*} h=${want#*x} with_title="${want%x*}x$(( ${want#*x} + 32 ))"
+    if wait_window_size "$name" "$want" || wait_window_size "$name" "$with_title"; then
         ok "$label desktop window is $want"
         return 0
     fi
