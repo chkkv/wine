@@ -2,7 +2,8 @@
  * Minimal wineserver protocol test for the virtual desktop layer registry.
  *
  * This is a console program run under Wine.  It creates a private desktop and
- * hidden windows positioned on a secondary monitor (when one exists) so that
+ * hidden windows positioned on a secondary monitor (or the primary monitor
+ * when no secondary one exists) so that
  * nothing is ever shown on the primary screen.  It drives the
  * set_desktop_layer/get_desktop_layers requests directly.
  */
@@ -137,6 +138,20 @@ static BOOL CALLBACK find_secondary_monitor( HMONITOR monitor, HDC dc, LPRECT re
     return FALSE;
 }
 
+static BOOL CALLBACK find_primary_monitor( HMONITOR monitor, HDC dc, LPRECT rect, LPARAM user )
+{
+    struct monitor_search *search = (struct monitor_search *)user;
+    MONITORINFOEXW info;
+
+    memset( &info, 0, sizeof(info) );
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW( monitor, (MONITORINFO *)&info )) return TRUE;
+
+    search->rect  = info.rcMonitor;
+    search->found = TRUE;
+    return FALSE;
+}
+
 static HWND create_desktop_window( const RECT *monitor )
 {
     return CreateWindowExW( 0, (LPCWSTR)MAKEINTATOM(32769), L"vd-proto-desktop",
@@ -166,10 +181,15 @@ int main( void )
     EnumDisplayMonitors( NULL, NULL, find_secondary_monitor, (LPARAM)&secondary );
     if (!secondary.found)
     {
-        printf( "SKIP: no secondary monitor available; windowed protocol test not run\n" );
+        printf( "no secondary monitor; falling back to the primary monitor\n" );
+        EnumDisplayMonitors( NULL, NULL, find_primary_monitor, (LPARAM)&secondary );
+    }
+    if (!secondary.found)
+    {
+        printf( "SKIP: no monitor available; windowed protocol test not run\n" );
         return 0;
     }
-    printf( "secondary monitor: %ld,%ld %ldx%ld\n", (long)secondary.rect.left,
+    printf( "test monitor: %ld,%ld %ldx%ld\n", (long)secondary.rect.left,
             (long)secondary.rect.top, (long)(secondary.rect.right - secondary.rect.left),
             (long)(secondary.rect.bottom - secondary.rect.top) );
 

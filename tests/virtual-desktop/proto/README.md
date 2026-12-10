@@ -18,9 +18,9 @@ Wine and talks to wineserver through `wine/server.h`.
 * detaching and closing a private desktop does not crash wineserver.
 
 The test creates a private desktop (`CreateDesktopW`) and two hidden child
-windows.  The windows are positioned on a secondary monitor.  If Wine reports
-only the primary monitor, the windowed part of the test is skipped with a
-`SKIP` line instead of falling back to the primary screen.
+windows.  The windows are positioned on a secondary monitor when one is
+available, otherwise on the primary monitor; the windows stay hidden so the
+test also runs on single-display systems.
 
 ## Notification path
 
