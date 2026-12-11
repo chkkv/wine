@@ -378,6 +378,25 @@ BOOL macdrv_virtual_desktop_guest_rect_to_screen(const RECT *guest, CGRect *scre
     return TRUE;
 }
 
+/* Same conversion, but only using the desktop process' local mapping.  Safe to
+ * call from the Cocoa main thread, which must not read window properties (that
+ * would be a Wine call from a thread which cannot make one). */
+BOOL macdrv_virtual_desktop_host_rect_to_screen(const RECT *guest, CGRect *screen)
+{
+    POINT origin;
+    double scale;
+
+    if (!compute_virtual_desktop_mapping(&origin, &scale, NULL)) return FALSE;
+    if (screen)
+    {
+        screen->origin.x = origin.x + guest->left * scale;
+        screen->origin.y = origin.y + guest->top * scale;
+        screen->size.width = (guest->right - guest->left) * scale;
+        screen->size.height = (guest->bottom - guest->top) * scale;
+    }
+    return TRUE;
+}
+
 BOOL macdrv_virtual_desktop_get_guest_rect(RECT *rect)
 {
     SIZE guest;
@@ -2887,6 +2906,11 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* Another process called ClipCursor; apply the guest rectangle it
          * published with the current window geometry. */
         macdrv_apply_virtual_desktop_clip();
+        return 0;
+    case WM_MACDRV_VD_IME_UPDATE:
+        /* The desktop process published composition or committed text for
+         * this window; hand it to this process' IME update machinery. */
+        macdrv_virtual_desktop_ime_apply(hwnd);
         return 0;
     case WM_WINE_DESKTOP_LAYER_CHANGED:
         /* wparam is the layer registration sequence at the time the server

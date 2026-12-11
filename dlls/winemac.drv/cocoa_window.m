@@ -392,6 +392,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     NSMutableAttributedString* markedText;
     NSRange markedTextSelection;
+    BOOL ignoreIMECallbacks;
 
     int backingSize[2];
 
@@ -412,6 +413,8 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
     - (void) addRemoteLayerWithContextId:(macdrv_ca_context_id)contextId frame:(CGRect)frame;
+
+    - (void) resetIMEComposition;
 
 @end
 
@@ -826,10 +829,41 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         [[self inputContext] discardMarkedText];
     }
 
+    /* Clear the marked text without reporting a composition change.  Used
+     * when the virtual desktop target changes: the old target is cancelled
+     * explicitly by the window code and the new one starts from scratch. */
+    - (void) clearMarkedTextSilently
+    {
+        BOOL old = ignoreIMECallbacks;
+        ignoreIMECallbacks = YES;
+        [markedText deleteCharactersInRange:NSMakeRange(0, [markedText length])];
+        markedTextSelection = NSMakeRange(0, 0);
+        [[self inputContext] discardMarkedText];
+        ignoreIMECallbacks = old;
+    }
+
+    - (void) resetIMEComposition
+    {
+        [self clearMarkedTextSilently];
+    }
+
     - (void) completeText:(NSString*)text
     {
         macdrv_event* event;
         WineWindow* window = (WineWindow*)[self window];
+
+        if (ignoreIMECallbacks) return;
+
+        /* In a virtual desktop the Cocoa window belongs to the desktop
+         * process while the focused window usually lives in the game
+         * process.  Store the committed text for the Win32 thread, which
+         * forwards it to the focused child; no Wine call is allowed here. */
+        if (window.virtualDesktop)
+        {
+            macdrv_virtual_desktop_ime_store((CFStringRef)text, 1, 0, 0);
+            [self clearMarkedTextSilently];
+            return;
+        }
 
         event = macdrv_create_event(IM_SET_TEXT, window);
         event->im_set_text.himc = [window himc];
@@ -907,12 +941,23 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
             macdrv_event* event;
             WineWindow* window = (WineWindow*)[self window];
 
+            if (ignoreIMECallbacks) return;
+
             if (replacementRange.location == NSNotFound)
                 replacementRange = NSMakeRange(0, [markedText length]);
 
             [markedText replaceCharactersInRange:replacementRange withString:string];
             markedTextSelection = selectedRange;
             markedTextSelection.location += replacementRange.location;
+
+            if (window.virtualDesktop)
+            {
+                macdrv_virtual_desktop_ime_store((CFStringRef)[markedText string], 0,
+                                                 (int)markedTextSelection.location,
+                                                 (int)(markedTextSelection.location + markedTextSelection.length));
+                [[self inputContext] invalidateCharacterCoordinates];
+                return;
+            }
 
             event = macdrv_create_event(IM_SET_TEXT, window);
             event->im_set_text.himc = [window himc];
@@ -974,9 +1019,24 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
         aRange = NSIntersectionRange(aRange, NSMakeRange(0, [markedText length]));
 
-        pthread_mutex_lock(&ime_composition_rect_mutex);
-        ret = NSRectFromCGRect(cgrect_mac_from_win(ime_composition_rect));
-        pthread_mutex_unlock(&ime_composition_rect_mutex);
+        if ([(WineWindow*)[self window] virtualDesktop])
+        {
+            CGRect caret;
+
+            /* The caret is owned by the focused child's process; it is
+             * published in guest coordinates and mapped to the Cocoa
+             * window here so the candidate window follows the game. */
+            if (macdrv_virtual_desktop_ime_caret(&caret))
+                ret = NSRectFromCGRect(cgrect_mac_from_win(caret));
+            else
+                ret = NSZeroRect;
+        }
+        else
+        {
+            pthread_mutex_lock(&ime_composition_rect_mutex);
+            ret = NSRectFromCGRect(cgrect_mac_from_win(ime_composition_rect));
+            pthread_mutex_unlock(&ime_composition_rect_mutex);
+        }
 
         [[WineApplicationController sharedController] flipRect:&ret];
 
@@ -4503,6 +4563,24 @@ void macdrv_clear_ime_text(void)
         }
         if (window)
             [[window contentView] clearMarkedText];
+    });
+}
+
+/* Discard the native composition state of the virtual desktop window without
+ * publishing an update.  Called from the Win32 thread when the focus moved or
+ * the game disabled/closed the IME. */
+void macdrv_reset_virtual_desktop_ime(void)
+{
+    OnMainThread(^{
+        WineWindow* window = (WineWindow*)[NSApp keyWindow];
+        if (![window isKindOfClass:[WineWindow class]])
+        {
+            window = (WineWindow*)[NSApp mainWindow];
+            if (![window isKindOfClass:[WineWindow class]])
+                window = [[WineApplicationController sharedController] frontWineWindow];
+        }
+        if ([window isKindOfClass:[WineWindow class]])
+            [(WineContentView*)[window contentView] resetIMEComposition];
     });
 }
 

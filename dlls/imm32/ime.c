@@ -395,7 +395,17 @@ static LRESULT ime_ui_notify( HIMC himc, HWND hwnd, WPARAM wparam, LPARAM lparam
     switch (wparam)
     {
     case IMN_WINE_SET_OPEN_STATUS:
-        return ImmSetOpenStatus( himc, lparam );
+    {
+        BOOL ret;
+
+        /* The driver mirrors the native macOS input source here; that is not
+         * an application request and must not change the virtual desktop
+         * state, which the desktop process can determine on its own. */
+        imm_ignore_open_status = TRUE;
+        ret = ImmSetOpenStatus( himc, lparam );
+        imm_ignore_open_status = FALSE;
+        return ret;
+    }
     case IMN_WINE_SET_COMP_STRING:
         return ime_set_comp_string( himc, lparam );
     default:
@@ -491,7 +501,11 @@ BOOL WINAPI ImeSelect( HIMC himc, BOOL select )
     if (!himc || !select) return TRUE;
     if (!(ctx = ImmLockIMC( himc ))) return FALSE;
 
+    /* Mirror the new IME's initial closed state into the context, but do not
+     * report it as an application request to the virtual desktop. */
+    imm_ignore_open_status = TRUE;
     ImmSetOpenStatus( himc, FALSE );
+    imm_ignore_open_status = FALSE;
 
     if ((priv = ImmLockIMCC( ctx->hPrivate )))
     {

@@ -36,6 +36,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(keyboard);
 WINE_DECLARE_DEBUG_CHANNEL(key);
+WINE_DECLARE_DEBUG_CHANNEL(imm);
 
 
 /* Indexed by Mac virtual keycode values defined above. */
@@ -1061,6 +1062,24 @@ void macdrv_key_event(HWND hwnd, const macdrv_event *event)
 
     if (!vkey) return;
 
+    /* In a virtual desktop all key events arrive for the desktop window while
+     * the focused child lives in another process.  Let the native input method
+     * run first; when it consumes the key its text is forwarded separately and
+     * the raw key must not reach the game. */
+    if (macdrv_is_virtual_desktop())
+    {
+        if (event->type == KEY_PRESS)
+        {
+            BOOL consumed = macdrv_virtual_desktop_ime_process_key(event->key.keycode, event->key.modifiers);
+            TRACE_(imm)("virtual desktop key keycode %u modifiers %#x consumed %d\n",
+                        event->key.keycode, (unsigned int)event->key.modifiers, consumed);
+            if (consumed) return;
+        }
+        else if (event->type == KEY_RELEASE &&
+                 macdrv_virtual_desktop_ime_release_key(event->key.keycode))
+            return;
+    }
+
     flags = 0;
     if (event->type == KEY_RELEASE) flags |= KEYEVENTF_KEYUP;
     if (scan & 0x100)               flags |= KEYEVENTF_EXTENDEDKEY;
@@ -1214,6 +1233,7 @@ UINT macdrv_ImeProcessKey(HIMC himc, UINT wparam, UINT lparam, const BYTE *key_s
     ret = (UINT)macdrv_ime_process_key(keyc, flags, repeat, himc);
     NtUserMsgWaitForMultipleObjectsEx(0, NULL, 0, QS_POSTMESSAGE | QS_SENDMESSAGE, 0);
     TRACE("returning %u\n", ret);
+    TRACE_(imm)("ImeProcessKey: vkey %#x using ime, native consumed %u\n", vkey, ret);
     return ret;
 }
 

@@ -103,6 +103,7 @@ enum macdrv_window_messages
     WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS,
     WM_MACDRV_CURSOR_CHANGED,
     WM_MACDRV_CLIP_CHANGED,
+    WM_MACDRV_VD_IME_UPDATE,
 };
 
 struct macdrv_thread_data
@@ -269,6 +270,15 @@ extern BOOL macdrv_virtual_desktop_get_content_rect(CGRect *rect);
 extern void macdrv_store_virtual_desktop_clip(const RECT *clip);
 extern BOOL macdrv_load_virtual_desktop_clip(RECT *clip, BOOL *valid);
 extern void macdrv_apply_virtual_desktop_clip(void);
+/* IME forwarding between the desktop process, which owns the Cocoa text
+ * input client, and the process which owns the focused child window */
+extern void macdrv_virtual_desktop_ime_apply(HWND hwnd);
+extern void macdrv_virtual_desktop_publish_caret(HWND hwnd, const RECT *rect);
+extern BOOL macdrv_virtual_desktop_ime_process_key(unsigned int keycode, unsigned int modifiers);
+extern BOOL macdrv_virtual_desktop_ime_release_key(unsigned int keycode);
+/* guest -> Wine screen conversion which only uses the desktop process' own
+ * mapping and never reads window properties (safe on the Cocoa main thread) */
+extern BOOL macdrv_virtual_desktop_host_rect_to_screen(const RECT *guest, CGRect *screen);
 /* Capture state carried with the published virtual desktop cursor.  HELD is
  * published by the thread which owns the capture, RELEASED explicitly clears
  * a previous capture, and NONE means the publisher is not capturing.  The

@@ -208,6 +208,16 @@ extern bool macdrv_using_input_method(void);
 extern void macdrv_set_mouse_capture_window(macdrv_window window);
 extern void macdrv_set_cocoa_retina_mode(bool new_mode);
 
+/* virtual desktop IME: the Cocoa window of the desktop process is the only
+ * native text input client, so the Win32 thread forwards each key through the
+ * native input method and the resulting text to the focused child window's
+ * process.  The Cocoa main thread must not make Wine calls; it only stores the
+ * latest text update, which the Win32 thread publishes afterwards. */
+extern void macdrv_virtual_desktop_ime_store(CFStringRef text, int complete,
+                                             int cursor_begin, int cursor_end);
+extern int macdrv_virtual_desktop_ime_caret(CGRect *rect);
+extern void macdrv_reset_virtual_desktop_ime(void);
+
 
 /* cursor */
 extern void macdrv_set_cursor(CFStringRef name, CFArrayRef frames);

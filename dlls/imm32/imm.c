@@ -30,6 +30,106 @@ BOOL WINAPI User32InitializeImmEntryTable(DWORD);
 
 HMODULE imm32_module;
 
+/* Virtual desktop IME state forwarding.  The desktop process owns the only
+ * Cocoa window and therefore the only native text input client; it needs to
+ * know whether the focused child window wants the IME at all.  imm32 sees the
+ * application's explicit requests (ImmDisableIME, ImmAssociateContext(NULL),
+ * ImmSetOpenStatus), so publish the resulting state as window properties of
+ * the virtual desktop window, which every Wine process can read.
+ *
+ * The published focus scopes the state: a value left over by an old focus or
+ * a dead process never applies to a new window.  A zero focus means the
+ * state applies to every window of the publishing process.
+ *
+ * ImmSetOpenStatus is also called internally by Wine (ImeSelect and the
+ * driver's open-status notification) to mirror the native input source into
+ * the client context; those calls must not be mistaken for an application
+ * request, so they set imm_ignore_open_status. */
+#define VD_IME_STATE_VALID    0x1
+#define VD_IME_STATE_DISABLED 0x2
+#define VD_IME_STATE_CLOSED   0x4
+
+static const WCHAR vd_propW[] = L"__wine_virtual_desktop";
+static const WCHAR vd_ime_state_propW[] = L"__wine_vd_ime_state";
+static const WCHAR vd_ime_focus_propW[] = L"__wine_vd_ime_focus";
+static const WCHAR vd_ime_owner_propW[] = L"__wine_vd_ime_owner";
+
+BOOL imm_ignore_open_status;
+
+static BOOL vd_ime_is_child( HWND hwnd )
+{
+    HWND desktop = NtUserGetDesktopWindow(), root;
+
+    if (!hwnd || !desktop || !NtUserGetProp( desktop, vd_propW )) return FALSE;
+    if (hwnd == desktop) return FALSE;
+    root = NtUserGetAncestor( hwnd, GA_ROOT );
+    return root && root != desktop && NtUserGetAncestor( root, GA_PARENT ) == desktop;
+}
+
+/* The desktop window belongs to the desktop (host) process, which has no
+ * input context of its own for the game windows; never publish from there. */
+static BOOL vd_ime_is_host_process(void)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    DWORD pid = 0;
+
+    if (!desktop) return TRUE;
+    if (!NtUserGetWindowThread( desktop, &pid )) return TRUE;
+    return pid == GetCurrentProcessId();
+}
+
+static void vd_ime_update_state( HWND hwnd, BOOL set_disabled, BOOL disabled,
+                                 BOOL set_closed, BOOL closed )
+{
+    HWND desktop, published;
+    DWORD owner, pid;
+    UINT state, old;
+
+    if (!(desktop = NtUserGetDesktopWindow()) || !NtUserGetProp( desktop, vd_propW )) return;
+    if (vd_ime_is_host_process()) return;
+
+    if (!hwnd)
+    {
+        GUITHREADINFO info;
+
+        info.cbSize = sizeof(info);
+        if (NtUserGetGUIThreadInfo( 0, &info ) && info.hwndFocus)
+        {
+            pid = 0;
+            NtUserGetWindowThread( info.hwndFocus, &pid );
+            if (pid == GetCurrentProcessId()) hwnd = info.hwndFocus;
+        }
+    }
+    if (hwnd && !vd_ime_is_child( hwnd )) return;
+
+    published = (HWND)(ULONG_PTR)NtUserGetProp( desktop, vd_ime_focus_propW );
+    old = (UINT)(ULONG_PTR)NtUserGetProp( desktop, vd_ime_state_propW );
+    owner = GetCurrentProcessId();
+    state = VD_IME_STATE_VALID;
+
+    /* Preserve the bits which were published for this same focus; otherwise
+     * start from a clean state so stale values cannot leak across windows. */
+    if ((old & VD_IME_STATE_VALID) && published == hwnd &&
+        (published || (DWORD)(ULONG_PTR)NtUserGetProp( desktop, vd_ime_owner_propW ) == owner))
+        state = old | VD_IME_STATE_VALID;
+
+    if (set_disabled)
+    {
+        if (disabled) state |= VD_IME_STATE_DISABLED;
+        else state &= ~VD_IME_STATE_DISABLED;
+    }
+    if (set_closed)
+    {
+        if (closed) state |= VD_IME_STATE_CLOSED;
+        else state &= ~VD_IME_STATE_CLOSED;
+    }
+
+    NtUserSetProp( desktop, vd_ime_state_propW, (HANDLE)(ULONG_PTR)state );
+    NtUserSetProp( desktop, vd_ime_focus_propW, (HANDLE)(ULONG_PTR)hwnd );
+    NtUserSetProp( desktop, vd_ime_owner_propW, (HANDLE)(ULONG_PTR)owner );
+    TRACE( "published IME state %#x for hwnd %p, owner %lu\n", state, hwnd, owner );
+}
+
 /* MSIME messages */
 UINT WM_MSIME_SERVICE;
 UINT WM_MSIME_RECONVERTOPTIONS;
@@ -1008,7 +1108,10 @@ HIMC WINAPI ImmAssociateContext( HWND hwnd, HIMC new_himc )
         if (hwnd == GetFocus()) set_ime_ui_window_himc( new_himc );
     }
 
-    return ret == AICR_FAILED ? 0 : old_himc;
+    if (ret == AICR_FAILED) return 0;
+    /* NULL disables the IME for this window; a real context re-enables it. */
+    vd_ime_update_state( hwnd, TRUE, new_himc == 0, TRUE, FALSE );
+    return old_himc;
 }
 
 static BOOL CALLBACK enum_associate_context( HWND hwnd, LPARAM lparam )
@@ -1045,7 +1148,29 @@ BOOL WINAPI ImmAssociateContextEx( HWND hwnd, HIMC new_himc, DWORD flags )
         if (hwnd == GetFocus()) set_ime_ui_window_himc( new_himc );
     }
 
-    return ret != AICR_FAILED;
+    if (ret == AICR_FAILED) return FALSE;
+    if (flags == IACE_DEFAULT) new_himc = NtUserGetWindowInputContext( hwnd );
+    vd_ime_update_state( hwnd, TRUE, new_himc == 0, TRUE, FALSE );
+    return TRUE;
+}
+
+/***********************************************************************
+ *		ImmDisableIME (IMM32.@)
+ */
+BOOL WINAPI ImmDisableIME( DWORD id_thread )
+{
+    BOOL ret;
+
+    TRACE( "id_thread %lu\n", id_thread );
+
+    ret = NtUserDisableThreadIme( id_thread );
+    if (ret) vd_ime_update_state( 0, TRUE, TRUE, FALSE, FALSE );
+    return ret;
+}
+
+BOOL WINAPI ImmDisableIme( DWORD id_thread )
+{
+    return ImmDisableIME( id_thread );
 }
 
 struct enum_register_word_params_WtoA
@@ -2716,6 +2841,12 @@ BOOL WINAPI ImmSetOpenStatus( HIMC himc, BOOL status )
         ImmNotifyIME( himc, NI_CONTEXTUPDATED, 0, IMC_SETOPENSTATUS );
         SendMessageW( ctx->hWnd, WM_IME_NOTIFY, IMN_SETOPENSTATUS, 0 );
     }
+
+    /* Only explicit application requests change the virtual desktop state;
+     * the native input source notifications are ignored so that a stale
+     * keyboard layout copy in the game process cannot close the IME. */
+    if (!imm_ignore_open_status)
+        vd_ime_update_state( ctx->hWnd, FALSE, FALSE, TRUE, !status );
 
     ImmUnlockIMC( himc );
 

@@ -40,6 +40,7 @@ SOURCES = \
 	systray.c \
 	vd_layer_host.c \
 	vd_layer_producer.c \
+	vd_ime.c \
 	vulkan.c \
 	window.c \
 	winemac.rc

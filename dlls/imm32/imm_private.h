@@ -38,6 +38,11 @@
 
 extern HMODULE imm32_module;
 
+/* Set while Wine itself mirrors the native input source's open status into an
+ * input context; such updates are not application requests and must not be
+ * published to the virtual desktop. */
+extern BOOL imm_ignore_open_status;
+
 /* MSIME messages */
 extern UINT WM_MSIME_SERVICE;
 extern UINT WM_MSIME_RECONVERTOPTIONS;

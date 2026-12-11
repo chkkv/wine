@@ -32,8 +32,8 @@
 @ stdcall ImmDestroyContext(long)
 @ stdcall ImmDestroyIMCC(long)
 @ stdcall ImmDestroySoftKeyboard(long)
-@ stdcall ImmDisableIME(long) NtUserDisableThreadIme
-@ stdcall ImmDisableIme(long) NtUserDisableThreadIme
+@ stdcall ImmDisableIME(long)
+@ stdcall ImmDisableIme(long)
 @ stdcall ImmDisableLegacyIME()
 @ stdcall ImmDisableTextFrameService(long)
 @ stdcall ImmEnumInputContext(long ptr long)

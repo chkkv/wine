@@ -301,6 +301,11 @@ BOOL macdrv_SetIMECompositionRect(HWND hwnd, RECT rect)
     pthread_mutex_lock(&ime_composition_rect_mutex);
     ime_composition_rect = cgrect_from_rect(rect);
     pthread_mutex_unlock(&ime_composition_rect_mutex);
+    /* The focused child lives in another process in a virtual desktop; it
+     * publishes its caret so the desktop process can place the candidate
+     * window over it. */
+    if (macdrv_is_virtual_desktop())
+        macdrv_virtual_desktop_publish_caret(hwnd, &rect);
     return TRUE;
 }
 
