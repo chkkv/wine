@@ -60,6 +60,7 @@
 #include "vd_layer_producer.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurface.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -72,6 +73,11 @@
 #include <objc/runtime.h>
 
 #define VD_MAX_CONTEXTS 64
+
+/* Number of IOSurfaces per context.  The host samples the surface registered
+ * for the previous frame while the producer writes the next one, so a small
+ * ring avoids overwriting a surface which is still being read. */
+#define VD_SURFACE_RING 3
 
 /* Giving up on the GPU after this many consecutive nextDrawable failures
  * keeps a broken Metal layer from showing a frozen window forever. */
@@ -115,6 +121,13 @@ struct vd_layer_context
     BOOL        gpu;
     BOOL        opaque;
     BOOL        geometry_valid;
+
+    /* Cross-process shared surfaces.  The desktop host looks these up with
+     * IOSurfaceLookup() and composites them with Metal. */
+    IOSurfaceRef surface[VD_SURFACE_RING];
+    unsigned int surface_width;
+    unsigned int surface_height;
+    unsigned int surface_index;
 };
 
 static struct vd_layer_context vd_contexts[VD_MAX_CONTEXTS];
@@ -315,6 +328,156 @@ static BOOL vd_force_cpu(void)
     const char *value = getenv("VD_LAYER_CPU");
 
     return value && value[0] && strcmp(value, "0") ? YES : NO;
+}
+
+/* The desktop host can still fall back to the original CALayerHost path.
+ * When that mode is selected the producer keeps uploading frames into the
+ * CAContext drawable and does not create shared IOSurfaces. */
+static BOOL vd_legacy_compositor(void)
+{
+    const char *value = getenv("VD_COMPOSITOR");
+
+    if (vd_force_cpu()) return YES;
+    return value && !strcmp(value, "legacy");
+}
+
+/* Create one global BGRA IOSurface which both this process and the desktop
+ * process can map.  The producer keeps a reference; the host only needs the
+ * 32-bit IOSurfaceID and calls IOSurfaceLookup() on it. */
+static IOSurfaceRef vd_create_surface(unsigned int width, unsigned int height)
+{
+    CFMutableDictionaryRef properties;
+    IOSurfaceRef surface;
+    CFNumberRef number;
+    int value;
+
+    if (!width || !height) return NULL;
+
+    properties = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                           &kCFTypeDictionaryKeyCallBacks,
+                                           &kCFTypeDictionaryValueCallBacks);
+    if (!properties) return NULL;
+
+    value = width;
+    if ((number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value)))
+    {
+        CFDictionarySetValue(properties, kIOSurfaceWidth, number);
+        CFRelease(number);
+    }
+    value = height;
+    if ((number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value)))
+    {
+        CFDictionarySetValue(properties, kIOSurfaceHeight, number);
+        CFRelease(number);
+    }
+    value = 4;
+    if ((number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value)))
+    {
+        CFDictionarySetValue(properties, kIOSurfaceBytesPerElement, number);
+        CFRelease(number);
+    }
+    value = 'BGRA';
+    if ((number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value)))
+    {
+        CFDictionarySetValue(properties, kIOSurfacePixelFormat, number);
+        CFRelease(number);
+    }
+
+    /* IOSurfaceLookup() only finds a surface which is published in the
+     * global surface registry.  The key is deprecated on modern systems but
+     * remains the only cross-process lookup mechanism. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CFDictionarySetValue(properties, kIOSurfaceIsGlobal, kCFBooleanTrue);
+#pragma clang diagnostic pop
+
+    surface = IOSurfaceCreate(properties);
+    CFRelease(properties);
+    return surface;
+}
+
+static void vd_release_surfaces(struct vd_layer_context *context)
+{
+    unsigned int i;
+
+    for (i = 0; i < VD_SURFACE_RING; i++)
+    {
+        if (context->surface[i]) CFRelease(context->surface[i]);
+        context->surface[i] = NULL;
+    }
+    context->surface_width = 0;
+    context->surface_height = 0;
+    context->surface_index = 0;
+}
+
+/* Copy a top-down 32bpp BGRA window surface into the next surface of the
+ * ring and describe it for the desktop host.  Called on the main thread. */
+static BOOL vd_upload_surface(struct vd_layer_context *context, const void *pixels,
+                              size_t stride, unsigned int width, unsigned int height,
+                              struct vd_layer_surface_info *info)
+{
+    IOSurfaceRef surface;
+    unsigned char *base;
+    size_t row_bytes = (size_t)width * 4;
+    unsigned int y, index;
+
+    memset(info, 0, sizeof(*info));
+
+    if (context->surface_width != width || context->surface_height != height)
+    {
+        unsigned int i;
+
+        vd_release_surfaces(context);
+        for (i = 0; i < VD_SURFACE_RING; i++)
+        {
+            context->surface[i] = vd_create_surface(width, height);
+            if (!context->surface[i])
+            {
+                vd_release_surfaces(context);
+                return FALSE;
+            }
+        }
+        context->surface_width = width;
+        context->surface_height = height;
+        context->surface_index = 0;
+    }
+
+    index = context->surface_index;
+    context->surface_index = (context->surface_index + 1) % VD_SURFACE_RING;
+    surface = context->surface[index];
+
+    if (IOSurfaceLock(surface, 0, NULL) != kIOReturnSuccess) return FALSE;
+    base = IOSurfaceGetBaseAddress(surface);
+    if (!base)
+    {
+        IOSurfaceUnlock(surface, 0, NULL);
+        return FALSE;
+    }
+
+    if (stride == row_bytes)
+        memcpy(base, pixels, row_bytes * height);
+    else
+    {
+        for (y = 0; y < height; y++)
+            memcpy(base + (size_t)y * IOSurfaceGetBytesPerRow(surface),
+                   (const unsigned char *)pixels + (size_t)y * stride, row_bytes);
+    }
+    IOSurfaceUnlock(surface, 0, NULL);
+
+    info->surface_id = IOSurfaceGetID(surface);
+    info->width = width;
+    info->height = height;
+    info->stride = (unsigned int)IOSurfaceGetBytesPerRow(surface);
+    info->format = VD_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+
+    if (vd_debug_enabled())
+    {
+        static unsigned int shared_log_count;
+        if ((shared_log_count++ % 60) == 0)
+            vd_debug("context %u shared surface %u %ux%u stride %u opaque %d",
+                     context->id, info->surface_id, width, height, info->stride, context->opaque);
+    }
+    return TRUE;
 }
 
 /* Create the root layer for a context.  Returns NULL on failure. */
@@ -682,57 +845,63 @@ void macdrv_layer_context_detach_view(void *view)
 }
 
 int macdrv_update_layer_pixels(uint32_t cid, const void *pixels, size_t stride,
-                               unsigned int width, unsigned int height, int opaque)
+                               unsigned int width, unsigned int height, int opaque,
+                               struct vd_layer_surface_info *surface)
 {
     id pool;
     id context;
     id layer;
     double scale;
     BOOL gpu;
+    BOOL legacy;
     BOOL geometry_dirty = FALSE;
     BOOL presented = FALSE;
     struct vd_layer_context *entry;
 
+    if (surface) memset(surface, 0, sizeof(*surface));
     if (!cid || !pixels || !width || !height) return FALSE;
 
     pool = vd_autorelease_pool_push();
+    legacy = vd_legacy_compositor();
 
     pthread_mutex_lock(&vd_contexts_mutex);
     entry = vd_find_context(cid);
-    if (entry)
-    {
-        context = vd_object_retain(entry->context);
-        layer = vd_object_retain(entry->layer);
-        gpu = entry->gpu;
-        scale = entry->scale;
-        geometry_dirty = (entry->width != width || entry->height != height ||
-                          entry->opaque != opaque);
-        entry->width = width;
-        entry->height = height;
-        entry->opaque = opaque;
-
-        /* Semi-transparent windows keep the CGImage path: Core Animation
-         * maps a non-opaque Metal drawable using the screen backing scale,
-         * which would render the content at half size in Wine's non-Retina
-         * mode.  Per-pixel alpha windows are rare, so correctness wins. */
-        if (gpu && !opaque)
-        {
-            vd_switch_to_cpu(entry);
-            gpu = FALSE;
-            vd_object_release(layer);
-            layer = vd_object_retain(entry->layer);
-        }
-    }
-    pthread_mutex_unlock(&vd_contexts_mutex);
-
     if (!entry)
     {
+        pthread_mutex_unlock(&vd_contexts_mutex);
         vd_autorelease_pool_pop(pool);
         return FALSE;
     }
 
-    if (gpu)
+    context = vd_object_retain(entry->context);
+    layer = vd_object_retain(entry->layer);
+    gpu = entry->gpu;
+    scale = entry->scale;
+    geometry_dirty = (entry->width != width || entry->height != height ||
+                      entry->opaque != opaque);
+    entry->width = width;
+    entry->height = height;
+    entry->opaque = opaque;
+
+    if (legacy && gpu && !opaque)
+    {
+        /* Semi-transparent windows keep the CGImage path on the legacy
+         * CALayerHost compositor: Core Animation maps a non-opaque Metal
+         * drawable using the screen backing scale, which would render the
+         * content at half size in Wine's non-Retina mode.  The Metal host
+         * blends shared surfaces itself, so this restriction does not apply
+         * to the new compositor. */
+        vd_switch_to_cpu(entry);
+        gpu = FALSE;
+        vd_object_release(layer);
+        layer = vd_object_retain(entry->layer);
+    }
+
+    if (!legacy)
+        presented = vd_upload_surface(entry, pixels, stride, width, height, surface);
+    else if (gpu)
         presented = vd_update_gpu(entry, pixels, stride, width, height, opaque, geometry_dirty);
+    pthread_mutex_unlock(&vd_contexts_mutex);
 
     (void)scale;
     vd_object_release(layer);
@@ -871,6 +1040,7 @@ void macdrv_destroy_layer_context(uint32_t cid)
         vd_send_void_id(entry.context, "setLayer:", NULL);
 
     if (entry.image) CGImageRelease(entry.image);
+    vd_release_surfaces(&entry);
     vd_object_release(entry.layer);
     vd_object_release(entry.device);
     vd_object_release(entry.context);

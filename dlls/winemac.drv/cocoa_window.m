@@ -3683,14 +3683,17 @@ uint32_t macdrv_create_virtual_desktop_layer(double contents_scale)
  */
 int macdrv_update_virtual_desktop_layer_pixels(uint32_t context_id, const void *pixels,
                                                size_t stride, unsigned int width,
-                                               unsigned int height, int opaque)
+                                               unsigned int height, int opaque,
+                                               struct vd_layer_surface_info *surface)
 {
     __block BOOL presented = FALSE;
 
+    if (surface) memset(surface, 0, sizeof(*surface));
     if (!context_id || !pixels || !width || !height) return FALSE;
 
     OnMainThread(^{
-        presented = macdrv_update_layer_pixels(context_id, pixels, stride, width, height, opaque);
+        presented = macdrv_update_layer_pixels(context_id, pixels, stride, width, height, opaque,
+                                               surface);
     });
 
     return presented;
@@ -4350,11 +4353,28 @@ void macdrv_release_metal_device(macdrv_metal_device d)
 macdrv_metal_view macdrv_view_create_metal_view(macdrv_view v, macdrv_metal_device d)
 {
     id<MTLDevice> device = (id<MTLDevice>)d;
+    if (getenv("VD_LAYER_DEBUG"))
+        fprintf(stderr, "vd_layer_producer: macdrv_view_create_metal_view view %p device %p\n", v, d);
     WineContentView* view = (WineContentView*)v;
     __block WineMetalView *metalView;
 
     OnMainThread(^{
         metalView = [view newMetalViewWithDevice:device];
+
+        if (metalView && [[metalView layer] isKindOfClass:[WineMetalLayer class]])
+        {
+            ((WineMetalLayer *)[metalView layer]).wineClientSurface =
+                    macdrv_get_view_client_surface((macdrv_view)view);
+            ((WineMetalLayer *)[metalView layer]).wineClientSurface =
+                    macdrv_get_view_client_surface((macdrv_view)view);
+            if (getenv("VD_LAYER_DEBUG"))
+                fprintf(stderr, "vd_layer_producer: metal layer %p client surface %p class %s\n",
+                        [metalView layer], ((WineMetalLayer *)[metalView layer]).wineClientSurface,
+                        object_getClassName([metalView layer]));
+        }
+        else if (metalView && getenv("VD_LAYER_DEBUG"))
+            fprintf(stderr, "vd_layer_producer: metal view layer %p is not WineMetalLayer (%s)\n",
+                    [metalView layer], object_getClassName([metalView layer]));
 
         /* An off-screen client view (a virtual desktop child) is not in an
          * NSWindow, so AppKit never attaches the subview's backing layer to
@@ -4394,6 +4414,9 @@ macdrv_metal_layer macdrv_view_get_metal_layer(macdrv_metal_view v)
 
     OnMainThread(^{
         layer = (CAMetalLayer*)view.layer;
+        if (getenv("VD_LAYER_DEBUG"))
+            fprintf(stderr, "vd_layer_producer: view_get_metal_layer view %p layer %p class %s\n",
+                    view, layer, layer ? object_getClassName((id)layer) : "(nil)");
     });
 
     return (macdrv_metal_layer)layer;

@@ -747,9 +747,9 @@ case_d3d11_clear()
     log="$ARTIFACTS/d3d11clear.log"
     echo "  launching D3D11 clear fixture (backend $backend)"
     WINEPREFIX="$PREFIX" WINE_GFX_BACKEND="$backend" WINEDEBUG=+macdrv VD_LAYER_DEBUG=1 \
-        "$WINE" "$D3D11CLEAR" --frames 1200 --width 800 --height 500 --magenta \
-        --resize 640x360 --resize-at 300 --move 120 90 --move-at 600 \
-        --minimize-at 760 --restore-at 900 >"$log" 2>&1 &
+        "$WINE" "$D3D11CLEAR" --frames 1800 --width 800 --height 500 --magenta \
+        --resize 640x360 --resize-at 300 --move 120 90 --move-at 900 \
+        --minimize-at 1200 --restore-at 1500 >"$log" 2>&1 &
 
     wait_log "$log" 'D3D11CLEAR: presenting' 60 && ok "d3d11 clear first frame presented" ||
         bad "d3d11 clear first frame presented"
@@ -849,7 +849,7 @@ case_d3d11_clear()
     fi
 
     if wait_log "$log" 'D3D11CLEAR: DONE' 60; then
-        ok "d3d11 clear completed 1200 frames"
+        ok "d3d11 clear completed 1800 frames"
     else
         bad "d3d11 clear completed 1200 frames"
     fi

@@ -39,6 +39,7 @@
 #include <string.h>
 
 #include "vd_layer_host.h"
+#include "vd_metal_host.h"
 
 struct vd_host_layer
 {
@@ -48,7 +49,10 @@ struct vd_host_layer
     unsigned int seq;        /* insertion sequence, for stable z ties */
     BOOL visible;            /* requested by the producer */
     BOOL attached;
-    id layer;                /* CALayerHost */
+    id layer;                /* CALayerHost (legacy compositor) */
+    struct vd_layer_surface_info surface; /* current Metal surface */
+    struct vd_layer_surface_info base_surface; /* full-window surface below the client surface */
+    BOOL base_valid;
 };
 
 static struct vd_host_layer *host_layers;
@@ -66,6 +70,14 @@ static BOOL layout_dirty = YES;
 static BOOL auto_bind = YES; /* discover a window when none was bound */
 
 static void vd_bind_window(id window);
+
+static BOOL vd_metal_mode(void)
+{
+    static int mode = -1;
+
+    if (mode < 0) mode = vd_metal_host_available();
+    return mode ? YES : NO;
+}
 
 static SEL vd_sel(const char *name)
 {
@@ -425,6 +437,7 @@ static void vd_apply_layer(struct vd_host_layer *entry)
 {
     BOOL hidden;
 
+    if (vd_metal_mode()) return;
     if (!desktop_layer) return;
 
     if (!entry->layer)
@@ -473,9 +486,10 @@ static void vd_reorder_layers(void)
 {
     unsigned int i;
 
-    if (!desktop_layer || !desktop_content || !host_layer_count) return;
-
     qsort(host_layers, host_layer_count, sizeof(*host_layers), vd_compare_layers);
+
+    if (vd_metal_mode()) return;
+    if (!desktop_layer || !desktop_content || !host_layer_count) return;
 
     /* Only touch the layers we own.  Removing and re-adding them puts the
      * whole group above any pre-existing content sublayers while preserving
@@ -497,7 +511,38 @@ static void vd_apply_all(void)
 {
     unsigned int i;
 
-    if (!desktop_layer || !desktop_content) return;
+    if (!desktop_layer) return;
+
+    if (vd_metal_mode())
+    {
+        struct vd_metal_layer *input = NULL;
+
+        if (host_layer_count)
+        {
+            input = calloc(host_layer_count, sizeof(*input));
+            if (input)
+            {
+                for (i = 0; i < host_layer_count; i++)
+                {
+                    input[i].context_id = host_layers[i].context_id;
+                    input[i].rect = host_layers[i].rect;
+                    input[i].z = host_layers[i].z;
+                    input[i].seq = host_layers[i].seq;
+                    input[i].visible = host_layers[i].visible ? 1 : 0;
+                    input[i].surface = host_layers[i].surface;
+                    input[i].base_surface = host_layers[i].base_surface;
+                    input[i].base_valid = host_layers[i].base_valid;
+                }
+            }
+        }
+
+        vd_metal_host_set_desktop_size(desktop_size);
+        vd_metal_host_render(input, input ? host_layer_count : 0);
+        free(input);
+        return;
+    }
+
+    if (!desktop_content) return;
 
     vd_attach_content_layer();
     vd_msg_set_bool(desktop_layer, "setMasksToBounds:", YES);
@@ -556,6 +601,17 @@ static void vd_bind_window(id window)
     vd_retain(layer);
     desktop_layer = layer;
     vd_msg_set_bool(desktop_layer, "setMasksToBounds:", YES);
+
+    if (vd_metal_mode())
+    {
+        if (!vd_metal_host_attach(window))
+            fprintf(stderr, "vd_layer_host: failed to attach the Metal compositor\n");
+        vd_metal_host_set_desktop_size(desktop_size);
+        if (desktop_background)
+            vd_metal_host_set_background(window, desktop_background);
+        layout_dirty = YES;
+        return;
+    }
 
     desktop_content = vd_create_content_layer();
     if (desktop_content)
@@ -635,7 +691,7 @@ static void vd_refresh_binding(void)
         desktop_layer = vd_retain(layer);
         if (desktop_layer)
             vd_msg_set_bool(desktop_layer, "setMasksToBounds:", YES);
-        if (desktop_layer)
+        if (desktop_layer && !vd_metal_mode())
         {
             desktop_content = vd_create_content_layer();
             if (desktop_content)
@@ -643,6 +699,13 @@ static void vd_refresh_binding(void)
                 vd_msg_add_sublayer(desktop_layer, desktop_content);
                 vd_msg_set_id(desktop_content, "setContents:", (id)desktop_background);
             }
+        }
+        else if (vd_metal_mode())
+        {
+            vd_metal_host_attach(desktop_window);
+            vd_metal_host_set_desktop_size(desktop_size);
+            if (desktop_background)
+                vd_metal_host_set_background(desktop_window, desktop_background);
         }
         layout_dirty = YES;
     }
@@ -670,7 +733,8 @@ static void vd_sync(void)
     vd_transaction_commit();
 }
 
-static void vd_do_add(uint32_t context_id, CGRect rect, unsigned int z)
+static void vd_do_add(uint32_t context_id, CGRect rect, unsigned int z,
+                      const struct vd_layer_surface_info *surface)
 {
     struct vd_host_layer *layer = vd_find_layer(context_id);
 
@@ -686,9 +750,34 @@ static void vd_do_add(uint32_t context_id, CGRect rect, unsigned int z)
     layer->rect = rect;
     layer->z = z;
     layer->visible = YES;
+    if (surface && surface->surface_id)
+    {
+        BOOL client = surface->dest_width && (surface->dest_x || surface->dest_y ||
+                      surface->dest_width < (unsigned int)(rect.size.width + 0.5) ||
+                      surface->dest_height < (unsigned int)(rect.size.height + 0.5));
+        if (client && layer->surface.surface_id)
+        {
+            layer->base_surface = layer->surface;
+            layer->base_valid = YES;
+        }
+        else if (!client && !layer->base_valid)
+        {
+            layer->base_surface = *surface;
+            layer->base_valid = YES;
+        }
+        layer->surface = *surface;
+        if (getenv("VD_LAYER_DEBUG"))
+            fprintf(stderr, "vd_layer_host: cid %u surface %u dest %d,%d %ux%u base %u valid %d\n",
+                    context_id, layer->surface.surface_id, layer->surface.dest_x,
+                    layer->surface.dest_y, layer->surface.dest_width,
+                    layer->surface.dest_height, layer->base_surface.surface_id, layer->base_valid);
+    }
+    /* A zero surface id means the producer has not published a frame yet (or
+     * the window is being hidden); keep the last cached base surface. */
 }
 
-static void vd_do_update(uint32_t context_id, CGRect rect, unsigned int z, int visible)
+static void vd_do_update(uint32_t context_id, CGRect rect, unsigned int z, int visible,
+                         const struct vd_layer_surface_info *surface)
 {
     struct vd_host_layer *layer = vd_find_layer(context_id);
 
@@ -704,6 +793,24 @@ static void vd_do_update(uint32_t context_id, CGRect rect, unsigned int z, int v
     layer->rect = rect;
     layer->z = z;
     layer->visible = visible ? YES : NO;
+    if (surface && surface->surface_id)
+    {
+        BOOL client = surface->dest_width && (surface->dest_x || surface->dest_y ||
+                      surface->dest_width < (unsigned int)(rect.size.width + 0.5) ||
+                      surface->dest_height < (unsigned int)(rect.size.height + 0.5));
+        if (client && layer->surface.surface_id)
+        {
+            layer->base_surface = layer->surface;
+            layer->base_valid = YES;
+        }
+        else if (!client && !layer->base_valid)
+        {
+            layer->base_surface = *surface;
+            layer->base_valid = YES;
+        }
+        layer->surface = *surface;
+    }
+    /* Keep the cached base surface on transient zero registrations. */
 }
 
 static void vd_do_refresh(uint32_t context_id)
@@ -711,6 +818,12 @@ static void vd_do_refresh(uint32_t context_id)
     struct vd_host_layer *layer = vd_find_layer(context_id);
 
     if (!layer) return;
+
+    if (vd_metal_mode())
+    {
+        layout_dirty = YES;
+        return;
+    }
 
     if (layer->attached && layer->layer)
         vd_msg_void(layer->layer, "removeFromSuperlayer");
@@ -733,6 +846,20 @@ static void vd_do_remove(uint32_t context_id)
     if (!layer) return;
 
     index = layer - host_layers;
+
+    /* Keep the last full-window surface cached while a window is minimized or
+     * hidden.  The producer unregisters the layer in that state and
+     * re-registers the same context id on restore; the cached base surface
+     * lets the host draw the window frame around the client drawable again
+     * without waiting for a GDI flush. */
+    if (vd_metal_mode())
+    {
+        layer->visible = NO;
+        layer->surface.surface_id = 0;
+        layout_dirty = YES;
+        return;
+    }
+
     if (layer->attached && layer->layer)
         vd_msg_void(layer->layer, "removeFromSuperlayer");
     vd_release(layer->layer);
@@ -753,6 +880,7 @@ struct vd_request
     void *window;
     CGSize size;
     CGImageRef image;
+    struct vd_layer_surface_info surface;
     void (*handler)(struct vd_request *request);
 };
 
@@ -777,12 +905,13 @@ static void vd_submit(struct vd_request *request)
 
 static void vd_handle_add(struct vd_request *request)
 {
-    vd_do_add(request->context_id, request->rect, request->z);
+    vd_do_add(request->context_id, request->rect, request->z, &request->surface);
 }
 
 static void vd_handle_update(struct vd_request *request)
 {
-    vd_do_update(request->context_id, request->rect, request->z, request->visible);
+    vd_do_update(request->context_id, request->rect, request->z, request->visible,
+                 &request->surface);
 }
 
 static void vd_handle_remove(struct vd_request *request)
@@ -831,16 +960,20 @@ static void vd_handle_set_background(struct vd_request *request)
 
     if (desktop_content)
         vd_msg_set_id(desktop_content, "setContents:", (id)desktop_background);
+    if (vd_metal_mode())
+        vd_metal_host_set_background(desktop_window, desktop_background);
 }
 
 static void vd_handle_content_resized(struct vd_request *request)
 {
     /* vd_run_request() re-syncs after the handler; the geometry is derived
      * from the current content view bounds. */
-    (void)request;
+    if (vd_metal_mode())
+        vd_metal_host_content_resized(request->window);
 }
 
-void macdrv_host_layer_add(uint32_t context_id, CGRect rect, unsigned int z)
+void macdrv_host_layer_add(uint32_t context_id, CGRect rect, unsigned int z,
+                           const struct vd_layer_surface_info *surface)
 {
     struct vd_request request;
 
@@ -850,11 +983,13 @@ void macdrv_host_layer_add(uint32_t context_id, CGRect rect, unsigned int z)
     request.context_id = context_id;
     request.rect = rect;
     request.z = z;
+    if (surface) request.surface = *surface;
     request.handler = vd_handle_add;
     vd_submit(&request);
 }
 
-void macdrv_host_layer_update(uint32_t context_id, CGRect rect, unsigned int z, int visible)
+void macdrv_host_layer_update(uint32_t context_id, CGRect rect, unsigned int z, int visible,
+                              const struct vd_layer_surface_info *surface)
 {
     struct vd_request request;
 
@@ -865,6 +1000,7 @@ void macdrv_host_layer_update(uint32_t context_id, CGRect rect, unsigned int z, 
     request.rect = rect;
     request.z = z;
     request.visible = visible;
+    if (surface) request.surface = *surface;
     request.handler = vd_handle_update;
     vd_submit(&request);
 }

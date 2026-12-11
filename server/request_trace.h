@@ -1726,6 +1726,23 @@ static void dump_set_desktop_layer_request( const struct set_desktop_layer_reque
     fprintf( stderr, ", refresh=%08x", req->refresh );
 }
 
+static void dump_set_desktop_layer_surface_request( const struct set_desktop_layer_surface_request *req )
+{
+    fprintf( stderr, " desktop=%08x", req->desktop );
+    fprintf( stderr, ", child=%08x", req->child );
+    fprintf( stderr, ", surface_id=%08x", req->surface_id );
+    fprintf( stderr, ", surface_width=%08x", req->surface_width );
+    fprintf( stderr, ", surface_height=%08x", req->surface_height );
+    fprintf( stderr, ", surface_stride=%08x", req->surface_stride );
+    fprintf( stderr, ", surface_format=%08x", req->surface_format );
+    fprintf( stderr, ", surface_x=%d", req->surface_x );
+    fprintf( stderr, ", surface_y=%d", req->surface_y );
+    fprintf( stderr, ", surface_dest_width=%08x", req->surface_dest_width );
+    fprintf( stderr, ", surface_dest_height=%08x", req->surface_dest_height );
+    fprintf( stderr, ", surface_opaque=%08x", req->surface_opaque );
+    fprintf( stderr, ", surface_seq=%08x", req->surface_seq );
+}
+
 static void dump_get_desktop_layers_request( const struct get_desktop_layers_request *req )
 {
     fprintf( stderr, " desktop=%08x", req->desktop );
@@ -3687,6 +3704,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_destroy_window_request,
     (dump_func)dump_get_desktop_window_request,
     (dump_func)dump_set_desktop_layer_request,
+    (dump_func)dump_set_desktop_layer_surface_request,
     (dump_func)dump_get_desktop_layers_request,
     (dump_func)dump_set_window_owner_request,
     (dump_func)dump_get_window_info_request,
@@ -3998,6 +4016,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_create_window_reply,
     NULL,
     (dump_func)dump_get_desktop_window_reply,
+    NULL,
     NULL,
     (dump_func)dump_get_desktop_layers_reply,
     (dump_func)dump_set_window_owner_reply,
@@ -4311,6 +4330,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "destroy_window",
     "get_desktop_window",
     "set_desktop_layer",
+    "set_desktop_layer_surface",
     "get_desktop_layers",
     "set_window_owner",
     "get_window_info",

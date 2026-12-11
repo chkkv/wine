@@ -153,6 +153,7 @@ DECL_HANDLER(create_window);
 DECL_HANDLER(destroy_window);
 DECL_HANDLER(get_desktop_window);
 DECL_HANDLER(set_desktop_layer);
+DECL_HANDLER(set_desktop_layer_surface);
 DECL_HANDLER(get_desktop_layers);
 DECL_HANDLER(set_window_owner);
 DECL_HANDLER(get_window_info);
@@ -465,6 +466,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_destroy_window,
     (req_handler)req_get_desktop_window,
     (req_handler)req_set_desktop_layer,
+    (req_handler)req_set_desktop_layer_surface,
     (req_handler)req_get_desktop_layers,
     (req_handler)req_set_window_owner,
     (req_handler)req_get_window_info,
@@ -1508,6 +1510,20 @@ C_ASSERT( offsetof(struct set_desktop_layer_request, z_order) == 40 );
 C_ASSERT( offsetof(struct set_desktop_layer_request, flags) == 44 );
 C_ASSERT( offsetof(struct set_desktop_layer_request, refresh) == 48 );
 C_ASSERT( sizeof(struct set_desktop_layer_request) == 56 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, desktop) == 12 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, child) == 16 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_id) == 20 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_width) == 24 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_height) == 28 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_stride) == 32 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_format) == 36 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_x) == 40 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_y) == 44 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_dest_width) == 48 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_dest_height) == 52 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_opaque) == 56 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_seq) == 60 );
+C_ASSERT( sizeof(struct set_desktop_layer_surface_request) == 64 );
 C_ASSERT( offsetof(struct get_desktop_layers_request, desktop) == 12 );
 C_ASSERT( offsetof(struct get_desktop_layers_request, since_seq) == 16 );
 C_ASSERT( offsetof(struct get_desktop_layers_request, offset) == 20 );

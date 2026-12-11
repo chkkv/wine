@@ -169,3 +169,69 @@ void macdrv_host_layer_update_all(void);   /* z-order 重排 */
 - **C（宿主端）**：实现 `vd_layer_host.c`：add/update/remove/update_all；用 P0 spike 的 contextId 做本地验证（副屏窗口显示红色层）。
 - **D（桌面协调）**：`desktop.c` 增加消息处理函数与子窗口列表；编译通过，行为在 Phase 1 集成时验证。
 - **M0（集成）**：冻结 `vd_layer.h` 接口、加 Makefile、集成钩子、端到端 demo；合并各 agent patch。
+
+---
+
+## 方案 B 阶段 1：Metal 共享表面合成（已实现，2026-12）
+
+阶段 1 在保留原有 CAContext/CALayerHost 路径的同时，增加了自建 Metal 合成器。
+`VD_COMPOSITOR=legacy` 选择旧路径；默认选择 Metal 路径。
+
+### 数据流
+
+```
+窗口进程 (winemac.drv)
+  GDI:  window_surface pixels ──► 3 × global IOSurface ring (BGRA8)
+  D3D/DXMT: CAMetalLayer drawable ──► Metal blit ──► global IOSurface
+       │
+       └─ set_desktop_layer_surface(desktop, child, IOSurfaceID,
+              width, height, stride, format, dest rect, opaque, seq)
+                         │
+                    wineserver
+                         │ WM_WINE_DESKTOP_LAYER_CHANGED
+                         ▼
+桌面进程 (explorer /desktop)
+  IOSurfaceLookup(ID) ──► MTLTexture
+  背景纹理 + 子窗口 quad（rect/z/visible/alpha/scissor/Retina）
+  ──► 桌面窗口 contentView 上的 CAMetalLayer
+```
+
+### 关键点
+
+- 生产端：`vd_layer_producer.c` 为每个 GDI 图层维护 3 个全局 IOSurface，
+  每帧写入下一个表面并通过 `set_desktop_layer_surface` 发布 frame sequence。
+  D3DMetal/DXMT 的 drawable IOSurface 不是全局表面，`d3dmetal_objc.m`
+  用 Metal blit 复制到一个全局 IOSurface（`WineMetalLayer` 上缓存，尺寸变化时重建）。
+- 宿主端：`vd_metal_host.m` 用 `IOSurfaceLookup()` 取纹理，按 `rect/z/visible`
+  画背景和子窗口 quad；alpha 由 opaque/blend 两条 pipeline 处理，scissor
+  裁剪，Retina 由 `backingScaleFactor` 和 guest 分辨率推导统一缩放/居中。
+- 旧路径：`VD_COMPOSITOR=legacy` 时 `vd_metal_host_available()` 返回 false，
+  `vd_layer_host.c` 仍使用 CALayerHost；同时生产端回到 CA drawable 上传。
+- 最小化：生产端注销图层；宿主保留最后一次 full-window 表面作为 base，
+  恢复时仍能画出窗口边框，再叠加新的 client drawable。
+- D3D/DXMT 的 client drawable 只会覆盖窗口客户区，宿主先画 base 表面
+  （GDI 边框/标题栏），再按 dest rect 画 client 表面。
+
+### 已知限制（阶段 2 处理）
+
+- 每个 HWND 目前只登记一个 client 表面；同一窗口多 swapchain / 子 HWND
+  的 D3D 内容需要扩展为每个 client surface 一个 layer 描述。
+- D3D 路径需要一次 GPU blit 到全局 IOSurface；没有 MTLSharedEvent 时宿主
+  可能与生产端写表面竞争。阶段 2 用 shared event 或 triple-buffer 消除。
+- 缩放使用线性采样，未做 mipmap / 锐化；阶段 2 接 `MTLFXSpatialScaler`。
+- 宿主保留已注销 context 的 base 表面缓存用于最小化恢复；长期运行时可在
+  context 销毁通知里回收。
+
+### 阶段 2 接口建议
+
+- `vd_metal_host.m`：在 `vd_metal_host_render()` 里，先把背景 + 子窗口合成到
+  一张 `MTLTexture`（离屏 render target），再根据“是否放大”决定：
+  - 不放大：直接 blit 到 drawable；
+  - 放大：`MTLFXSpatialScaler` 输入为离屏纹理，输出为 drawable，
+    尺寸变化时重建 scaler。
+- 菜单“显示 → MetalFX 超分”：在 `cocoa_window.m` 的虚拟桌面菜单里增加勾选项，
+  通过 `macdrv_host_layer_set_upscale(bool)` 传到 `vd_metal_host.m`；
+  `VD_UPSCALE=metalfx|off` 作为启动默认值。失败时
+  `MTLFXSpatialScalerDescriptor.supportsDevice:` 返回 false，自动回退并置灰。
+- 建议新增 `struct vd_compositor_stats { double gpu_ms; unsigned frames; }`
+  由宿主每秒打印一次，供阶段 2 验收 GPU 帧时间。
