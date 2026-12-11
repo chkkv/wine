@@ -978,7 +978,7 @@ static void update_virtual_desktop_geometry(struct macdrv_win_data *data,
     }
 
     if (virtual_desktop_frame_valid && virtual_desktop_frame.size.width > 0.0 &&
-        virtual_desktop_frame.size.height > 0.0)
+        virtual_desktop_frame.size.height > 0.0 && size.cx > 0 && size.cy > 0)
     {
         double sx = virtual_desktop_frame.size.width / size.cx;
         double sy = virtual_desktop_frame.size.height / size.cy;
