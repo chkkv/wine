@@ -1281,6 +1281,19 @@ static BOOL render_custom_cursor(HCURSOR cursor, BYTE **pixels_ret, UINT *width_
                 has_alpha = TRUE;
                 break;
             }
+        {
+            unsigned int color_nonzero = 0, alpha_nonzero = 0, mask_opaque = 0;
+            for (i = 0; i < width * height; i++)
+            {
+                if (color_bits[i * 4] || color_bits[i * 4 + 1] || color_bits[i * 4 + 2]) color_nonzero++;
+                if (color_bits[i * 4 + 3]) alpha_nonzero++;
+                if (!(mask_bits[(size_t)i / width * width_bytes + (i % width) / 8] &
+                      (0x80 >> ((i % width) % 8)))) mask_opaque++;
+            }
+            TRACE("custom cursor source: color %p mask %p has_alpha %u, color_px %u alpha_px %u mask_opaque %u of %u\n",
+                  info.hbmColor, info.hbmMask, has_alpha, color_nonzero, alpha_nonzero, mask_opaque,
+                  width * height);
+        }
 
         for (y = 0; y < height; y++)
         {
@@ -1291,8 +1304,11 @@ static BOOL render_custom_cursor(HCURSOR cursor, BYTE **pixels_ret, UINT *width_
                 BOOL transparent = !!(mask_bits[(size_t)y * width_bytes + x / 8] & (0x80 >> (x % 8)));
                 BYTE alpha;
 
-                if (transparent) alpha = 0;
-                else if (has_alpha) alpha = src[3];
+                /* A 32bpp cursor with an alpha channel uses that channel; its
+                 * AND mask is only a placeholder (often all ones).  The mask
+                 * is authoritative only for cursors without alpha. */
+                if (has_alpha) alpha = src[3];
+                else if (transparent) alpha = 0;
                 else alpha = 0xff;
 
                 dst[0] = alpha ? (BYTE)(src[0] * alpha / 255) : 0;
@@ -1768,6 +1784,34 @@ BOOL macdrv_SetCursorPos(INT x, INT y)
  * game and the desktop process at the same time.
  */
 static unsigned int applied_virtual_desktop_cursor = ~0u;
+
+static void dump_vd_custom_cursor(const BYTE *pixels, UINT width, UINT height, UINT generation)
+{
+    size_t i, size = (size_t)width * height * 4, opaque = 0, nonzero = 0;
+    unsigned long long hash = 1469598103934665603ULL;
+    char path[64];
+    FILE *f;
+
+    for (i = 0; i < size; i += 4)
+    {
+        if (pixels[i + 3]) opaque++;
+        if (pixels[i] || pixels[i + 1] || pixels[i + 2] || pixels[i + 3]) nonzero++;
+    }
+    for (i = 0; i < size; i++)
+    {
+        hash ^= pixels[i];
+        hash *= 1099511628211ULL;
+    }
+    snprintf(path, sizeof(path), "/tmp/vd-cursor-gen%u.bgra", generation);
+    if ((f = fopen(path, "wb")))
+    {
+        fwrite(pixels, 1, size, f);
+        fclose(f);
+    }
+    TRACE("custom cursor image generation %u %ux%u: %lu opaque, %lu nonzero, hash %016llx, dump %s\n",
+          generation, width, height, (unsigned long)opaque, (unsigned long)nonzero, hash, path);
+}
+
 static unsigned int applied_virtual_desktop_custom_generation;
 static unsigned int failed_virtual_desktop_custom_generation;
 static BOOL applied_virtual_desktop_cursor_hidden;
@@ -1818,6 +1862,8 @@ void macdrv_apply_virtual_desktop_cursor(void)
     UINT width, height;
     INT hot_x, hot_y;
 
+    TRACE("apply virtual desktop cursor: host %u suspended %u\n",
+          macdrv_is_virtual_desktop_host(), virtual_desktop_cursor_suspended);
     if (!macdrv_is_virtual_desktop_host()) return;
     if (virtual_desktop_cursor_suspended) return;
     macdrv_load_virtual_desktop_cursor(&id, &visible, &capture, &custom_generation, &owner_pid);
@@ -1852,10 +1898,30 @@ void macdrv_apply_virtual_desktop_cursor(void)
 
     custom = (id == VD_CURSOR_ID_CUSTOM);
 
+    /* Forgetting the applied cursor while it was hidden loses the custom
+     * image; force a re-apply as soon as the clip is released. */
+    {
+        static BOOL clip_was_active;
+        BOOL clip_active = virtual_desktop_clip_active();
+
+        if (clip_was_active && !clip_active)
+        {
+            applied_virtual_desktop_cursor = ~0u;
+            applied_virtual_desktop_custom_generation = 0;
+            failed_virtual_desktop_custom_generation = 0;
+        }
+        clip_was_active = clip_active;
+    }
+
     /* A locked (clipped) cursor is normally a hidden cursor as well.  Keep
      * it hidden for as long as the clip is in effect; releasing the clip
      * re-evaluates the published visibility. */
-    hidden = !visible || virtual_desktop_clip_active();
+    /* Games commonly call ShowCursor(FALSE) together with ClipCursor and
+     * then rely on the custom cursor published through SetCursor.  While the
+     * clip is active a valid custom cursor therefore stays visible even if
+     * the publish reports visible 0; without a custom cursor the normal
+     * hide/show state is respected. */
+    hidden = (virtual_desktop_clip_active() && custom && custom_generation) ? FALSE : !visible;
     TRACE("applying virtual desktop cursor id %u custom %u visible %u capture %u clip %u hidden %u\n",
           id, custom_generation, visible, capture, virtual_desktop_clip_active(), hidden);
 
@@ -1892,6 +1958,7 @@ void macdrv_apply_virtual_desktop_cursor(void)
         TRACE("applying custom virtual desktop cursor %ux%u hot %d,%d generation %u\n",
               width, height, hot_x, hot_y, custom_generation);
         macdrv_set_virtual_desktop_cursor(NULL, pixels, width, height, hot_x, hot_y);
+        dump_vd_custom_cursor(pixels, width, height, custom_generation);
         free(pixels);
         applied_virtual_desktop_cursor = id;
         applied_virtual_desktop_custom_generation = custom_generation;

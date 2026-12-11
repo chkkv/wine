@@ -2879,11 +2879,14 @@ void macdrv_set_virtual_desktop_cursor(CFStringRef name, const void *pixels,
             CGImageRef cgimage = create_cgimage_from_bgra(pixels, width, height);
             if (cgimage)
             {
+                /* Scale the cursor with the display DPI: one Windows pixel is
+                 * one point, so a 32x32 cursor is 32pt on a 2x display and
+                 * matches the size it has under Windows at 200% scaling. */
                 NSImage* image = [[NSImage alloc] initWithCGImage:cgimage
-                                    size:NSSizeFromCGSize(cgsize_mac_from_win(CGSizeMake(width, height)))];
+                                    size:NSSizeFromCGSize(CGSizeMake(width, height))];
                 if (image)
                 {
-                    NSPoint hotSpot = NSPointFromCGPoint(cgpoint_mac_from_win(CGPointMake(hot_x, hot_y)));
+                    NSPoint hotSpot = NSPointFromCGPoint(CGPointMake(hot_x, hot_y));
                     newCursor = [[[NSCursor alloc] initWithImage:image hotSpot:hotSpot] autorelease];
                     [image release];
                 }
