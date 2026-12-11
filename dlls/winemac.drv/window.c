@@ -29,7 +29,6 @@
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <pthread.h>
-#include <unistd.h>
 #define GetCurrentThread Mac_GetCurrentThread
 #define LoadResource Mac_LoadResource
 #include <CoreServices/CoreServices.h>
@@ -568,75 +567,6 @@ static unsigned int get_desktop_layer_z_order(HWND hwnd)
 }
 
 
-/* Drawable surfaces exported from D3DMetal/DXMT are published by a small
- * Wine worker thread.  nextDrawable runs on a Metal presenter thread where
- * calling into the wineserver is not safe, and the Cocoa main run loop may be
- * busy while the application renders. */
-static struct list drawable_publish_list = LIST_INIT(drawable_publish_list);
-static pthread_mutex_t drawable_publish_mutex = PTHREAD_MUTEX_INITIALIZER;
-static int drawable_publish_thread_started;
-
-static void CALLBACK drawable_publish_thread_proc(void *arg)
-{
-    for (;;)
-    {
-        struct macdrv_client_surface *iter, *surface = NULL;
-
-        usleep(4000);
-
-        pthread_mutex_lock(&drawable_publish_mutex);
-        LIST_FOR_EACH_ENTRY(iter, &drawable_publish_list, struct macdrv_client_surface, poll_entry)
-        {
-            if (__atomic_load_n(&iter->drawable_surface_pending, __ATOMIC_ACQUIRE))
-            {
-                surface = iter;
-                client_surface_add_ref(&surface->client);
-                break;
-            }
-        }
-        pthread_mutex_unlock(&drawable_publish_mutex);
-
-        if (surface)
-        {
-            macdrv_client_surface_publish_drawable(surface);
-            client_surface_release(&surface->client);
-        }
-    }
-}
-
-static void drawable_publish_track(struct macdrv_client_surface *surface)
-{
-    int start_thread;
-
-    pthread_mutex_lock(&drawable_publish_mutex);
-    list_add_tail(&drawable_publish_list, &surface->poll_entry);
-    start_thread = !drawable_publish_thread_started;
-    if (start_thread) drawable_publish_thread_started = 1;
-    pthread_mutex_unlock(&drawable_publish_mutex);
-
-    if (start_thread)
-    {
-        HANDLE thread = NULL;
-
-        if (NtCreateThreadEx(&thread, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(),
-                             drawable_publish_thread_proc, NULL, 0, 0, 0, 0, NULL) < 0)
-        {
-            pthread_mutex_lock(&drawable_publish_mutex);
-            drawable_publish_thread_started = 0;
-            pthread_mutex_unlock(&drawable_publish_mutex);
-        }
-        else
-            NtClose(thread);
-    }
-}
-
-static void drawable_publish_untrack(struct macdrv_client_surface *surface)
-{
-    pthread_mutex_lock(&drawable_publish_mutex);
-    list_remove(&surface->poll_entry);
-    pthread_mutex_unlock(&drawable_publish_mutex);
-}
-
 /***********************************************************************
  *              set_desktop_layer
  *
@@ -669,132 +599,6 @@ static void set_desktop_layer(HWND hwnd, uint32_t context_id, const RECT *rect,
 
     if (status) WARN("set_desktop_layer desktop %p child %p cid %u flags %#x refresh %u failed status %#x\n",
                      desktop, hwnd, context_id, flags, refresh, (unsigned int)status);
-}
-
-
-/***********************************************************************
- *              set_desktop_layer_surface
- *
- * Publish the IOSurface which currently backs the pixels of a registered
- * virtual desktop layer.  The desktop host looks it up with
- * IOSurfaceLookup() and composites it with Metal.
- */
-static void set_desktop_layer_surface(HWND hwnd, const struct vd_layer_surface_info *surface)
-{
-    HWND desktop = NtUserGetDesktopWindow();
-    NTSTATUS status;
-
-    if (!desktop || !hwnd || !surface) return;
-
-    SERVER_START_REQ(set_desktop_layer_surface)
-    {
-        req->desktop = wine_server_user_handle(desktop);
-        req->child = wine_server_user_handle(hwnd);
-        req->surface_id = surface->surface_id;
-        req->surface_width = surface->width;
-        req->surface_height = surface->height;
-        req->surface_stride = surface->stride;
-        req->surface_format = surface->format;
-        req->surface_x = surface->dest_x;
-        req->surface_y = surface->dest_y;
-        req->surface_dest_width = surface->dest_width;
-        req->surface_dest_height = surface->dest_height;
-        req->surface_opaque = surface->opaque;
-        req->surface_seq = surface->seq;
-        status = wine_server_call(req);
-    }
-    SERVER_END_REQ;
-
-    if (status) WARN("set_desktop_layer_surface desktop %p child %p id %u failed status %#x\n",
-                     desktop, hwnd, surface->surface_id, (unsigned int)status);
-}
-
-/* Copy the latest drawable information of a client surface into the window
- * data which is sent to the desktop host. */
-static void update_data_drawable_surface(struct macdrv_win_data *data,
-                                         struct macdrv_client_surface *surface)
-{
-    data->desktop_layer_surface_id = surface->drawable_surface_id;
-    data->desktop_layer_surface_width = surface->drawable_surface_width;
-    data->desktop_layer_surface_height = surface->drawable_surface_height;
-    data->desktop_layer_surface_stride = surface->drawable_surface_stride;
-    data->desktop_layer_surface_format = surface->drawable_surface_format;
-    data->desktop_layer_surface_x = 0;
-    data->desktop_layer_surface_y = 0;
-    data->desktop_layer_surface_dest_width = 0;
-    data->desktop_layer_surface_dest_height = 0;
-    data->desktop_layer_surface_opaque = 1;
-    data->desktop_layer_surface_seq = 0;
-}
-
-/* Called from the D3DMetal/DXMT render thread right after a new drawable has
- * been obtained.  Only records the surface; the drawable publish worker
- * thread turns it into a wineserver request. */
-void macdrv_client_surface_set_drawable_surface(void *client_surface, uint32_t surface_id,
-                                                unsigned int width, unsigned int height,
-                                                unsigned int stride, unsigned int format)
-{
-    struct macdrv_client_surface *surface = client_surface;
-
-    if (!surface || !surface_id) return;
-    surface->drawable_surface_id = surface_id;
-    surface->drawable_surface_width = width;
-    surface->drawable_surface_height = height;
-    surface->drawable_surface_stride = stride;
-    surface->drawable_surface_format = format;
-    __atomic_store_n(&surface->drawable_surface_pending, 1, __ATOMIC_RELEASE);
-}
-
-/* Runs on the drawable publish worker thread because a virtual desktop child
- * has no CLIENT_SURFACE_PRESENTED event, and the Metal presenter thread
- * cannot safely call into the wineserver. */
-void macdrv_client_surface_publish_drawable(void *client_surface)
-{
-    struct macdrv_client_surface *surface = client_surface;
-    struct macdrv_win_data *data;
-    struct vd_layer_surface_info info;
-    HWND toplevel;
-
-    if (!surface) return;
-    if (!__atomic_exchange_n(&surface->drawable_surface_pending, 0, __ATOMIC_ACQUIRE)) return;
-    if (!surface->drawable_surface_id) return;
-
-    toplevel = surface->toplevel;
-    if (!toplevel || !(data = get_win_data(toplevel))) return;
-
-    update_data_drawable_surface(data, surface);
-    data->desktop_layer_surface_client = TRUE;
-
-    info.surface_id = surface->drawable_surface_id;
-    info.width = surface->drawable_surface_width;
-    info.height = surface->drawable_surface_height;
-    info.stride = surface->drawable_surface_stride;
-    info.format = surface->drawable_surface_format;
-    info.dest_x = data->rects.client.left - data->rects.visible.left;
-    info.dest_y = data->rects.client.top - data->rects.visible.top;
-    info.dest_width = data->rects.client.right - data->rects.client.left;
-    info.dest_height = data->rects.client.bottom - data->rects.client.top;
-    if (info.dest_width < 1 || info.dest_height < 1)
-    {
-        /* The window geometry may not have reached this process yet (the
-         * swap chain is created very early).  Use the drawable size and let
-         * the host place it at the top-left of the layer. */
-        info.dest_width = surface->drawable_surface_width;
-        info.dest_height = surface->drawable_surface_height;
-    }
-    info.opaque = 1;
-    data->desktop_layer_surface_opaque = 1;
-    info.seq = ++data->desktop_layer_surface_seq;
-    data->desktop_layer_surface_x = info.dest_x;
-    data->desktop_layer_surface_y = info.dest_y;
-    data->desktop_layer_surface_dest_width = info.dest_width;
-    data->desktop_layer_surface_dest_height = info.dest_height;
-    if (data->desktop_layer_registered)
-        set_desktop_layer_surface(toplevel, &info);
-    else if (getenv("VD_LAYER_DEBUG"))
-        fprintf(stderr, "vd_layer_producer: publish drawable but layer not registered\n");
-
-    release_win_data(data);
 }
 
 
@@ -879,75 +683,8 @@ static void sync_desktop_layer(struct macdrv_win_data *data)
                       get_desktop_layer_z_order(data->hwnd), flags, data->desktop_layer_refresh);
     data->desktop_layer_registered = TRUE;
     update_client_surface_registration(data, TRUE);
-    if (data->desktop_layer_surface_id)
-    {
-        struct vd_layer_surface_info surface;
-
-        surface.surface_id = data->desktop_layer_surface_id;
-        surface.width = data->desktop_layer_surface_width;
-        surface.height = data->desktop_layer_surface_height;
-        surface.stride = data->desktop_layer_surface_stride;
-        surface.format = data->desktop_layer_surface_format;
-        surface.dest_x = data->desktop_layer_surface_x;
-        surface.dest_y = data->desktop_layer_surface_y;
-        surface.dest_width = data->desktop_layer_surface_dest_width;
-        surface.dest_height = data->desktop_layer_surface_dest_height;
-        surface.opaque = data->desktop_layer_surface_opaque;
-        surface.seq = data->desktop_layer_surface_seq;
-        set_desktop_layer_surface(data->hwnd, &surface);
-    }
 }
 
-
-/***********************************************************************
- *              macdrv_set_desktop_layer_surface
- *
- * Called by the window surface flush path after a frame has been written into
- * the layer's shared IOSurface.  Updates the registration so that the desktop
- * host picks up the new surface id.
- */
-void macdrv_set_desktop_layer_surface(HWND hwnd, const struct vd_layer_surface_info *surface)
-{
-    struct macdrv_win_data *data;
-
-    if (!surface || !surface->surface_id) return;
-    if (!(data = get_win_data(hwnd))) return;
-
-    /* The D3D/DXMT drawable is a later, complete image of the window; do not
-     * let a GDI surface flush overwrite it with the empty client area. */
-    if (data->desktop_layer_surface_client)
-    {
-        release_win_data(data);
-        return;
-    }
-
-    if (data->desktop_layer_surface_id == surface->surface_id &&
-        data->desktop_layer_surface_width == surface->width &&
-        data->desktop_layer_surface_height == surface->height &&
-        data->desktop_layer_surface_stride == surface->stride &&
-        data->desktop_layer_surface_format == surface->format)
-    {
-        release_win_data(data);
-        return;
-    }
-
-    data->desktop_layer_surface_id = surface->surface_id;
-    data->desktop_layer_surface_width = surface->width;
-    data->desktop_layer_surface_height = surface->height;
-    data->desktop_layer_surface_stride = surface->stride;
-    data->desktop_layer_surface_format = surface->format;
-    data->desktop_layer_surface_x = 0;
-    data->desktop_layer_surface_y = 0;
-    data->desktop_layer_surface_dest_width = surface->width;
-    data->desktop_layer_surface_dest_height = surface->height;
-    data->desktop_layer_surface_opaque = surface->opaque;
-    data->desktop_layer_surface_seq = surface->seq;
-
-    if (data->desktop_layer_registered)
-        set_desktop_layer_surface(hwnd, surface);
-
-    release_win_data(data);
-}
 
 /***********************************************************************
  *              client_surface_toplevel
@@ -1084,11 +821,6 @@ static void attach_client_surface_to_desktop_layer(struct macdrv_client_surface 
     surface->desktop_layer_rect = data->rects.visible;
     surface->desktop_layer_z = get_desktop_layer_z_order(data->hwnd);
     surface->desktop_layer_registered = data->desktop_layer_registered;
-    if (surface->drawable_surface_id)
-    {
-        update_data_drawable_surface(data, surface);
-        data->desktop_layer_surface_client = TRUE;
-    }
 
     if (changed || tree_changed)
     {
@@ -1211,18 +943,6 @@ static void destroy_desktop_layer(struct macdrv_win_data *data)
     macdrv_destroy_virtual_desktop_layer(data->desktop_layer_context);
     data->desktop_layer_context = 0;
     data->desktop_layer_registered = FALSE;
-    data->desktop_layer_surface_id = 0;
-    data->desktop_layer_surface_width = 0;
-    data->desktop_layer_surface_height = 0;
-    data->desktop_layer_surface_stride = 0;
-    data->desktop_layer_surface_format = 0;
-    data->desktop_layer_surface_x = 0;
-    data->desktop_layer_surface_y = 0;
-    data->desktop_layer_surface_dest_width = 0;
-    data->desktop_layer_surface_dest_height = 0;
-    data->desktop_layer_surface_opaque = 1;
-    data->desktop_layer_surface_seq = 0;
-    data->desktop_layer_surface_client = FALSE;
 }
 
 
@@ -2397,7 +2117,6 @@ static void macdrv_client_surface_destroy(struct client_surface *client)
     struct macdrv_client_surface *surface = impl_from_client_surface(client);
 
     TRACE("%s\n", debugstr_client_surface(client));
-    drawable_publish_untrack(surface);
 
     if (surface->metal_view) macdrv_view_release_metal_view(surface->metal_view);
     if (surface->metal_device) macdrv_release_metal_device(surface->metal_device);
@@ -2430,21 +2149,6 @@ static void macdrv_client_surface_detach(struct client_surface *client)
     }
 
     untrack_client_surface(surface);
-
-    if (surface->toplevel)
-    {
-        if ((data = get_win_data(surface->toplevel)))
-        {
-            if (data->desktop_layer_surface_id == surface->drawable_surface_id)
-            {
-                data->desktop_layer_surface_client = FALSE;
-                data->desktop_layer_surface_id = 0;
-                data->desktop_layer_surface_dest_width = 0;
-                data->desktop_layer_surface_dest_height = 0;
-            }
-            release_win_data(data);
-        }
-    }
 
     if (surface->cocoa_view)
     {
@@ -2504,21 +2208,6 @@ static void macdrv_client_surface_present(struct client_surface *client, HDC hdc
     {
         if (toplevel_data->desktop_layer_context && !surface->desktop_layer_attached)
             attach_client_surface_to_desktop_layer(surface, toplevel_data, FALSE);
-
-        if (__atomic_exchange_n(&surface->drawable_surface_pending, 0, __ATOMIC_ACQUIRE) &&
-            surface->drawable_surface_id)
-        {
-            struct vd_layer_surface_info info;
-
-            update_data_drawable_surface(toplevel_data, surface);
-            info.surface_id = surface->drawable_surface_id;
-            info.width = surface->drawable_surface_width;
-            info.height = surface->drawable_surface_height;
-            info.stride = surface->drawable_surface_stride;
-            info.format = surface->drawable_surface_format;
-            if (toplevel_data->desktop_layer_registered)
-                set_desktop_layer_surface(toplevel, &info);
-        }
         release_win_data(toplevel_data);
     }
 }
@@ -2544,14 +2233,11 @@ struct macdrv_client_surface *macdrv_client_surface_create(HWND hwnd)
         return NULL;
 
     list_init(&surface->entry);
-    list_init(&surface->poll_entry);
-    surface->toplevel = toplevel;
     surface->cocoa_view = macdrv_create_view(cgrect_from_rect(rect));
     macdrv_set_view_hidden(surface->cocoa_view, TRUE);
     macdrv_set_view_client_surface(surface->cocoa_view, surface);
 
     track_client_surface(surface);
-    drawable_publish_track(surface);
     macdrv_client_surface_update(&surface->client);
     macdrv_client_surface_present(&surface->client, 0);
 
@@ -3093,15 +2779,8 @@ static void sync_desktop_layers(HWND hwnd, unsigned int since_seq)
         CGRect rect = { { layer->rect.left, layer->rect.top },
                         { layer->rect.right - layer->rect.left,
                           layer->rect.bottom - layer->rect.top } };
-        struct vd_layer_surface_info surface;
         BOOL visible = !!(layer->flags & DESKTOP_LAYER_FLAG_VISIBLE);
         BOOL known = FALSE;
-
-        surface.surface_id = layer->surface_id;
-        surface.width = layer->surface_width;
-        surface.height = layer->surface_height;
-        surface.stride = layer->surface_stride;
-        surface.format = layer->surface_format;
 
         if ((layer->flags & DESKTOP_LAYER_FLAG_REMOVE) || !layer->context_id) continue;
 
@@ -3132,14 +2811,14 @@ static void sync_desktop_layers(HWND hwnd, unsigned int since_seq)
                 hosted_layer_refreshes[j] = layer->refresh;
             }
             refreshes[context_count] = layer->refresh;
-            macdrv_host_layer_update(layer->context_id, rect, layer->z_order, visible, &surface);
+            macdrv_host_layer_update(layer->context_id, rect, layer->z_order, visible);
         }
         else
         {
-            macdrv_host_layer_add(layer->context_id, rect, layer->z_order, &surface);
+            macdrv_host_layer_add(layer->context_id, rect, layer->z_order);
             refreshes[context_count] = layer->refresh;
             if (!visible)
-                macdrv_host_layer_update(layer->context_id, rect, layer->z_order, FALSE, &surface);
+                macdrv_host_layer_update(layer->context_id, rect, layer->z_order, FALSE);
         }
         contexts[context_count++] = layer->context_id;
     }
@@ -3194,7 +2873,7 @@ static void sync_desktop_layers(HWND hwnd, unsigned int since_seq)
 void macdrv_add_remote_layer(void *window, uint32_t context_id, CGRect frame)
 {
     macdrv_host_layer_set_window(window);
-    macdrv_host_layer_add(context_id, frame, 0, NULL);
+    macdrv_host_layer_add(context_id, frame, 0);
 }
 
 

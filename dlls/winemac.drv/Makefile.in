@@ -9,7 +9,6 @@ UNIX_LIBS    = \
 	-framework CoreVideo \
 	-framework Foundation \
 	-framework IOKit \
-	-framework IOSurface \
 	-framework Metal \
 	-framework OpenGL \
 	-framework QuartzCore \
@@ -41,7 +40,6 @@ SOURCES = \
 	systray.c \
 	vd_layer_host.c \
 	vd_layer_producer.c \
-	vd_metal_host.m \
 	vd_ime.c \
 	vulkan.c \
 	window.c \

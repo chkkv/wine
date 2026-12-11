@@ -48,7 +48,6 @@ struct macdrv_window_surface
     struct window_surface   header;
     macdrv_window           window;
     CGDataProviderRef       provider;
-    unsigned int            surface_seq;
 };
 
 static struct macdrv_window_surface *get_mac_surface(struct window_surface *surface);
@@ -128,28 +127,11 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
         {
             BOOL opaque = !window_surface->alpha_mask;
 
-            /* Preferred path: the producer writes the pixels into a global
-             * IOSurface.  The desktop host looks it up and composites it with
-             * Metal.  On the legacy compositor the producer uploads into a CA
-             * Metal drawable instead and surface_id stays zero. */
-            struct vd_layer_surface_info shared;
-
-            if (macdrv_update_virtual_desktop_layer_pixels(layer_context, color_bits,
-                                                           stride, width, height, opaque,
-                                                           &shared))
-            {
-                if (shared.surface_id)
-                {
-                    shared.dest_x = 0;
-                    shared.dest_y = 0;
-                    shared.dest_width = width;
-                    shared.dest_height = height;
-                    shared.opaque = opaque;
-                    shared.seq = ++surface->surface_seq;
-                    macdrv_set_desktop_layer_surface(window_surface->hwnd, &shared);
-                }
-            }
-            else
+            /* Preferred path: the producer writes the pixels straight into
+             * the IOSurface backing a Metal drawable, and the window server
+             * composites that GPU surface.  No CGImage is involved. */
+            if (!macdrv_update_virtual_desktop_layer_pixels(layer_context, color_bits,
+                                                            stride, width, height, opaque))
             {
                 image = CGImageCreate(width, height, 8, 32, stride, colorspace,
                                       alpha_info | kCGBitmapByteOrder32Little, surface->provider,

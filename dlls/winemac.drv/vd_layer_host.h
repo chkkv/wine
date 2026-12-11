@@ -24,8 +24,6 @@
 #include <stdint.h>
 #include <CoreGraphics/CoreGraphics.h>
 
-#include "vd_layer_surface.h"
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -41,10 +39,8 @@ extern "C" {
  * z orders the hosted layers back-to-front: a larger z is closer to the
  * viewer.  Ties keep their insertion order.
  */
-void macdrv_host_layer_add(uint32_t context_id, CGRect rect, unsigned int z,
-                           const struct vd_layer_surface_info *surface);
-void macdrv_host_layer_update(uint32_t context_id, CGRect rect, unsigned int z, int visible,
-                              const struct vd_layer_surface_info *surface);
+void macdrv_host_layer_add(uint32_t context_id, CGRect rect, unsigned int z);
+void macdrv_host_layer_update(uint32_t context_id, CGRect rect, unsigned int z, int visible);
 void macdrv_host_layer_remove(uint32_t context_id);
 void macdrv_host_layer_update_all(void);
 

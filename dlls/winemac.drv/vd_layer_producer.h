@@ -25,8 +25,6 @@
 #include <stdint.h>
 #include <CoreGraphics/CoreGraphics.h>
 
-#include "vd_layer_surface.h"
-
 /*
  * Client side (the process which owns a Win32 window) of the cross-process
  * virtual desktop compositor.
@@ -94,8 +92,7 @@ void macdrv_layer_context_detach_view(void *view);
  * context contents scale.
  */
 int macdrv_update_layer_pixels(uint32_t cid, const void *pixels, size_t stride,
-                               unsigned int width, unsigned int height, int opaque,
-                               struct vd_layer_surface_info *surface);
+                               unsigned int width, unsigned int height, int opaque);
 
 /* Replace the contents of the layer context @cid with @image and resize its
  * root layer to @bounds.

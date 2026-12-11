@@ -104,17 +104,6 @@ struct window
     unsigned int     layer_z_order;   /* layer z-order */
     unsigned int     layer_flags;     /* DESKTOP_LAYER_FLAG_* */
     unsigned int     layer_refresh;   /* producer layer tree generation */
-    unsigned int     layer_surface_id;     /* IOSurfaceID of the layer content */
-    unsigned int     layer_surface_width;  /* IOSurface width in device pixels */
-    unsigned int     layer_surface_height; /* IOSurface height in device pixels */
-    unsigned int     layer_surface_stride; /* IOSurface bytes per row */
-    unsigned int     layer_surface_format; /* IOSurface pixel format */
-    int              layer_surface_x;      /* destination x inside the layer */
-    int              layer_surface_y;      /* destination y inside the layer */
-    unsigned int     layer_surface_dest_width;  /* destination width inside the layer */
-    unsigned int     layer_surface_dest_height; /* destination height inside the layer */
-    unsigned int     layer_surface_opaque;      /* alpha channel is meaningful when zero */
-    unsigned int     layer_surface_seq;         /* producer frame sequence */
     unsigned int     layer_seq;       /* layer change sequence (desktop windows only) */
 };
 
@@ -705,18 +694,6 @@ static struct window *create_window( struct window *parent, struct window *owner
     win->layer_rect = empty_rect;
     win->layer_z_order = 0;
     win->layer_flags = 0;
-    win->layer_refresh = 0;
-    win->layer_surface_id = 0;
-    win->layer_surface_width = 0;
-    win->layer_surface_height = 0;
-    win->layer_surface_stride = 0;
-    win->layer_surface_format = 0;
-    win->layer_surface_x = 0;
-    win->layer_surface_y = 0;
-    win->layer_surface_dest_width = 0;
-    win->layer_surface_dest_height = 0;
-    win->layer_surface_opaque = 0;
-    win->layer_surface_seq = 0;
     win->layer_seq = 0;
     list_init( &win->layers );
     list_init( &win->layer_entry );
@@ -2183,17 +2160,6 @@ static void desktop_layer_forget( struct window *child )
     child->layer_z_order = 0;
     child->layer_flags = 0;
     child->layer_refresh = 0;
-    child->layer_surface_id = 0;
-    child->layer_surface_width = 0;
-    child->layer_surface_height = 0;
-    child->layer_surface_stride = 0;
-    child->layer_surface_format = 0;
-    child->layer_surface_x = 0;
-    child->layer_surface_y = 0;
-    child->layer_surface_dest_width = 0;
-    child->layer_surface_dest_height = 0;
-    child->layer_surface_opaque = 0;
-    child->layer_surface_seq = 0;
 }
 
 /* clean up all layer registrations of a window being destroyed */
@@ -2513,52 +2479,6 @@ DECL_HANDLER(set_desktop_layer)
 }
 
 
-/* update the shared IOSurface backing a virtual desktop layer */
-DECL_HANDLER(set_desktop_layer_surface)
-{
-    struct window *desktop, *child;
-
-    if (!(desktop = get_window( req->desktop ))) return;
-    if (!is_desktop_window( desktop ))
-    {
-        set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
-        return;
-    }
-
-    if (!(child = get_window( req->child ))) return;
-    if (child->layer_desktop != desktop)
-    {
-        set_win32_error( ERROR_NOT_FOUND );
-        return;
-    }
-
-    if (child->layer_surface_id == req->surface_id &&
-        child->layer_surface_width == req->surface_width &&
-        child->layer_surface_height == req->surface_height &&
-        child->layer_surface_stride == req->surface_stride &&
-        child->layer_surface_format == req->surface_format &&
-        child->layer_surface_x == req->surface_x &&
-        child->layer_surface_y == req->surface_y &&
-        child->layer_surface_dest_width == req->surface_dest_width &&
-        child->layer_surface_dest_height == req->surface_dest_height &&
-        child->layer_surface_opaque == req->surface_opaque &&
-        child->layer_surface_seq == req->surface_seq)
-        return;
-
-    child->layer_surface_id = req->surface_id;
-    child->layer_surface_width = req->surface_width;
-    child->layer_surface_height = req->surface_height;
-    child->layer_surface_stride = req->surface_stride;
-    child->layer_surface_format = req->surface_format;
-    child->layer_surface_x = req->surface_x;
-    child->layer_surface_y = req->surface_y;
-    child->layer_surface_dest_width = req->surface_dest_width;
-    child->layer_surface_dest_height = req->surface_dest_height;
-    child->layer_surface_opaque = req->surface_opaque;
-    child->layer_surface_seq = req->surface_seq;
-    desktop_layer_changed( desktop );
-}
-
 /* get the virtual desktop layers registered on a desktop window */
 DECL_HANDLER(get_desktop_layers)
 {
@@ -2602,17 +2522,6 @@ DECL_HANDLER(get_desktop_layers)
         layers[i].z_order    = child->layer_z_order;
         layers[i].flags      = child->layer_flags;
         layers[i].refresh    = child->layer_refresh;
-        layers[i].surface_id     = child->layer_surface_id;
-        layers[i].surface_width  = child->layer_surface_width;
-        layers[i].surface_height = child->layer_surface_height;
-        layers[i].surface_stride = child->layer_surface_stride;
-        layers[i].surface_format = child->layer_surface_format;
-        layers[i].surface_x = child->layer_surface_x;
-        layers[i].surface_y = child->layer_surface_y;
-        layers[i].surface_dest_width = child->layer_surface_dest_width;
-        layers[i].surface_dest_height = child->layer_surface_dest_height;
-        layers[i].surface_opaque = child->layer_surface_opaque;
-        layers[i].surface_seq = child->layer_surface_seq;
         i++;
     }
     if (!i)

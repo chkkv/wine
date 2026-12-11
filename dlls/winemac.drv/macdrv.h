@@ -202,19 +202,6 @@ struct macdrv_win_data
      * desktop child.  Such windows have no Cocoa window of their own. */
     uint32_t            desktop_layer_context;
     unsigned int        desktop_layer_registered : 1; /* current layer is in the server registry */
-    /* Shared IOSurface carrying the window pixels to the desktop host. */
-    uint32_t            desktop_layer_surface_id;
-    unsigned int        desktop_layer_surface_width;
-    unsigned int        desktop_layer_surface_height;
-    unsigned int        desktop_layer_surface_stride;
-    unsigned int        desktop_layer_surface_format;
-    int                 desktop_layer_surface_x;
-    int                 desktop_layer_surface_y;
-    unsigned int        desktop_layer_surface_dest_width;
-    unsigned int        desktop_layer_surface_dest_height;
-    unsigned int        desktop_layer_surface_opaque;
-    unsigned int        desktop_layer_surface_seq;
-    unsigned int        desktop_layer_surface_client : 1; /* surface comes from a D3D/DXMT drawable */
     /* Generation counter bumped whenever the layer tree of this context
      * changes.  It is sent to the desktop process together with the layer
      * registration; the host re-mounts its CALayerHost when the generation
@@ -240,8 +227,6 @@ struct macdrv_client_surface
     macdrv_metal_device   metal_device;
     macdrv_metal_view     metal_view;
     struct list           entry;         /* entry in toplevel data's client_surfaces */
-    struct list           poll_entry;    /* entry in the drawable-publish poll list */
-    HWND                  toplevel;      /* toplevel window of client.hwnd */
     struct macdrv_win_data *tracked_data; /* toplevel data it is linked in, or NULL */
     unsigned int          desktop_layer_attached : 1; /* layer tree is in the virtual desktop CAContext */
     unsigned int          desktop_layer_registered : 1; /* desktop layer was in the server list */
@@ -252,16 +237,6 @@ struct macdrv_client_surface
     RECT                  desktop_layer_rect;         /* registered visible rect */
     unsigned int          desktop_layer_z;            /* registered z order */
     unsigned int          desktop_layer_refresh;      /* last layer-tree generation */
-
-    /* Latest drawable exported by D3DMetal/DXMT (see WineMetalLayer).  The
-     * render thread stores these fields and raises the pending flag; the
-     * window owner thread consumes them in macdrv_client_surface_present(). */
-    uint32_t              drawable_surface_id;
-    unsigned int          drawable_surface_width;
-    unsigned int          drawable_surface_height;
-    unsigned int          drawable_surface_stride;
-    unsigned int          drawable_surface_format;
-    unsigned int          drawable_surface_pending;
 };
 
 static inline struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client)
@@ -271,11 +246,6 @@ static inline struct macdrv_client_surface *impl_from_client_surface(struct clie
 
 extern struct macdrv_client_surface *macdrv_client_surface_create(HWND hwnd);
 extern void macdrv_client_surface_presented(const macdrv_event *event);
-extern void macdrv_set_desktop_layer_surface(HWND hwnd, const struct vd_layer_surface_info *surface);
-extern void macdrv_client_surface_set_drawable_surface(void *client_surface, uint32_t surface_id,
-                                                       unsigned int width, unsigned int height,
-                                                       unsigned int stride, unsigned int format);
-extern void macdrv_client_surface_publish_drawable(void *client_surface);
 
 extern struct macdrv_win_data *get_win_data(HWND hwnd);
 extern void release_win_data(struct macdrv_win_data *data);

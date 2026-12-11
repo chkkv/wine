@@ -285,17 +285,6 @@ struct desktop_layer
     unsigned int   z_order;      /* z-order of the layer */
     unsigned int   flags;        /* DESKTOP_LAYER_FLAG_* */
     unsigned int   refresh;      /* producer layer tree generation */
-    unsigned int   surface_id;   /* IOSurfaceID of the composited content, 0 if none */
-    unsigned int   surface_width;  /* IOSurface width in device pixels */
-    unsigned int   surface_height; /* IOSurface height in device pixels */
-    unsigned int   surface_stride; /* IOSurface bytes per row */
-    unsigned int   surface_format; /* IOSurface pixel format (Metal MTLPixelFormat) */
-    int            surface_x;      /* destination x inside the layer, device pixels */
-    int            surface_y;      /* destination y inside the layer, device pixels */
-    unsigned int   surface_dest_width;  /* destination width inside the layer */
-    unsigned int   surface_dest_height; /* destination height inside the layer */
-    unsigned int   surface_opaque;      /* alpha channel is meaningful when zero */
-    unsigned int   surface_seq;         /* producer frame sequence */
 };
 
 /* structure for parameters of async I/O calls */
@@ -2671,24 +2660,6 @@ enum message_type
 /* set_desktop_layer flags */
 #define DESKTOP_LAYER_FLAG_VISIBLE  0x01  /* layer is visible */
 #define DESKTOP_LAYER_FLAG_REMOVE   0x02  /* remove the layer registration */
-
-
-/* Update the shared IOSurface backing a virtual desktop layer */
-@REQ(set_desktop_layer_surface)
-    user_handle_t  desktop;      /* handle to the desktop window */
-    user_handle_t  child;        /* handle to the child window */
-    unsigned int   surface_id;   /* IOSurfaceID of the composited content, 0 if none */
-    unsigned int   surface_width;  /* IOSurface width in device pixels */
-    unsigned int   surface_height; /* IOSurface height in device pixels */
-    unsigned int   surface_stride; /* IOSurface bytes per row */
-    unsigned int   surface_format; /* IOSurface pixel format (Metal MTLPixelFormat) */
-    int            surface_x;      /* destination x inside the layer, device pixels */
-    int            surface_y;      /* destination y inside the layer, device pixels */
-    unsigned int   surface_dest_width;  /* destination width inside the layer */
-    unsigned int   surface_dest_height; /* destination height inside the layer */
-    unsigned int   surface_opaque;      /* alpha channel is meaningful when zero */
-    unsigned int   surface_seq;         /* producer frame sequence */
-@END
 
 
 /* Get the virtual desktop layers registered on a desktop window */

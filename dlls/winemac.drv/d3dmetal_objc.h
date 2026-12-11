@@ -21,21 +21,8 @@
 #if defined(__x86_64__)
 
 #import <QuartzCore/QuartzCore.h>
-#import <IOSurface/IOSurface.h>
 
 @interface WineMetalLayer : CAMetalLayer
-
-/* The client_surface which owns this layer, set when the layer is created.
- * The layer can be used without an NSWindow (a virtual desktop child), so it
- * cannot rely on walking the AppKit view hierarchy to find its window. */
-@property (nonatomic, assign) void *wineClientSurface;
-
-/* Global IOSurface holding a copy of the last drawable.  CAMetalLayer
- * drawables are not global IOSurfaces, so the desktop process cannot look
- * them up directly. */
-@property (nonatomic, assign) IOSurfaceRef publishSurface;
-@property (nonatomic, assign) id<MTLTexture> publishTexture;
-@property (nonatomic, assign) id<MTLCommandQueue> publishQueue;
 
 @end
 

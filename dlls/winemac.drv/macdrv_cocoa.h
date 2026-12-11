@@ -67,7 +67,6 @@
 #include <stdbool.h>
 
 #include "macdrv_res.h"
-#include "vd_layer_surface.h"
 
 
 /* Must match the values of Cocoa's NSDragOperation enum. */
@@ -286,8 +285,7 @@ extern CGRect macdrv_get_virtual_desktop_screen_rect(void);
 extern uint32_t macdrv_create_virtual_desktop_layer(double contents_scale);
 extern int macdrv_update_virtual_desktop_layer_pixels(uint32_t context_id, const void *pixels,
                                                       size_t stride, unsigned int width,
-                                                      unsigned int height, int opaque,
-                                                      struct vd_layer_surface_info *surface);
+                                                      unsigned int height, int opaque);
 extern void macdrv_update_virtual_desktop_layer(uint32_t context_id, CGImageRef image, CGRect bounds);
 extern void macdrv_update_virtual_desktop_layer_scale(double contents_scale);
 extern void macdrv_destroy_virtual_desktop_layer(uint32_t context_id);
@@ -571,10 +569,6 @@ extern macdrv_metal_layer macdrv_view_get_metal_layer(macdrv_metal_view v);
 extern void macdrv_view_release_metal_view(macdrv_metal_view v);
 extern void *macdrv_get_view_d3dmetal_client_surface(macdrv_view v);
 extern void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface);
-extern void macdrv_client_surface_set_drawable_surface(void *client_surface, uint32_t surface_id,
-                                                       unsigned int width, unsigned int height,
-                                                       unsigned int stride, unsigned int format);
-extern void macdrv_client_surface_publish_drawable(void *client_surface);
 extern bool macdrv_get_view_backing_size(macdrv_view v, int backing_size[2]);
 extern void macdrv_set_view_backing_size(macdrv_view v, const int backing_size[2]);
 extern uint32_t macdrv_window_background_color(void);
