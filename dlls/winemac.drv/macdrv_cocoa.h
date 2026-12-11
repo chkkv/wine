@@ -317,18 +317,7 @@ enum {
     WINDOW_MINIMIZE_REQUESTED,
     WINDOW_RESIZE_ENDED,
     WINDOW_RESTORE_REQUESTED,
-    EDIT_MENU_COMMAND,
     NUM_EVENT_TYPES
-};
-
-enum {
-    EDIT_COMMAND_UNDO,
-    EDIT_COMMAND_REDO,
-    EDIT_COMMAND_CUT,
-    EDIT_COMMAND_COPY,
-    EDIT_COMMAND_PASTE,
-    EDIT_COMMAND_DELETE,
-    EDIT_COMMAND_SELECT_ALL,
 };
 
 enum {
@@ -352,9 +341,6 @@ typedef struct macdrv_event {
         struct {
             void           *client_surface;
         }                                           client_surface_presented;
-        struct {
-            unsigned int    command;
-        }                                           edit_menu_command;
         struct {
             bool activating;
         }                                           displays_changed;
@@ -619,7 +605,6 @@ extern pthread_mutex_t ime_composition_rect_mutex;
 extern CGRect ime_composition_rect;
 extern void macdrv_clear_ime_text(void);
 
-extern void macdrv_edit_menu_command(unsigned int command);
 extern void macdrv_add_remote_layer(void *window, uint32_t context_id, CGRect frame);
 
 #endif  /* __WINE_MACDRV_COCOA_H */

@@ -989,44 +989,6 @@ static void macdrv_send_keyboard_input(HWND hwnd, WORD vkey, WORD scan, unsigned
 }
 
 
-void macdrv_edit_menu_command(unsigned int command)
-{
-    static const struct
-    {
-        WORD vkey;
-        WORD scan;
-        BOOL shift;
-        BOOL extended;
-    } commands[] =
-    {
-        { 'Z', 0x2c, FALSE, FALSE },  /* undo */
-        { 'Z', 0x2c, TRUE,  FALSE },  /* redo */
-        { 'X', 0x2d, FALSE, FALSE },  /* cut */
-        { 'C', 0x2e, FALSE, FALSE },  /* copy */
-        { 'V', 0x2f, FALSE, FALSE },  /* paste */
-        { VK_DELETE, 0x53, FALSE, TRUE },  /* delete */
-        { 'A', 0x1e, FALSE, FALSE },  /* select all */
-    };
-    unsigned int time;
-    unsigned int flags;
-
-    if (command >= ARRAY_SIZE(commands)) return;
-
-    time = NtGetTickCount();
-    flags = (commands[command].extended ? KEYEVENTF_EXTENDEDKEY : 0);
-
-    macdrv_send_keyboard_input(NULL, VK_CONTROL, 0x1d, 0, time);
-    if (commands[command].shift)
-        macdrv_send_keyboard_input(NULL, VK_SHIFT, 0x2a, 0, time);
-    macdrv_send_keyboard_input(NULL, commands[command].vkey, commands[command].scan, flags, time);
-    macdrv_send_keyboard_input(NULL, commands[command].vkey, commands[command].scan,
-                               flags | KEYEVENTF_KEYUP, time);
-    if (commands[command].shift)
-        macdrv_send_keyboard_input(NULL, VK_SHIFT, 0x2a, KEYEVENTF_KEYUP, time);
-    macdrv_send_keyboard_input(NULL, VK_CONTROL, 0x1d, KEYEVENTF_KEYUP, time);
-}
-
-
 /***********************************************************************
  *           update_modifier_state
  */
