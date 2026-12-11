@@ -38,7 +38,7 @@ extern void release_clipboard_owner( HWND hwnd );
 
 /* cursoricon.c */
 extern BOOL process_wine_setcursor( HWND hwnd, HWND window, HCURSOR handle );
-extern void user_driver_show_cursor( BOOL visible );
+extern void user_driver_show_cursor( BOOL visible, HCURSOR cursor );
 extern HICON alloc_cursoricon_handle( BOOL is_icon );
 extern ULONG_PTR get_icon_param( HICON handle );
 extern ULONG_PTR set_icon_param( HICON handle, const struct free_icon_params *params );

@@ -124,6 +124,7 @@ enum {
     - (NSPoint) flippedMouseLocation:(NSPoint)point;
 
     - (WineWindow*) frontWineWindow;
+    - (void) setCursorObject:(NSCursor*)newCursor;
     - (void) adjustWindowLevels;
     - (void) updateFullscreenWindows;
 

@@ -218,7 +218,7 @@ struct gdi_dc_funcs
 };
 
 /* increment this when you change the DC function table */
-#define WINE_GDI_DRIVER_VERSION 109
+#define WINE_GDI_DRIVER_VERSION 110
 
 #define GDI_PRIORITY_NULL_DRV        0  /* null driver */
 #define GDI_PRIORITY_FONT_DRV      100  /* any font driver */
@@ -440,9 +440,11 @@ struct user_driver_funcs
     /* thread management */
     void    (*pThreadDetach)(void);
     /* cursor visibility notification; called when ShowCursor() changes the
-     * display count or SetCursor() changes the cursor handle.  Drivers which
-     * do not own the display cursor can leave this NULL. */
-    void    (*pShowCursor)(BOOL);
+     * display count or SetCursor() changes the cursor handle.  The handle is
+     * the process's current cursor (possibly NULL), so a driver which does
+     * not own the display cursor can publish a custom cursor bitmap as well.
+     * Drivers which do not own the display cursor can leave this NULL. */
+    void    (*pShowCursor)(BOOL, HCURSOR);
 };
 
 W32KAPI void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version );

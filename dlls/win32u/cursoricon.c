@@ -103,7 +103,7 @@ INT WINAPI NtUserShowCursor( BOOL show )
     /* A virtual desktop window belongs to another process, which would not
      * see this show count change through WM_WINE_SETCURSOR.  Let the display
      * driver publish the new visibility for that process instead. */
-    user_driver_show_cursor( count >= 0 );
+    user_driver_show_cursor( count >= 0, NtUserGetCursor() );
     return count;
 }
 
@@ -135,7 +135,7 @@ HCURSOR WINAPI NtUserSetCursor( HCURSOR cursor )
     /* As with ShowCursor(), a virtual desktop's Cocoa window is owned by the
      * desktop process, so publish the new visibility/handle instead of
      * expecting WM_WINE_SETCURSOR to reach a window of this process. */
-    user_driver_show_cursor( show_count >= 0 && cursor != NULL );
+    user_driver_show_cursor( show_count >= 0 && cursor != NULL, cursor );
 
     check_for_events( QS_INPUT );
 

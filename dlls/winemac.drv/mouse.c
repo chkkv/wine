@@ -28,6 +28,7 @@
 
 #define OEMRESOURCE
 #include "macdrv.h"
+#include "winternl.h"
 #include "wine/server.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(cursor);
@@ -35,6 +36,24 @@ WINE_DEFAULT_DEBUG_CHANNEL(cursor);
 
 static pthread_mutex_t cursor_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 static CFMutableDictionaryRef cursor_cache;
+
+struct vd_custom_cursor_cache
+{
+    struct list entry;
+    HCURSOR cursor;
+    UINT width;
+    UINT height;
+    INT hot_x;
+    INT hot_y;
+    UINT generation;    /* generation last written for this bitmap */
+    BYTE *pixels;       /* width * height premultiplied BGRA */
+};
+
+static struct list vd_custom_cursor_cache = LIST_INIT(vd_custom_cursor_cache);
+
+static void free_vd_custom_cursor(struct vd_custom_cursor_cache *entry);
+static unsigned int current_capture_state(void);
+static BOOL virtual_desktop_cursor_shown(void);
 
 
 struct system_cursors
@@ -711,11 +730,15 @@ cleanup:
  */
 void macdrv_DestroyCursorIcon(HCURSOR cursor)
 {
+    struct vd_custom_cursor_cache *entry, *next;
+
     TRACE("cursor %p\n", cursor);
 
     pthread_mutex_lock(&cursor_cache_mutex);
     if (cursor_cache)
         CFDictionaryRemoveValue(cursor_cache, cursor);
+    LIST_FOR_EACH_ENTRY_SAFE(entry, next, &vd_custom_cursor_cache, struct vd_custom_cursor_cache, entry)
+        if (entry->cursor == cursor) free_vd_custom_cursor(entry);
     pthread_mutex_unlock(&cursor_cache_mutex);
 }
 
@@ -916,6 +939,49 @@ static unsigned int current_capture_state(void)
     return VD_CURSOR_CAPTURE_NONE;
 }
 
+/* Whether the ShowCursor() count still allows the cursor to be visible.
+ * SetCursor() must not override a pending ShowCursor(FALSE), otherwise a
+ * game which hides the cursor for capture would make it reappear on the
+ * next WM_SETCURSOR. */
+static BOOL virtual_desktop_cursor_shown(void)
+{
+    CURSORINFO info;
+
+    info.cbSize = sizeof(info);
+    if (!NtUserGetCursorInfo(&info)) return TRUE;
+    return !!(info.flags & CURSOR_SHOWING);
+}
+
+static BOOL process_alive(unsigned int pid)
+{
+    CLIENT_ID client_id = { (HANDLE)(ULONG_PTR)pid, 0 };
+    OBJECT_ATTRIBUTES attr;
+    HANDLE handle;
+
+    InitializeObjectAttributes(&attr, NULL, 0, NULL, NULL);
+    if (NtOpenProcess(&handle, PROCESS_QUERY_LIMITED_INFORMATION, &attr, &client_id)) return FALSE;
+    NtClose(handle);
+    return TRUE;
+}
+
+/* A hidden cursor is stale if the desktop-wide show count allows a visible
+ * cursor and either another cursor was set since, or the process which
+ * published the hidden state has exited.  The latter catches a game which
+ * called SetCursor(NULL)/ShowCursor(FALSE) and then crashed: its negative
+ * show count is gone, so the hidden state must not outlive it.  An
+ * intentional SetCursor(NULL) from a live process stays hidden. */
+static BOOL virtual_desktop_cursor_hidden_is_stale(unsigned int owner_pid)
+{
+    CURSORINFO info;
+
+    info.cbSize = sizeof(info);
+    if (!NtUserGetCursorInfo(&info)) return FALSE;
+    if (!(info.flags & CURSOR_SHOWING)) return FALSE;
+    if (info.hCursor != 0) return TRUE;
+    if (!owner_pid) return FALSE;
+    return !process_alive(owner_pid);
+}
+
 /***********************************************************************
  *              SetCapture (MACDRV.@)
  */
@@ -932,12 +998,12 @@ static unsigned int current_capture_state(void)
      * used for window moves and menu loops are internal to this process. */
     if (!(flags & (GUI_INMOVESIZE | GUI_INMENUMODE)) && macdrv_is_virtual_desktop())
     {
-        unsigned int id = 0, capture;
+        unsigned int id = 0, capture, custom_generation = 0;
         BOOL visible = TRUE;
 
-        macdrv_load_virtual_desktop_cursor(&id, &visible, &capture);
+        macdrv_load_virtual_desktop_cursor(&id, &visible, &capture, &custom_generation, NULL);
         macdrv_publish_virtual_desktop_cursor(id, visible,
-            hwnd ? VD_CURSOR_CAPTURE_HELD : VD_CURSOR_CAPTURE_RELEASED);
+            hwnd ? VD_CURSOR_CAPTURE_HELD : VD_CURSOR_CAPTURE_RELEASED, custom_generation);
     }
 
     if (!thread_data) return;
@@ -966,6 +1032,563 @@ static BOOL get_icon_info(HICON handle, ICONINFOEXW *ret)
     ret->szModName[module.Length] = 0;
     ret->szResName[res_name.Length] = 0;
     return TRUE;
+}
+
+
+/***********************************************************************
+ *              custom virtual desktop cursor
+ *
+ * A custom cursor cannot be represented by one of the standard cursor ids.
+ * The process which receives the HCURSOR renders its bitmaps to 32bpp
+ * premultiplied BGRA and publishes them in a named shared memory section;
+ * the desktop window properties carry the generation of that bitmap next to
+ * the usual id/visibility/capture state.  The desktop process -- the only
+ * one which owns a Cocoa window -- builds an NSCursor from the published
+ * image.  Invalid or stale custom data falls back to the arrow cursor and
+ * never hides the cursor.
+ *
+ * Custom cursors are published by the process which called SetCursor(), so
+ * several processes can race.  A named mutex serializes access to the
+ * section; the owner pid and generation stored in it tell a publisher
+ * whether its cached bitmap is still the one in the section.
+ */
+#define VD_CUSTOM_CURSOR_MAGIC   0x43435644  /* 'VDCC' */
+#define VD_CUSTOM_CURSOR_VERSION 1
+#define VD_CUSTOM_CURSOR_MAX_DIM 512
+
+static BOOL init_vd_custom_cursor_name(UNICODE_STRING *name, WCHAR *buffer, const char *suffix)
+{
+    char ascii[128];
+    int len = snprintf(ascii, sizeof(ascii), "\\Sessions\\%u\\BaseNamedObjects\\%s",
+                       NtCurrentTeb()->Peb->SessionId, suffix);
+
+    if (len < 0 || len >= sizeof(ascii)) return FALSE;
+    name->Buffer = buffer;
+    name->Length = len * sizeof(WCHAR);
+    name->MaximumLength = (len + 1) * sizeof(WCHAR);
+    asciiz_to_unicode(buffer, ascii);
+    return TRUE;
+}
+
+struct vd_custom_cursor_shared
+{
+    UINT32 magic;
+    UINT32 version;
+    UINT32 generation;
+    UINT32 owner_pid;
+    UINT32 width;
+    UINT32 height;
+    INT32  hot_x;
+    INT32  hot_y;
+    UINT32 stride;
+    UINT32 reserved[6];
+    BYTE   pixels[VD_CUSTOM_CURSOR_MAX_DIM * VD_CUSTOM_CURSOR_MAX_DIM * 4];
+};
+
+static pthread_mutex_t vd_custom_cursor_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+static HANDLE vd_custom_cursor_section;
+static HANDLE vd_custom_cursor_shared_mutex;
+static struct vd_custom_cursor_shared *vd_custom_cursor_shared;
+static BOOL vd_custom_cursor_mapping_failed;
+
+static BOOL ensure_vd_custom_cursor_mapping(void)
+{
+    WCHAR mutex_nameW[128], section_nameW[128];
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attr;
+    LARGE_INTEGER size;
+    SIZE_T view_size = 0;
+    NTSTATUS status;
+    BOOL ret = FALSE;
+
+    pthread_mutex_lock(&vd_custom_cursor_init_mutex);
+    if (vd_custom_cursor_shared)
+    {
+        pthread_mutex_unlock(&vd_custom_cursor_init_mutex);
+        return TRUE;
+    }
+    if (vd_custom_cursor_mapping_failed)
+    {
+        pthread_mutex_unlock(&vd_custom_cursor_init_mutex);
+        return FALSE;
+    }
+
+    if (!init_vd_custom_cursor_name(&name, mutex_nameW, "WineVirtualDesktopCursorMutex"))
+    {
+        vd_custom_cursor_mapping_failed = TRUE;
+        goto done;
+    }
+    InitializeObjectAttributes(&attr, &name, OBJ_OPENIF | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    status = NtCreateMutant(&vd_custom_cursor_shared_mutex, MUTEX_ALL_ACCESS, &attr, FALSE);
+    if (!NT_SUCCESS(status))
+    {
+        WARN("failed to create custom cursor mutex, status %#x\n", status);
+        vd_custom_cursor_mapping_failed = TRUE;
+        goto done;
+    }
+
+    if (!init_vd_custom_cursor_name(&name, section_nameW, "WineVirtualDesktopCursor"))
+    {
+        NtClose(vd_custom_cursor_shared_mutex);
+        vd_custom_cursor_shared_mutex = 0;
+        vd_custom_cursor_mapping_failed = TRUE;
+        goto done;
+    }
+    InitializeObjectAttributes(&attr, &name, OBJ_OPENIF | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    size.QuadPart = sizeof(*vd_custom_cursor_shared);
+    status = NtCreateSection(&vd_custom_cursor_section, SECTION_ALL_ACCESS, &attr, &size,
+                             PAGE_READWRITE, SEC_COMMIT, 0);
+    if (!NT_SUCCESS(status))
+    {
+        WARN("failed to create custom cursor section, status %#x\n", status);
+        NtClose(vd_custom_cursor_shared_mutex);
+        vd_custom_cursor_shared_mutex = 0;
+        vd_custom_cursor_mapping_failed = TRUE;
+        goto done;
+    }
+
+    status = NtMapViewOfSection(vd_custom_cursor_section, GetCurrentProcess(),
+                                (void **)&vd_custom_cursor_shared, 0, 0, NULL, &view_size,
+                                ViewUnmap, 0, PAGE_READWRITE);
+    if (!NT_SUCCESS(status) || view_size < sizeof(*vd_custom_cursor_shared))
+    {
+        WARN("failed to map custom cursor section, status %#x size %lu\n", status, (unsigned long)view_size);
+        NtClose(vd_custom_cursor_section);
+        NtClose(vd_custom_cursor_shared_mutex);
+        vd_custom_cursor_section = 0;
+        vd_custom_cursor_shared_mutex = 0;
+        vd_custom_cursor_shared = NULL;
+        vd_custom_cursor_mapping_failed = TRUE;
+        goto done;
+    }
+
+    ret = TRUE;
+
+done:
+    pthread_mutex_unlock(&vd_custom_cursor_init_mutex);
+    return ret;
+}
+
+static void lock_vd_custom_cursor_shared(void)
+{
+    NtWaitForSingleObject(vd_custom_cursor_shared_mutex, FALSE, NULL);
+}
+
+static void unlock_vd_custom_cursor_shared(void)
+{
+    NtReleaseMutant(vd_custom_cursor_shared_mutex, NULL);
+}
+
+/* Render the color and mask bitmaps of a custom cursor into top-down
+ * premultiplied BGRA.  The caller owns the returned buffer. */
+static BOOL render_custom_cursor(HCURSOR cursor, BYTE **pixels_ret, UINT *width_ret,
+                                 UINT *height_ret, INT *hot_x_ret, INT *hot_y_ret)
+{
+    ICONINFOEXW info;
+    BITMAP bm;
+    BITMAPINFO *bmi = NULL;
+    HDC hdc = 0;
+    UINT width, height, width_bytes, x, y, i;
+    INT hot_x, hot_y;
+    BYTE *pixels = NULL, *color_bits = NULL, *mask_bits = NULL;
+    size_t color_size = 0, mask_size = 0;
+    BOOL has_alpha = FALSE, ret = FALSE;
+
+    info.cbSize = sizeof(info);
+    if (!get_icon_info(cursor, &info))
+    {
+        WARN("GetIconInfoExW failed for custom cursor %p\n", cursor);
+        return FALSE;
+    }
+
+    if (!NtGdiExtGetObjectW(info.hbmMask, sizeof(bm), &bm))
+    {
+        WARN("GetObject failed for custom cursor mask %p\n", info.hbmMask);
+        goto done;
+    }
+
+    width = bm.bmWidth;
+    height = bm.bmHeight;
+    if (!info.hbmColor) height = max(1, height / 2);
+    if (!width || !height || width > VD_CUSTOM_CURSOR_MAX_DIM || height > VD_CUSTOM_CURSOR_MAX_DIM)
+    {
+        WARN("unsupported custom cursor size %ux%u\n", width, height);
+        goto done;
+    }
+
+    hot_x = info.xHotspot;
+    hot_y = info.yHotspot;
+    if (hot_x < 0 || (UINT)hot_x >= width) hot_x = width / 2;
+    if (hot_y < 0 || (UINT)hot_y >= height) hot_y = height / 2;
+
+    width_bytes = (width + 31) / 32 * 4;
+    mask_size = width_bytes * height;
+    color_size = (size_t)width * height * 4;
+
+    pixels = calloc(1, color_size);
+    mask_bits = malloc(info.hbmColor ? mask_size : mask_size * 2);
+    if (!pixels || !mask_bits)
+    {
+        WARN("out of memory rendering custom cursor\n");
+        goto done;
+    }
+
+    if (!(bmi = malloc(FIELD_OFFSET(BITMAPINFO, bmiColors[256])))) goto done;
+    memset(bmi, 0, FIELD_OFFSET(BITMAPINFO, bmiColors[256]));
+    bmi->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi->bmiHeader.biWidth = width;
+    bmi->bmiHeader.biHeight = info.hbmColor ? -(int)height : -(int)height * 2;
+    bmi->bmiHeader.biPlanes = 1;
+    bmi->bmiHeader.biBitCount = 1;
+    bmi->bmiHeader.biCompression = BI_RGB;
+    bmi->bmiHeader.biSizeImage = mask_size * (info.hbmColor ? 1 : 2);
+    bmi->bmiColors[0].rgbRed = bmi->bmiColors[0].rgbGreen = bmi->bmiColors[0].rgbBlue = 0;
+    bmi->bmiColors[1].rgbRed = bmi->bmiColors[1].rgbGreen = bmi->bmiColors[1].rgbBlue = 0xff;
+    bmi->bmiHeader.biClrUsed = 2;
+
+    if (!(hdc = NtGdiCreateCompatibleDC(0)))
+    {
+        WARN("failed to create DC rendering custom cursor\n");
+        goto done;
+    }
+
+    if (!NtGdiGetDIBitsInternal(hdc, info.hbmMask, 0, info.hbmColor ? height : height * 2,
+                                mask_bits, bmi, DIB_RGB_COLORS, 0, 0))
+    {
+        WARN("GetDIBits failed for custom cursor mask\n");
+        goto done;
+    }
+
+    if (info.hbmColor)
+    {
+        color_bits = malloc(color_size);
+        if (!color_bits) goto done;
+
+        bmi->bmiHeader.biBitCount = 32;
+        bmi->bmiHeader.biHeight = -(int)height;
+        bmi->bmiHeader.biSizeImage = color_size;
+        bmi->bmiHeader.biClrUsed = 0;
+        if (!NtGdiGetDIBitsInternal(hdc, info.hbmColor, 0, height, color_bits, bmi,
+                                    DIB_RGB_COLORS, 0, 0))
+        {
+            WARN("GetDIBits failed for custom cursor color bitmap\n");
+            goto done;
+        }
+
+        for (i = 0; i < width * height; i++)
+            if (color_bits[i * 4 + 3])
+            {
+                has_alpha = TRUE;
+                break;
+            }
+
+        for (y = 0; y < height; y++)
+        {
+            for (x = 0; x < width; x++)
+            {
+                const BYTE *src = &color_bits[((size_t)y * width + x) * 4];
+                BYTE *dst = &pixels[((size_t)y * width + x) * 4];
+                BOOL transparent = !!(mask_bits[(size_t)y * width_bytes + x / 8] & (0x80 >> (x % 8)));
+                BYTE alpha;
+
+                if (transparent) alpha = 0;
+                else if (has_alpha) alpha = src[3];
+                else alpha = 0xff;
+
+                dst[0] = alpha ? (BYTE)(src[0] * alpha / 255) : 0;
+                dst[1] = alpha ? (BYTE)(src[1] * alpha / 255) : 0;
+                dst[2] = alpha ? (BYTE)(src[2] * alpha / 255) : 0;
+                dst[3] = alpha;
+            }
+        }
+    }
+    else
+    {
+        /* The mask of a monochrome cursor holds the AND mask in its first
+         * half and the XOR mask in its second half.  Invert is rendered as
+         * black, like create_monochrome_cursor() does. */
+        for (y = 0; y < height; y++)
+        {
+            const BYTE *and_row = &mask_bits[(size_t)y * width_bytes];
+            const BYTE *xor_row = &mask_bits[(size_t)(y + height) * width_bytes];
+
+            for (x = 0; x < width; x++)
+            {
+                BOOL and_bit = !!(and_row[x / 8] & (0x80 >> (x % 8)));
+                BOOL xor_bit = !!(xor_row[x / 8] & (0x80 >> (x % 8)));
+                BYTE *dst = &pixels[((size_t)y * width + x) * 4];
+
+                if (and_bit && !xor_bit) continue;  /* transparent */
+                if (!and_bit && xor_bit)
+                    dst[0] = dst[1] = dst[2] = 0xff;
+                dst[3] = 0xff;
+            }
+        }
+    }
+
+    *pixels_ret = pixels;
+    *width_ret = width;
+    *height_ret = height;
+    *hot_x_ret = hot_x;
+    *hot_y_ret = hot_y;
+    pixels = NULL;
+    ret = TRUE;
+
+done:
+    free(pixels);
+    free(color_bits);
+    free(mask_bits);
+    free(bmi);
+    if (hdc) NtGdiDeleteObjectApp(hdc);
+    if (info.hbmColor) NtGdiDeleteObjectApp(info.hbmColor);
+    if (info.hbmMask) NtGdiDeleteObjectApp(info.hbmMask);
+    return ret;
+}
+
+static struct vd_custom_cursor_cache *find_vd_custom_cursor(HCURSOR cursor)
+{
+    struct vd_custom_cursor_cache *entry;
+
+    LIST_FOR_EACH_ENTRY(entry, &vd_custom_cursor_cache, struct vd_custom_cursor_cache, entry)
+        if (entry->cursor == cursor) return entry;
+    return NULL;
+}
+
+static void free_vd_custom_cursor(struct vd_custom_cursor_cache *entry)
+{
+    list_remove(&entry->entry);
+    free(entry->pixels);
+    free(entry);
+}
+
+/* Publish a custom cursor bitmap and return TRUE.  Returns FALSE if the
+ * cursor cannot be rendered, in which case the caller uses the arrow. */
+static BOOL publish_virtual_desktop_custom_cursor(HCURSOR cursor, BOOL visible)
+{
+    struct vd_custom_cursor_cache *entry, *existing;
+    BYTE *pixels = NULL;
+    UINT width, height, generation;
+    INT hot_x, hot_y;
+
+    if (!ensure_vd_custom_cursor_mapping()) return FALSE;
+
+    pthread_mutex_lock(&cursor_cache_mutex);
+    entry = find_vd_custom_cursor(cursor);
+    pthread_mutex_unlock(&cursor_cache_mutex);
+
+    if (!entry)
+    {
+        if (!render_custom_cursor(cursor, &pixels, &width, &height, &hot_x, &hot_y))
+            return FALSE;
+
+        if (!(entry = calloc(1, sizeof(*entry))))
+        {
+            free(pixels);
+            return FALSE;
+        }
+        entry->cursor = cursor;
+        entry->pixels = pixels;
+        entry->width = width;
+        entry->height = height;
+        entry->hot_x = hot_x;
+        entry->hot_y = hot_y;
+
+        pthread_mutex_lock(&cursor_cache_mutex);
+        if ((existing = find_vd_custom_cursor(cursor)))
+        {
+            /* Another thread rendered the same cursor first. */
+            free(entry->pixels);
+            free(entry);
+            entry = existing;
+        }
+        else
+            list_add_tail(&vd_custom_cursor_cache, &entry->entry);
+        pthread_mutex_unlock(&cursor_cache_mutex);
+    }
+
+    pthread_mutex_lock(&cursor_cache_mutex);
+    if (!(entry = find_vd_custom_cursor(cursor)))
+    {
+        /* The cursor was destroyed while we were publishing it. */
+        pthread_mutex_unlock(&cursor_cache_mutex);
+        return FALSE;
+    }
+
+    lock_vd_custom_cursor_shared();
+    if (vd_custom_cursor_shared->magic != VD_CUSTOM_CURSOR_MAGIC ||
+        vd_custom_cursor_shared->version != VD_CUSTOM_CURSOR_VERSION)
+    {
+        vd_custom_cursor_shared->magic = VD_CUSTOM_CURSOR_MAGIC;
+        vd_custom_cursor_shared->version = VD_CUSTOM_CURSOR_VERSION;
+        vd_custom_cursor_shared->generation = 0;
+        vd_custom_cursor_shared->owner_pid = 0;
+    }
+
+    if (vd_custom_cursor_shared->owner_pid != GetCurrentProcessId() ||
+        vd_custom_cursor_shared->generation != entry->generation ||
+        vd_custom_cursor_shared->width != entry->width ||
+        vd_custom_cursor_shared->height != entry->height ||
+        vd_custom_cursor_shared->hot_x != entry->hot_x ||
+        vd_custom_cursor_shared->hot_y != entry->hot_y)
+    {
+        generation = vd_custom_cursor_shared->generation + 1;
+        if (!generation) generation = 1;
+
+        vd_custom_cursor_shared->owner_pid = GetCurrentProcessId();
+        vd_custom_cursor_shared->width = entry->width;
+        vd_custom_cursor_shared->height = entry->height;
+        vd_custom_cursor_shared->hot_x = entry->hot_x;
+        vd_custom_cursor_shared->hot_y = entry->hot_y;
+        vd_custom_cursor_shared->stride = entry->width * 4;
+        memcpy(vd_custom_cursor_shared->pixels, entry->pixels,
+               (size_t)entry->width * entry->height * 4);
+        vd_custom_cursor_shared->generation = generation;
+        entry->generation = generation;
+    }
+    generation = vd_custom_cursor_shared->generation;
+    width = entry->width;
+    height = entry->height;
+    hot_x = entry->hot_x;
+    hot_y = entry->hot_y;
+    unlock_vd_custom_cursor_shared();
+    pthread_mutex_unlock(&cursor_cache_mutex);
+
+    TRACE("publishing custom virtual desktop cursor %ux%u hot %d,%d generation %u\n",
+          width, height, hot_x, hot_y, generation);
+    macdrv_publish_virtual_desktop_cursor(VD_CURSOR_ID_CUSTOM, visible,
+                                          current_capture_state(), generation);
+    return TRUE;
+}
+
+/* Copy a published custom cursor bitmap.  The caller frees the pixels. */
+static BOOL load_virtual_desktop_custom_cursor(UINT generation, BYTE **pixels_ret,
+                                               UINT *width_ret, UINT *height_ret,
+                                               INT *hot_x_ret, INT *hot_y_ret)
+{
+    struct vd_custom_cursor_shared *shared;
+    BYTE *pixels;
+    size_t size;
+
+    if (!generation || !ensure_vd_custom_cursor_mapping()) return FALSE;
+
+    lock_vd_custom_cursor_shared();
+    shared = vd_custom_cursor_shared;
+    if (shared->magic != VD_CUSTOM_CURSOR_MAGIC ||
+        shared->version != VD_CUSTOM_CURSOR_VERSION ||
+        shared->generation != generation ||
+        !shared->width || !shared->height ||
+        shared->width > VD_CUSTOM_CURSOR_MAX_DIM ||
+        shared->height > VD_CUSTOM_CURSOR_MAX_DIM ||
+        shared->stride != shared->width * 4)
+    {
+        unlock_vd_custom_cursor_shared();
+        WARN("invalid custom cursor generation %u (shared %u)\n", generation, shared->generation);
+        return FALSE;
+    }
+
+    size = (size_t)shared->width * shared->height * 4;
+    if (!(pixels = malloc(size)))
+    {
+        unlock_vd_custom_cursor_shared();
+        return FALSE;
+    }
+    memcpy(pixels, shared->pixels, size);
+    *width_ret = shared->width;
+    *height_ret = shared->height;
+    *hot_x_ret = shared->hot_x;
+    *hot_y_ret = shared->hot_y;
+    unlock_vd_custom_cursor_shared();
+
+    *pixels_ret = pixels;
+    return TRUE;
+}
+
+
+/* Publish the state of a cursor handle for the desktop process.  Standard
+ * cursors are resolved to the existing fast-path id; everything else is
+ * treated as a custom cursor and its bitmap is published.  An unrenderable
+ * cursor still publishes a visible arrow, never "hidden". */
+static void publish_virtual_desktop_cursor_for_handle(HCURSOR cursor, BOOL visible)
+{
+    unsigned int i, id = 0, capture = current_capture_state();
+    BOOL known_custom;
+    CFStringRef cursor_name = NULL;
+
+    if (!cursor)
+    {
+        macdrv_publish_virtual_desktop_cursor(0, FALSE, capture, 0);
+        return;
+    }
+
+    /* A cursor which was already rendered as a custom cursor is published
+     * straight from the bitmap cache; Skip the standard-cursor lookup on
+     * every ShowCursor()/SetCursor(). */
+    pthread_mutex_lock(&cursor_cache_mutex);
+    known_custom = find_vd_custom_cursor(cursor) != NULL;
+    pthread_mutex_unlock(&cursor_cache_mutex);
+    if (known_custom)
+    {
+        if (publish_virtual_desktop_custom_cursor(cursor, visible)) return;
+        WARN("cannot republish cursor %p, falling back to arrow\n", cursor);
+        macdrv_publish_virtual_desktop_cursor(0, visible, capture, 0);
+        return;
+    }
+
+    pthread_mutex_lock(&cursor_cache_mutex);
+    if (cursor_cache)
+    {
+        CFTypeRef cached_cursor = CFDictionaryGetValue(cursor_cache, cursor);
+        if (cached_cursor && CFGetTypeID(cached_cursor) == CFStringGetTypeID())
+            cursor_name = CFRetain(cached_cursor);
+    }
+    pthread_mutex_unlock(&cursor_cache_mutex);
+
+    if (!cursor_name)
+    {
+        ICONINFOEXW info;
+
+        info.cbSize = sizeof(info);
+        if (get_icon_info(cursor, &info))
+        {
+            cursor_name = copy_system_cursor_name(&info);
+            NtGdiDeleteObjectApp(info.hbmColor);
+            NtGdiDeleteObjectApp(info.hbmMask);
+
+            if (cursor_name)
+            {
+                pthread_mutex_lock(&cursor_cache_mutex);
+                if (!cursor_cache)
+                    cursor_cache = CFDictionaryCreateMutable(NULL, 0, NULL,
+                                                             &kCFTypeDictionaryValueCallBacks);
+                CFDictionarySetValue(cursor_cache, cursor, cursor_name);
+                pthread_mutex_unlock(&cursor_cache_mutex);
+            }
+        }
+    }
+
+    if (cursor_name)
+    {
+        for (i = 0; i < ARRAY_SIZE(cocoa_cursor_names); i++)
+        {
+            if (CFEqual(cursor_name, cocoa_cursor_names[i]))
+            {
+                id = i + 1;
+                break;
+            }
+        }
+        CFRelease(cursor_name);
+
+        if (id)
+        {
+            macdrv_publish_virtual_desktop_cursor(id, visible, capture, 0);
+            return;
+        }
+    }
+
+    if (publish_virtual_desktop_custom_cursor(cursor, visible)) return;
+
+    WARN("cannot publish cursor %p, falling back to arrow\n", cursor);
+    macdrv_publish_virtual_desktop_cursor(0, visible, capture, 0);
 }
 
 
@@ -1057,20 +1680,6 @@ void macdrv_SetCursor(HWND hwnd, HCURSOR cursor)
 done:
     TRACE("setting cursor with cursor_name %s cursor_frames %p\n", debugstr_cf(cursor_name), cursor_frames);
     {
-        unsigned int i, id = 0;
-
-        if (cursor_name)
-        {
-            for (i = 0; i < ARRAY_SIZE(cocoa_cursor_names); i++)
-            {
-                if (CFEqual(cursor_name, cocoa_cursor_names[i]))
-                {
-                    id = i + 1;
-                    break;
-                }
-            }
-        }
-
         if (macdrv_is_virtual_desktop())
         {
             /* Only the desktop process owns the Cocoa window and may change
@@ -1078,8 +1687,9 @@ done:
              * process itself) only publishes the desired state; the desktop
              * process applies it from its own message loop, so there is a
              * single owner of the NSCursor hide/unhide count. */
-            macdrv_publish_virtual_desktop_cursor(id, cursor != NULL, current_capture_state());
-            TRACE("published virtual desktop cursor id %u visible %u\n", id, cursor != NULL);
+            BOOL visible = cursor && virtual_desktop_cursor_shown();
+
+            publish_virtual_desktop_cursor_for_handle(cursor, visible);
             if (cursor_name) CFRelease(cursor_name);
             if (cursor_frames) CFRelease(cursor_frames);
             return;
@@ -1100,19 +1710,20 @@ done:
  * own the Cocoa window, so publish the resulting visibility for the
  * desktop process instead of changing this process's cursor.
  */
-void macdrv_ShowCursor(BOOL visible)
+void macdrv_ShowCursor(BOOL visible, HCURSOR cursor)
 {
-    unsigned int id, capture;
-    BOOL shown;
-
     if (!macdrv_is_virtual_desktop()) return;
 
-    shown = visible && NtUserGetCursor() != 0;
-    id = macdrv_get_virtual_desktop_cursor_id();
-    capture = current_capture_state();
-    TRACE("show_cursor visible %u cursor %p -> id %u shown %u capture %u\n",
-          visible, NtUserGetCursor(), id, shown, capture);
-    macdrv_publish_virtual_desktop_cursor(id, shown, capture);
+    /* win32u only passes a non-zero handle when the show count allows the
+     * cursor to be visible and the thread cursor is not NULL.  Publishing
+     * the handle here is what makes a custom cursor reach the desktop
+     * process at all: in a virtual desktop the server's WM_WINE_SETCURSOR
+     * is delivered to the desktop process, not to the game which called
+     * SetCursor(). */
+    visible = visible && cursor != NULL;
+    TRACE("show_cursor visible %u cursor %p capture %u\n",
+          visible, cursor, current_capture_state());
+    publish_virtual_desktop_cursor_for_handle(cursor, visible);
 }
 
 
@@ -1157,6 +1768,8 @@ BOOL macdrv_SetCursorPos(INT x, INT y)
  * game and the desktop process at the same time.
  */
 static unsigned int applied_virtual_desktop_cursor = ~0u;
+static unsigned int applied_virtual_desktop_custom_generation;
+static unsigned int failed_virtual_desktop_custom_generation;
 static BOOL applied_virtual_desktop_cursor_hidden;
 
 /* The hide/show has to be synchronous: the desktop process's Cocoa main
@@ -1185,6 +1798,7 @@ static BOOL virtual_desktop_cursor_suspended;
  * processes, until the capture is released. */
 static BOOL capture_anchor_valid;
 static unsigned int capture_anchor_cursor;
+static unsigned int capture_anchor_custom_generation;
 static BOOL capture_anchor_visible;
 
 static BOOL virtual_desktop_clip_active(void)
@@ -1197,18 +1811,22 @@ static BOOL virtual_desktop_clip_active(void)
 
 void macdrv_apply_virtual_desktop_cursor(void)
 {
-    unsigned int id = 0, capture = VD_CURSOR_CAPTURE_NONE;
-    BOOL visible = TRUE, hidden;
-    CFStringRef name;
+    unsigned int id = 0, capture = VD_CURSOR_CAPTURE_NONE, custom_generation = 0, owner_pid = 0;
+    BOOL visible = TRUE, hidden, custom, failed_same;
+    CFStringRef name = NULL;
+    BYTE *pixels = NULL;
+    UINT width, height;
+    INT hot_x, hot_y;
 
     if (!macdrv_is_virtual_desktop_host()) return;
     if (virtual_desktop_cursor_suspended) return;
-    macdrv_load_virtual_desktop_cursor(&id, &visible, &capture);
+    macdrv_load_virtual_desktop_cursor(&id, &visible, &capture, &custom_generation, &owner_pid);
 
     if (capture == VD_CURSOR_CAPTURE_HELD)
     {
         capture_anchor_valid = TRUE;
         capture_anchor_cursor = id;
+        capture_anchor_custom_generation = custom_generation;
         capture_anchor_visible = visible;
     }
     else if (capture == VD_CURSOR_CAPTURE_RELEASED)
@@ -1216,16 +1834,30 @@ void macdrv_apply_virtual_desktop_cursor(void)
     else if (capture_anchor_valid)
     {
         id = capture_anchor_cursor;
+        custom_generation = capture_anchor_custom_generation;
         visible = capture_anchor_visible;
     }
+
+    /* A hidden state published by a process which has since exited would
+     * otherwise leave the system cursor hidden forever.  The desktop-wide
+     * cursor count is reset when that process's queue goes away, so use it
+     * as the authority for whether hiding is still in effect. */
+    if (!visible && virtual_desktop_cursor_hidden_is_stale(owner_pid))
+    {
+        TRACE("ignoring stale hidden cursor state owned by process %u\n", owner_pid);
+        visible = TRUE;
+        capture_anchor_valid = FALSE;
+        macdrv_publish_virtual_desktop_cursor(0, TRUE, VD_CURSOR_CAPTURE_NONE, 0);
+    }
+
+    custom = (id == VD_CURSOR_ID_CUSTOM);
 
     /* A locked (clipped) cursor is normally a hidden cursor as well.  Keep
      * it hidden for as long as the clip is in effect; releasing the clip
      * re-evaluates the published visibility. */
     hidden = !visible || virtual_desktop_clip_active();
-    TRACE("applying virtual desktop cursor id %u (%s) visible %u capture %u clip %u hidden %u\n",
-          id, debugstr_cf((id && id <= ARRAY_SIZE(cocoa_cursor_names)) ? cocoa_cursor_names[id - 1] : CFSTR("arrowCursor")),
-          visible, capture, virtual_desktop_clip_active(), hidden);
+    TRACE("applying virtual desktop cursor id %u custom %u visible %u capture %u clip %u hidden %u\n",
+          id, custom_generation, visible, capture, virtual_desktop_clip_active(), hidden);
 
     if (hidden)
     {
@@ -1233,15 +1865,59 @@ void macdrv_apply_virtual_desktop_cursor(void)
             set_app_cursor_hidden(TRUE))
             applied_virtual_desktop_cursor_hidden = TRUE;
         applied_virtual_desktop_cursor = ~0u;
+        applied_virtual_desktop_custom_generation = 0;
+        failed_virtual_desktop_custom_generation = 0;
+        return;
     }
-    else if (applied_virtual_desktop_cursor_hidden || id != applied_virtual_desktop_cursor)
+
+    /* A custom cursor which was already found to be invalid must not be
+     * retried for every message; its bitmap is not going to appear. */
+    failed_same = custom && custom_generation &&
+                  custom_generation == failed_virtual_desktop_custom_generation &&
+                  !applied_virtual_desktop_cursor_hidden;
+    if (failed_same) return;
+
+    if (!(applied_virtual_desktop_cursor_hidden ||
+          id != applied_virtual_desktop_cursor ||
+          (custom && custom_generation != applied_virtual_desktop_custom_generation)))
+        return;
+
+    /* Unhide before applying the cursor image so the NSCursor hide/unhide
+     * count stays paired and the image is current when it becomes visible. */
+    if (applied_virtual_desktop_cursor_hidden) set_app_cursor_hidden(FALSE);
+
+    if (custom && load_virtual_desktop_custom_cursor(custom_generation, &pixels, &width,
+                                                     &height, &hot_x, &hot_y))
     {
-        name = (id && id <= ARRAY_SIZE(cocoa_cursor_names)) ? cocoa_cursor_names[id - 1] : CFSTR("arrowCursor");
-        if (applied_virtual_desktop_cursor_hidden) set_app_cursor_hidden(FALSE);
-        macdrv_set_cursor(name, NULL);
+        TRACE("applying custom virtual desktop cursor %ux%u hot %d,%d generation %u\n",
+              width, height, hot_x, hot_y, custom_generation);
+        macdrv_set_virtual_desktop_cursor(NULL, pixels, width, height, hot_x, hot_y);
+        free(pixels);
         applied_virtual_desktop_cursor = id;
-        applied_virtual_desktop_cursor_hidden = FALSE;
+        applied_virtual_desktop_custom_generation = custom_generation;
+        failed_virtual_desktop_custom_generation = 0;
     }
+    else
+    {
+        BOOL valid = FALSE;
+
+        if (custom)
+            WARN("invalid custom cursor generation %u, falling back to arrow\n", custom_generation);
+        else if (id && id <= ARRAY_SIZE(cocoa_cursor_names))
+        {
+            name = cocoa_cursor_names[id - 1];
+            valid = TRUE;
+        }
+        else
+            WARN("unknown cursor id %u, falling back to arrow\n", id);
+
+        if (!valid) name = CFSTR("arrowCursor");
+        macdrv_set_virtual_desktop_cursor(name, NULL, 0, 0, 0, 0);
+        applied_virtual_desktop_cursor = valid ? id : 0;
+        applied_virtual_desktop_custom_generation = 0;
+        failed_virtual_desktop_custom_generation = custom ? custom_generation : 0;
+    }
+    applied_virtual_desktop_cursor_hidden = FALSE;
 }
 
 /***********************************************************************
@@ -1253,12 +1929,19 @@ void macdrv_apply_virtual_desktop_cursor(void)
  */
 void macdrv_reset_virtual_desktop_cursor(void)
 {
-    if (app_cursor_hidden) set_app_cursor_hidden(FALSE);
-    if (applied_virtual_desktop_cursor_hidden)
-        macdrv_set_cursor(CFSTR("arrowCursor"), NULL);
+    /* Unhide unconditionally: the controller owns the real NSCursor hide
+     * count, while app_cursor_hidden is only a local mirror which may have
+     * been left set by an earlier attempt.  This guarantees that a desktop
+     * window going away can never leave the system cursor hidden. */
+    macdrv_reset_app_cursor_hidden();
+    app_cursor_hidden = FALSE;
+    macdrv_set_virtual_desktop_cursor(CFSTR("arrowCursor"), NULL, 0, 0, 0, 0);
     applied_virtual_desktop_cursor_hidden = FALSE;
     applied_virtual_desktop_cursor = ~0u;
+    applied_virtual_desktop_custom_generation = 0;
+    failed_virtual_desktop_custom_generation = 0;
     capture_anchor_valid = FALSE;
+    capture_anchor_custom_generation = 0;
     virtual_desktop_cursor_suspended = FALSE;
 }
 
@@ -1274,9 +1957,12 @@ void macdrv_suspend_virtual_desktop_cursor(void)
     if (!macdrv_is_virtual_desktop_host()) return;
 
     virtual_desktop_cursor_suspended = TRUE;
-    if (app_cursor_hidden) set_app_cursor_hidden(FALSE);
+    macdrv_reset_app_cursor_hidden();
+    app_cursor_hidden = FALSE;
     applied_virtual_desktop_cursor_hidden = FALSE;
     applied_virtual_desktop_cursor = ~0u;
+    applied_virtual_desktop_custom_generation = 0;
+    failed_virtual_desktop_custom_generation = 0;
     TRACE("suspended\n");
 }
 

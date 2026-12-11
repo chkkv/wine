@@ -282,15 +282,27 @@ enum
     VD_CURSOR_CAPTURE_RELEASED,
 };
 
-extern void macdrv_publish_virtual_desktop_cursor(unsigned int id, BOOL visible, unsigned int capture);
-extern BOOL macdrv_load_virtual_desktop_cursor(unsigned int *id, BOOL *visible, unsigned int *capture);
+/* Cursor ids are one-based indexes into the cocoa cursor name table.  A
+ * custom cursor cannot be represented by an id: its bitmap is published
+ * separately through a named shared memory section, and this sentinel tells
+ * the desktop process which source to use. */
+#define VD_CURSOR_ID_CUSTOM 0xff
+
+extern void macdrv_publish_virtual_desktop_cursor(unsigned int id, BOOL visible,
+                                                  unsigned int capture, unsigned int custom_generation);
+extern BOOL macdrv_load_virtual_desktop_cursor(unsigned int *id, BOOL *visible,
+                                               unsigned int *capture, unsigned int *custom_generation,
+                                               unsigned int *owner_pid);
 extern unsigned int macdrv_get_virtual_desktop_cursor_id(void);
 extern void macdrv_apply_virtual_desktop_cursor(void);
 extern void macdrv_reset_virtual_desktop_cursor(void);
 extern void macdrv_suspend_virtual_desktop_cursor(void);
 extern void macdrv_resume_virtual_desktop_cursor(void);
-extern void macdrv_ShowCursor(BOOL visible);
+extern void macdrv_ShowCursor(BOOL visible, HCURSOR cursor);
 extern BOOL macdrv_set_app_cursor_hidden(BOOL hidden);
+extern void macdrv_reset_app_cursor_hidden(void);
+extern void macdrv_set_virtual_desktop_cursor(CFStringRef name, const void *pixels,
+                                              int width, int height, int hot_x, int hot_y);
 extern RGNDATA *get_region_data(HRGN hrgn, HDC hdc_lptodp);
 extern void activate_on_following_focus(void);
 

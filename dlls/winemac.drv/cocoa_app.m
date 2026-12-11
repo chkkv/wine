@@ -1319,6 +1319,22 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
         }
     }
 
+    /* Set an NSCursor without touching the hide count.  Used by the virtual
+     * desktop cursor code, which hides/unhides explicitly: an unconditional
+     * unhide here would show the cursor behind a game's ShowCursor(FALSE). */
+    - (void) setCursorObject:(NSCursor*)newCursor
+    {
+        if (newCursor == cursor)
+            return;
+
+        [cursor release];
+        cursor = [newCursor retain];
+        cursorIsCurrent = FALSE;
+
+        if (!clientWantsCursorHidden)
+            [self updateCursor:TRUE];
+    }
+
     - (void) setCursor
     {
         NSDictionary* frame = cursorFrames[cursorFrame];
@@ -2850,6 +2866,90 @@ void macdrv_set_cursor(CFStringRef name, CFArrayRef frames)
             });
         }
     }
+}
+
+static CGImageRef create_cgimage_from_bgra(const void *pixels, int width, int height)
+{
+    CFDataRef data;
+    CGDataProviderRef provider;
+    CGColorSpaceRef colorspace;
+    CGImageRef cgimage;
+
+    data = CFDataCreate(NULL, pixels, (CFIndex)width * height * 4);
+    if (!data) return NULL;
+    provider = CGDataProviderCreateWithCFData(data);
+    CFRelease(data);
+    if (!provider) return NULL;
+    colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!colorspace)
+    {
+        CGDataProviderRelease(provider);
+        return NULL;
+    }
+    cgimage = CGImageCreate(width, height, 8, 32, width * 4, colorspace,
+                            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+                            provider, NULL, FALSE, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(colorspace);
+    CGDataProviderRelease(provider);
+    return cgimage;
+}
+
+/***********************************************************************
+ *              macdrv_set_virtual_desktop_cursor
+ *
+ * Apply the cursor published by a virtual desktop process.  If name is
+ * non-NULL it selects an NSCursor class method (standard cursor fast path);
+ * otherwise pixels is a premultiplied BGRA bitmap with the given hot spot.
+ * The hide count is managed separately by macdrv_set_app_cursor_hidden(),
+ * so this function must not unhide.
+ */
+void macdrv_set_virtual_desktop_cursor(CFStringRef name, const void *pixels,
+                                       int width, int height, int hot_x, int hot_y)
+{
+    OnMainThread(^{
+        WineApplicationController* controller = [WineApplicationController sharedController];
+        NSCursor* newCursor = nil;
+
+        if (name)
+        {
+            SEL sel = NSSelectorFromString((NSString*)name);
+            if (sel) newCursor = [NSCursor performSelector:sel];
+        }
+        else if (pixels && width > 0 && height > 0)
+        {
+            CGImageRef cgimage = create_cgimage_from_bgra(pixels, width, height);
+            if (cgimage)
+            {
+                NSImage* image = [[NSImage alloc] initWithCGImage:cgimage
+                                    size:NSSizeFromCGSize(cgsize_mac_from_win(CGSizeMake(width, height)))];
+                if (image)
+                {
+                    NSPoint hotSpot = NSPointFromCGPoint(cgpoint_mac_from_win(CGPointMake(hot_x, hot_y)));
+                    newCursor = [[[NSCursor alloc] initWithImage:image hotSpot:hotSpot] autorelease];
+                    [image release];
+                }
+                CGImageRelease(cgimage);
+            }
+        }
+
+        if (newCursor)
+            [controller setCursorObject:newCursor];
+    });
+}
+
+/***********************************************************************
+ *              macdrv_reset_app_cursor_hidden
+ *
+ * Unconditionally release the application-wide NSCursor hide count.  The
+ * controller only calls -[NSCursor unhide] if it actually hid the cursor,
+ * so repeated calls are safe and a hide can never outlive the virtual
+ * desktop state which requested it.
+ */
+void macdrv_reset_app_cursor_hidden(void)
+{
+    OnMainThread(^{
+        [[WineApplicationController sharedController] unhideCursor];
+    });
 }
 
 /***********************************************************************

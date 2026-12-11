@@ -46,6 +46,12 @@ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 static const WCHAR virtual_desktop_propW[] = {'_','_','w','i','n','e','_','v','i','r','t','u','a','l','_','d','e','s','k','t','o','p',0};
 static const WCHAR virtual_desktop_cursor_propW[] = {'_','_','w','i','n','e','_','v','d','_','c','u','r','s','o','r',0};
 static const WCHAR virtual_desktop_cursor_state_propW[] = {'_','_','w','i','n','e','_','v','d','_','c','u','r','s','o','r','_','s',0};
+/* Generation of the bitmap published in the custom cursor shared section.
+ * It is zero when the published cursor is a standard one. */
+static const WCHAR virtual_desktop_cursor_custom_propW[] = {'_','_','w','i','n','e','_','v','d','_','c','u','r','s','o','r','_','c','u','s','t','o','m',0};
+/* Process which published the current cursor state.  The desktop process
+ * uses it to detect a hidden state left behind by a process which died. */
+static const WCHAR virtual_desktop_cursor_owner_propW[] = {'_','_','w','i','n','e','_','v','d','_','c','u','r','s','o','r','_','o','w','n','e','r',0};
 
 /* Cross-process geometry of the virtual desktop window.  Only the desktop
  * process owns the Cocoa window, but every process which calls the cursor
@@ -471,7 +477,8 @@ static ULONG_PTR pack_virtual_desktop_cursor(unsigned int id, BOOL visible, unsi
     return state;
 }
 
-void macdrv_publish_virtual_desktop_cursor(unsigned int id, BOOL visible, unsigned int capture)
+void macdrv_publish_virtual_desktop_cursor(unsigned int id, BOOL visible,
+                                           unsigned int capture, unsigned int custom_generation)
 {
     HWND desktop = NtUserGetDesktopWindow();
     ULONG_PTR state;
@@ -479,15 +486,22 @@ void macdrv_publish_virtual_desktop_cursor(unsigned int id, BOOL visible, unsign
     if (!is_virtual_desktop_window(desktop)) return;
 
     state = pack_virtual_desktop_cursor(id, visible, capture);
-    if ((ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_state_propW) == state) return;
+    if ((ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_state_propW) == state &&
+        (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_custom_propW) == custom_generation)
+        return;
 
     NtUserSetProp(desktop, virtual_desktop_cursor_state_propW, (HANDLE)state);
     NtUserSetProp(desktop, virtual_desktop_cursor_propW, (HANDLE)(ULONG_PTR)id);
-    TRACE("publishing virtual desktop cursor id %u visible %u capture %u\n", id, visible, capture);
+    NtUserSetProp(desktop, virtual_desktop_cursor_custom_propW, (HANDLE)(ULONG_PTR)custom_generation);
+    NtUserSetProp(desktop, virtual_desktop_cursor_owner_propW, (HANDLE)(ULONG_PTR)GetCurrentProcessId());
+    TRACE("publishing virtual desktop cursor id %u visible %u capture %u custom %u owner %u\n",
+          id, visible, capture, custom_generation, GetCurrentProcessId());
     NtUserPostMessage(desktop, WM_MACDRV_CURSOR_CHANGED, 0, 0);
 }
 
-BOOL macdrv_load_virtual_desktop_cursor(unsigned int *id, BOOL *visible, unsigned int *capture)
+BOOL macdrv_load_virtual_desktop_cursor(unsigned int *id, BOOL *visible,
+                                        unsigned int *capture, unsigned int *custom_generation,
+                                        unsigned int *owner_pid)
 {
     HWND desktop = NtUserGetDesktopWindow();
     ULONG_PTR state;
@@ -499,6 +513,10 @@ BOOL macdrv_load_virtual_desktop_cursor(unsigned int *id, BOOL *visible, unsigne
     if (id) *id = state & VD_CURSOR_STATE_ID_MASK;
     if (visible) *visible = !!(state & VD_CURSOR_STATE_VISIBLE);
     if (capture) *capture = (state & VD_CURSOR_STATE_CAPTURE_MASK) >> VD_CURSOR_STATE_CAPTURE_SHIFT;
+    if (custom_generation)
+        *custom_generation = (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_custom_propW);
+    if (owner_pid)
+        *owner_pid = (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_owner_propW);
     return TRUE;
 }
 
@@ -506,7 +524,7 @@ unsigned int macdrv_get_virtual_desktop_cursor_id(void)
 {
     unsigned int id = 0;
 
-    macdrv_load_virtual_desktop_cursor(&id, NULL, NULL);
+    macdrv_load_virtual_desktop_cursor(&id, NULL, NULL, NULL, NULL);
     return id;
 }
 

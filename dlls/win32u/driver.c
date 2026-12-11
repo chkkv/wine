@@ -713,7 +713,7 @@ static BOOL nulldrv_ClipCursor( const RECT *clip, BOOL reset )
     return TRUE;
 }
 
-static void nulldrv_ShowCursor( BOOL visible )
+static void nulldrv_ShowCursor( BOOL visible, HCURSOR cursor )
 {
 }
 
@@ -1332,9 +1332,20 @@ const struct user_driver_funcs *user_driver = &lazy_load_driver;
  * ShowCursor() calls made before any window is created don't force the
  * display driver (and a Cocoa application) to start.
  */
-void user_driver_show_cursor( BOOL visible )
+void user_driver_show_cursor( BOOL visible, HCURSOR cursor )
 {
-    if (user_driver != &lazy_load_driver) user_driver->pShowCursor( visible );
+    TRACE( "visible %u cursor %p driver %p lazy %p\n", visible, cursor,
+           user_driver, &lazy_load_driver );
+
+    /* In a virtual desktop a game's windows are composited layers owned by
+     * the desktop process, so the server's WM_WINE_SETCURSOR never reaches
+     * the game and the display driver may still be lazy when SetCursor()
+     * runs.  Load it here to publish the custom cursor bitmap; this only
+     * affects virtual desktops and only when there is a cursor handle. */
+    if (user_driver == &lazy_load_driver && cursor && is_virtual_desktop())
+        load_driver();
+
+    if (user_driver != &lazy_load_driver) user_driver->pShowCursor( visible, cursor );
 }
 
 /******************************************************************************
