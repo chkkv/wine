@@ -102,6 +102,7 @@ enum macdrv_window_messages
     WM_MACDRV_SET_WIN_REGION = WM_WINE_FIRST_DRIVER_MSG,
     WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS,
     WM_MACDRV_CURSOR_CHANGED,
+    WM_MACDRV_CLIP_CHANGED,
 };
 
 struct macdrv_thread_data
@@ -251,9 +252,23 @@ extern void init_win_context(void);
 extern macdrv_window macdrv_get_cocoa_window(HWND hwnd, BOOL require_on_screen);
 extern BOOL macdrv_is_virtual_desktop(void);
 extern BOOL macdrv_is_virtual_desktop_child(HWND hwnd);
+extern BOOL macdrv_is_virtual_desktop_host(void);
 /* ratio of the desktop window content size to the guest resolution; 1.0 when
  * not zoomed.  Used to scale relative mouse movement. */
 extern double macdrv_get_virtual_desktop_scale(void);
+/* guest (Win32 virtual screen) <-> Wine screen (top-left device pixel)
+ * conversion for the desktop window content.  Guest coordinates are clamped
+ * by the callers which need Win32 semantics. */
+extern BOOL macdrv_virtual_desktop_guest_to_screen(CGPoint guest, CGPoint *screen);
+extern BOOL macdrv_virtual_desktop_screen_to_guest(CGPoint screen, CGPoint *guest);
+extern BOOL macdrv_virtual_desktop_guest_rect_to_screen(const RECT *guest, CGRect *screen);
+extern BOOL macdrv_virtual_desktop_get_guest_rect(RECT *rect);
+extern BOOL macdrv_virtual_desktop_get_content_rect(CGRect *rect);
+/* clip forwarding between the process which calls ClipCursor and the
+ * desktop process which owns the Cocoa window */
+extern void macdrv_store_virtual_desktop_clip(const RECT *clip);
+extern BOOL macdrv_load_virtual_desktop_clip(RECT *clip, BOOL *valid);
+extern void macdrv_apply_virtual_desktop_clip(void);
 extern void macdrv_set_virtual_desktop_cursor_id(unsigned int id);
 extern unsigned int macdrv_get_virtual_desktop_cursor_id(void);
 extern void macdrv_apply_virtual_desktop_cursor(void);

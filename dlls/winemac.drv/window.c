@@ -46,6 +46,64 @@ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 static const WCHAR virtual_desktop_propW[] = {'_','_','w','i','n','e','_','v','i','r','t','u','a','l','_','d','e','s','k','t','o','p',0};
 static const WCHAR virtual_desktop_cursor_propW[] = {'_','_','w','i','n','e','_','v','d','_','c','u','r','s','o','r',0};
 
+/* Cross-process geometry of the virtual desktop window.  Only the desktop
+ * process owns the Cocoa window, but every process which calls the cursor
+ * driver functions needs to convert between guest coordinates and Mac screen
+ * coordinates.  The desktop process publishes the mapping as window
+ * properties of the desktop window (property values are scalars, so the
+ * values are split over several properties):
+ *
+ *   __wine_vd_x/__wine_vd_y  Wine screen coordinates of guest (0,0)
+ *   __wine_vd_scale          screen device pixels per guest pixel, in
+ *                            millionths (see VD_MAPPING_SCALE_ONE)
+ *   __wine_vd_w/__wine_vd_h  guest desktop size in device pixels
+ *
+ * and the clip rectangle forwarded from a non-desktop process:
+ *
+ *   __wine_vd_clip_l/t/r/b   guest clip rectangle
+ *   __wine_vd_clip_v         non-zero when the clip rectangle is valid
+ *   __wine_vd_clip_s         non-zero once a clip has been published
+ */
+enum
+{
+    VD_MAPPING_PROP_X,
+    VD_MAPPING_PROP_Y,
+    VD_MAPPING_PROP_SCALE,
+    VD_MAPPING_PROP_W,
+    VD_MAPPING_PROP_H,
+};
+
+static const WCHAR vd_mapping_propW[][18] =
+{
+    {'_','_','w','i','n','e','_','v','d','_','x',0},
+    {'_','_','w','i','n','e','_','v','d','_','y',0},
+    {'_','_','w','i','n','e','_','v','d','_','s','c','a','l','e',0},
+    {'_','_','w','i','n','e','_','v','d','_','w',0},
+    {'_','_','w','i','n','e','_','v','d','_','h',0},
+};
+
+enum
+{
+    VD_CLIP_PROP_LEFT,
+    VD_CLIP_PROP_TOP,
+    VD_CLIP_PROP_RIGHT,
+    VD_CLIP_PROP_BOTTOM,
+    VD_CLIP_PROP_VALID,
+    VD_CLIP_PROP_SET,
+};
+
+static const WCHAR vd_clip_propW[][18] =
+{
+    {'_','_','w','i','n','e','_','v','d','_','c','l','i','p','_','l',0},
+    {'_','_','w','i','n','e','_','v','d','_','c','l','i','p','_','t',0},
+    {'_','_','w','i','n','e','_','v','d','_','c','l','i','p','_','r',0},
+    {'_','_','w','i','n','e','_','v','d','_','c','l','i','p','_','b',0},
+    {'_','_','w','i','n','e','_','v','d','_','c','l','i','p','_','v',0},
+    {'_','_','w','i','n','e','_','v','d','_','c','l','i','p','_','s',0},
+};
+
+#define VD_MAPPING_SCALE_ONE 1000000.0
+
 
 static BOOL is_virtual_desktop_window(HWND desktop)
 {
@@ -78,7 +136,7 @@ static unsigned int hosted_layer_count;
 static CGRect virtual_desktop_frame;
 static BOOL virtual_desktop_frame_valid;
 static SIZE virtual_desktop_base_size;          /* guest resolution the frame was based on */
-static double virtual_desktop_scale = 1.0;      /* frame content width / guest width */
+static double virtual_desktop_scale = 1.0;      /* content device px / guest px */
 
 
 /* Re-apply the hosted layers after their container window changed visibility
@@ -123,6 +181,262 @@ BOOL macdrv_is_virtual_desktop(void)
 BOOL macdrv_is_virtual_desktop_child(HWND hwnd)
 {
     return is_virtual_desktop_child(hwnd);
+}
+
+/* TRUE in the process which owns the Cocoa window of the virtual desktop. */
+BOOL macdrv_is_virtual_desktop_host(void)
+{
+    return virtual_desktop_hwnd != 0;
+}
+
+
+/***********************************************************************
+ *              virtual desktop coordinate mapping
+ *
+ * Guest coordinates are Win32 virtual-screen device pixels, with the guest
+ * desktop origin at (0,0).  virtual_desktop_frame is the content rectangle
+ * of the desktop window in Wine window coordinates: also device pixels,
+ * top-left based, but with the window's content origin at frame.origin.
+ * The content is uniformly scaled to fit the content view and centered, so
+ * with
+ *
+ *     s = min(frame.width / guest.width, frame.height / guest.height)
+ *
+ * a guest point maps to Wine screen coordinates as
+ *
+ *     screen = frame.origin + (frame.size - guest.size * s) / 2 + guest * s
+ *            = origin + guest * s
+ *
+ * and the inverse is guest = (screen - origin) / s.  Wine screen coordinates
+ * are top-left based device pixels, the space macdrv_clip_cursor(),
+ * macdrv_get_cursor_position() and macdrv_set_cursor_position() use.  s
+ * already contains the Retina contentsScale because both the frame and the
+ * guest rectangle are device pixels; no extra retina factor may be applied.
+ * The Cocoa bottom-left/top-left flip is likewise already handled by
+ * -flipRect: and -setFrameFromWine: at the driver boundary: it must not be
+ * repeated here or the y axis would be mirrored twice.
+ *
+ * The desktop process computes the mapping from its own state; other
+ * processes read the values published as window properties.  A window move
+ * or resize is visible to the other processes only after the desktop process
+ * processed the corresponding WINDOW_FRAME_CHANGED event, so a mapping may
+ * be one event stale during an interactive resize.
+ */
+static LONG round_vd_coord(double value)
+{
+    return value < 0.0 ? (LONG)(value - 0.5) : (LONG)(value + 0.5);
+}
+
+static void set_vd_prop(HWND hwnd, const WCHAR *name, LONG value)
+{
+    NtUserSetProp(hwnd, name, (HANDLE)(ULONG_PTR)(ULONG)value);
+}
+
+static LONG get_vd_prop(HWND hwnd, const WCHAR *name)
+{
+    return (LONG)(ULONG)(ULONG_PTR)NtUserGetProp(hwnd, name);
+}
+
+static BOOL compute_virtual_desktop_mapping(POINT *origin, double *scale, SIZE *guest)
+{
+    double s = virtual_desktop_scale;
+    double x, y;
+
+    if (!virtual_desktop_frame_valid) return FALSE;
+    if (virtual_desktop_base_size.cx < 1 || virtual_desktop_base_size.cy < 1) return FALSE;
+    if (virtual_desktop_frame.size.width < 1.0 || virtual_desktop_frame.size.height < 1.0)
+        return FALSE;
+    if (s < 0.001) return FALSE;
+
+    x = virtual_desktop_frame.origin.x +
+        (virtual_desktop_frame.size.width - virtual_desktop_base_size.cx * s) / 2.0;
+    y = virtual_desktop_frame.origin.y +
+        (virtual_desktop_frame.size.height - virtual_desktop_base_size.cy * s) / 2.0;
+
+    if (origin)
+    {
+        origin->x = round_vd_coord(x);
+        origin->y = round_vd_coord(y);
+    }
+    if (scale) *scale = s;
+    if (guest) *guest = virtual_desktop_base_size;
+    return TRUE;
+}
+
+static BOOL load_published_virtual_desktop_mapping(POINT *origin, double *scale, SIZE *guest)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    LONG scale_q, width, height;
+
+    if (!is_virtual_desktop_window(desktop)) return FALSE;
+
+    scale_q = get_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_SCALE]);
+    width = get_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_W]);
+    height = get_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_H]);
+    if (scale_q <= 0 || width < 1 || height < 1) return FALSE;
+
+    if (origin)
+    {
+        origin->x = get_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_X]);
+        origin->y = get_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_Y]);
+    }
+    if (scale) *scale = (double)scale_q / VD_MAPPING_SCALE_ONE;
+    if (guest)
+    {
+        guest->cx = width;
+        guest->cy = height;
+    }
+    return TRUE;
+}
+
+/* Mapping used by this process.  The desktop process has authoritative local
+ * state; a process which only hosts a layer of the virtual desktop reads the
+ * values published by the desktop process. */
+static BOOL get_virtual_desktop_mapping(POINT *origin, double *scale, SIZE *guest)
+{
+    if (compute_virtual_desktop_mapping(origin, scale, guest)) return TRUE;
+    return load_published_virtual_desktop_mapping(origin, scale, guest);
+}
+
+/* Refresh the values read by the other processes.  Called whenever the
+ * window frame, the guest resolution or the content scale changes. */
+static void publish_virtual_desktop_mapping(void)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    POINT origin;
+    SIZE guest;
+    double scale;
+
+    if (!compute_virtual_desktop_mapping(&origin, &scale, &guest)) return;
+    if (!is_virtual_desktop_window(desktop)) return;
+
+    set_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_X], origin.x);
+    set_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_Y], origin.y);
+    set_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_SCALE],
+                (LONG)(scale * VD_MAPPING_SCALE_ONE + 0.5));
+    set_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_W], guest.cx);
+    set_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_H], guest.cy);
+
+    /* A clip rectangle is stored in guest coordinates, so an active clip has
+     * to be mapped again after the window moved or was resized.  Defer it to
+     * the message loop: this runs while the window data is locked, and
+     * applying a clip calls back into Cocoa.  This is a no-op when no clip
+     * was ever published. */
+    if (macdrv_is_virtual_desktop_host() &&
+        get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_SET]))
+        NtUserPostMessage(desktop, WM_MACDRV_CLIP_CHANGED, 0, 0);
+}
+
+BOOL macdrv_virtual_desktop_guest_to_screen(CGPoint guest, CGPoint *screen)
+{
+    POINT origin;
+    double scale;
+
+    if (!get_virtual_desktop_mapping(&origin, &scale, NULL)) return FALSE;
+    if (screen)
+    {
+        screen->x = origin.x + guest.x * scale;
+        screen->y = origin.y + guest.y * scale;
+    }
+    return TRUE;
+}
+
+BOOL macdrv_virtual_desktop_screen_to_guest(CGPoint screen, CGPoint *guest)
+{
+    POINT origin;
+    double scale;
+
+    if (!get_virtual_desktop_mapping(&origin, &scale, NULL)) return FALSE;
+    if (guest)
+    {
+        guest->x = (screen.x - origin.x) / scale;
+        guest->y = (screen.y - origin.y) / scale;
+    }
+    return TRUE;
+}
+
+BOOL macdrv_virtual_desktop_guest_rect_to_screen(const RECT *guest, CGRect *screen)
+{
+    POINT origin;
+    double scale;
+
+    if (!get_virtual_desktop_mapping(&origin, &scale, NULL)) return FALSE;
+    if (screen)
+    {
+        screen->origin.x = origin.x + guest->left * scale;
+        screen->origin.y = origin.y + guest->top * scale;
+        screen->size.width = (guest->right - guest->left) * scale;
+        screen->size.height = (guest->bottom - guest->top) * scale;
+    }
+    return TRUE;
+}
+
+BOOL macdrv_virtual_desktop_get_guest_rect(RECT *rect)
+{
+    SIZE guest;
+
+    if (!get_virtual_desktop_mapping(NULL, NULL, &guest)) return FALSE;
+    if (rect) SetRect(rect, 0, 0, guest.cx, guest.cy);
+    return TRUE;
+}
+
+BOOL macdrv_virtual_desktop_get_content_rect(CGRect *rect)
+{
+    POINT origin;
+    SIZE guest;
+    double scale;
+
+    if (!get_virtual_desktop_mapping(&origin, &scale, &guest)) return FALSE;
+    if (rect)
+    {
+        rect->origin.x = origin.x;
+        rect->origin.y = origin.y;
+        rect->size.width = guest.cx * scale;
+        rect->size.height = guest.cy * scale;
+    }
+    return TRUE;
+}
+
+/* Clip rectangles are forwarded from the process which called ClipCursor to
+ * the desktop process, which owns the Cocoa window.  A NULL clip resets the
+ * clipping.  The rectangle is stored in guest coordinates so the desktop
+ * process maps it with fresh geometry. */
+void macdrv_store_virtual_desktop_clip(const RECT *clip)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+
+    if (!is_virtual_desktop_window(desktop)) return;
+
+    if (clip)
+    {
+        set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_LEFT], clip->left);
+        set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_TOP], clip->top);
+        set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_RIGHT], clip->right);
+        set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_BOTTOM], clip->bottom);
+        set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_VALID], 1);
+    }
+    else
+        set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_VALID], 0);
+
+    set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_SET], 1);
+}
+
+BOOL macdrv_load_virtual_desktop_clip(RECT *clip, BOOL *valid)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+
+    if (!is_virtual_desktop_window(desktop)) return FALSE;
+    if (!get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_SET])) return FALSE;
+
+    if (clip)
+    {
+        clip->left = get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_LEFT]);
+        clip->top = get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_TOP]);
+        clip->right = get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_RIGHT]);
+        clip->bottom = get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_BOTTOM]);
+    }
+    if (valid) *valid = get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_VALID]) != 0;
+    return TRUE;
 }
 
 
@@ -603,13 +917,22 @@ static void update_virtual_desktop_geometry(struct macdrv_win_data *data,
                                                          CGSizeMake(size.cx, size.cy));
     }
 
-    if (virtual_desktop_frame_valid && virtual_desktop_frame.size.width > 0.0)
-        virtual_desktop_scale = virtual_desktop_frame.size.width / size.cx;
+    if (virtual_desktop_frame_valid && virtual_desktop_frame.size.width > 0.0 &&
+        virtual_desktop_frame.size.height > 0.0)
+    {
+        double sx = virtual_desktop_frame.size.width / size.cx;
+        double sy = virtual_desktop_frame.size.height / size.cy;
+
+        /* The layer host fits the guest content uniformly and centers it;
+         * the smaller ratio is the scale it actually uses. */
+        virtual_desktop_scale = min(sx, sy);
+    }
     else
         virtual_desktop_scale = 1.0;
     if (virtual_desktop_scale < 0.001) virtual_desktop_scale = 0.001;
 
     macdrv_host_layer_set_desktop_size(CGSizeMake(size.cx, size.cy));
+    publish_virtual_desktop_mapping();
 }
 
 
@@ -627,14 +950,27 @@ static void virtual_desktop_set_frame(const CGRect *frame)
 
     virtual_desktop_frame = *frame;
     virtual_desktop_frame_valid = TRUE;
-    if (virtual_desktop_base_size.cx > 0)
-        virtual_desktop_scale = frame->size.width / virtual_desktop_base_size.cx;
+    if (virtual_desktop_base_size.cx > 0 && virtual_desktop_base_size.cy > 0)
+    {
+        double sx = frame->size.width / virtual_desktop_base_size.cx;
+        double sy = frame->size.height / virtual_desktop_base_size.cy;
+
+        virtual_desktop_scale = min(sx, sy);
+    }
     if (virtual_desktop_scale < 0.001) virtual_desktop_scale = 0.001;
+    publish_virtual_desktop_mapping();
 }
 
 
 double macdrv_get_virtual_desktop_scale(void)
 {
+    POINT origin;
+    SIZE guest;
+    double scale;
+
+    /* A process which does not own the desktop window reads the scale
+     * published by the desktop process. */
+    if (get_virtual_desktop_mapping(&origin, &scale, &guest)) return scale;
     return virtual_desktop_scale;
 }
 
@@ -2485,6 +2821,11 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_MACDRV_CURSOR_CHANGED:
         macdrv_apply_virtual_desktop_cursor();
+        return 0;
+    case WM_MACDRV_CLIP_CHANGED:
+        /* Another process called ClipCursor; apply the guest rectangle it
+         * published with the current window geometry. */
+        macdrv_apply_virtual_desktop_clip();
         return 0;
     case WM_WINE_DESKTOP_LAYER_CHANGED:
         /* wparam is the layer registration sequence at the time the server

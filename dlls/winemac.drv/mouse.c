@@ -725,6 +725,107 @@ void macdrv_DestroyCursorIcon(HCURSOR cursor)
  *
  * Set the cursor clipping rectangle.
  */
+static void normalize_clip_rect(RECT *rect)
+{
+    INT tmp;
+
+    if (rect->right < rect->left)
+    {
+        tmp = rect->right;
+        rect->right = rect->left;
+        rect->left = tmp;
+    }
+    if (rect->bottom < rect->top)
+    {
+        tmp = rect->bottom;
+        rect->bottom = rect->top;
+        rect->top = tmp;
+    }
+}
+
+/* Map a guest clip rectangle to Wine screen coordinates and confine it to the
+ * guest content area of the desktop window.  The Cocoa clipping code rejects
+ * an empty rectangle, so an empty intersection (the requested rectangle is
+ * completely outside the displayed guest desktop) is turned into a 1x1 clip
+ * at the closest content point, which keeps Win32's "empty clip confines the
+ * cursor" behaviour without disabling clipping altogether. */
+static BOOL apply_virtual_desktop_clip_rect(const RECT *guest)
+{
+    CGRect content, requested, clipped;
+    double x, y;
+
+    if (!macdrv_virtual_desktop_guest_rect_to_screen(guest, &requested)) return FALSE;
+    if (!macdrv_virtual_desktop_get_content_rect(&content)) return FALSE;
+    if (content.size.width < 1.0 || content.size.height < 1.0) return FALSE;
+
+    clipped = CGRectIntersection(requested, content);
+    if (CGRectIsNull(clipped) || CGRectIsEmpty(clipped))
+    {
+        x = requested.origin.x;
+        y = requested.origin.y;
+        x = max(x, content.origin.x);
+        x = min(x, CGRectGetMaxX(content) - 1.0);
+        y = max(y, content.origin.y);
+        y = min(y, CGRectGetMaxY(content) - 1.0);
+        clipped = CGRectMake(x, y, 1.0, 1.0);
+    }
+
+    TRACE("virtual desktop clip %s -> screen %s\n", wine_dbgstr_rect(guest),
+          wine_dbgstr_cgrect(clipped));
+    return macdrv_clip_cursor(clipped);
+}
+
+static BOOL clip_virtual_desktop(const RECT *clip)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    RECT guest;
+
+    if (!clip)
+    {
+        macdrv_store_virtual_desktop_clip(NULL);
+        if (macdrv_is_virtual_desktop_host()) return macdrv_clip_cursor(CGRectInfinite);
+        return desktop && NtUserPostMessage(desktop, WM_MACDRV_CLIP_CHANGED, 0, 0);
+    }
+
+    guest = *clip;
+    normalize_clip_rect(&guest);
+    if (guest.right - guest.left < 1) guest.right = guest.left + 1;
+    if (guest.bottom - guest.top < 1) guest.bottom = guest.top + 1;
+
+    macdrv_store_virtual_desktop_clip(&guest);
+    if (macdrv_is_virtual_desktop_host())
+    {
+        if (apply_virtual_desktop_clip_rect(&guest)) return TRUE;
+        /* The window geometry is not known yet (very early startup); keep
+         * the legacy behaviour until the first mapping is published. */
+        return macdrv_clip_cursor(cgrect_from_rect(guest));
+    }
+
+    /* Only the desktop process owns the Cocoa window which can install the
+     * system-wide cursor clipping, so ask it to apply the guest rectangle. */
+    return desktop && NtUserPostMessage(desktop, WM_MACDRV_CLIP_CHANGED, 0, 0);
+}
+
+/* Apply the clip rectangle published by another process.  Runs in the desktop
+ * process, on the desktop window's message loop. */
+void macdrv_apply_virtual_desktop_clip(void)
+{
+    RECT guest;
+    BOOL valid;
+
+    if (!macdrv_is_virtual_desktop_host()) return;
+    if (!macdrv_load_virtual_desktop_clip(&guest, &valid)) return;
+
+    if (!valid)
+    {
+        TRACE("resetting virtual desktop cursor clip\n");
+        macdrv_clip_cursor(CGRectInfinite);
+        return;
+    }
+
+    apply_virtual_desktop_clip_rect(&guest);
+}
+
 BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
 {
     CGRect rect;
@@ -732,6 +833,8 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
     TRACE("%s %u\n", wine_dbgstr_rect(clip), reset);
 
     if (reset) return TRUE;
+
+    if (macdrv_is_virtual_desktop()) return clip_virtual_desktop(clip);
 
     if (clip)
     {
@@ -753,15 +856,36 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
  */
 BOOL macdrv_GetCursorPos(LPPOINT pos)
 {
-    CGPoint pt;
+    CGPoint pt, guest;
+    RECT desktop;
     BOOL ret;
 
     ret = macdrv_get_cursor_position(&pt);
     if (ret)
     {
-        TRACE("pointer at (%g,%g) server pos %d,%d\n", pt.x, pt.y, pos->x, pos->y);
-        pos->x = floor(pt.x);
-        pos->y = floor(pt.y);
+        if (macdrv_is_virtual_desktop() &&
+            macdrv_virtual_desktop_screen_to_guest(pt, &guest))
+        {
+            /* A pointer over the title bar or the letterboxed border of the
+             * desktop window has no guest position; report the closest edge
+             * of the guest desktop instead of a negative coordinate. */
+            if (macdrv_virtual_desktop_get_guest_rect(&desktop))
+            {
+                guest.x = max(guest.x, desktop.left);
+                guest.x = min(guest.x, desktop.right - 1);
+                guest.y = max(guest.y, desktop.top);
+                guest.y = min(guest.y, desktop.bottom - 1);
+            }
+            pos->x = floor(guest.x);
+            pos->y = floor(guest.y);
+            TRACE("pointer at screen (%g,%g) -> guest %d,%d\n", pt.x, pt.y, pos->x, pos->y);
+        }
+        else
+        {
+            pos->x = floor(pt.x);
+            pos->y = floor(pt.y);
+            TRACE("pointer at (%g,%g) -> %d,%d\n", pt.x, pt.y, pos->x, pos->y);
+        }
     }
     return ret;
 }
@@ -917,7 +1041,23 @@ done:
  */
 BOOL macdrv_SetCursorPos(INT x, INT y)
 {
-    BOOL ret = macdrv_set_cursor_position(CGPointMake(x, y));
+    CGPoint screen;
+    CGPoint guest = CGPointMake(x, y);
+    BOOL ret;
+
+    if (macdrv_is_virtual_desktop() &&
+        macdrv_virtual_desktop_guest_to_screen(guest, &screen))
+    {
+        /* NtUserSetCursorPos() has already clamped the guest coordinates to
+         * the virtual screen (the guest desktop), so the mapped point cannot
+         * lie outside the desktop window content. */
+        ret = macdrv_set_cursor_position(screen);
+        if (ret) TRACE("warped guest %d,%d to screen %g,%g\n", x, y, screen.x, screen.y);
+        else ERR("failed to warp guest %d,%d to screen %g,%g\n", x, y, screen.x, screen.y);
+        return ret;
+    }
+
+    ret = macdrv_set_cursor_position(CGPointMake(x, y));
     if (ret)
         TRACE("warped to %d,%d\n", x, y);
     else
@@ -1048,9 +1188,12 @@ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
      * content scale in -winePointFromScreenPoint:inWindow:.  Relative events
      * carry raw Cocoa deltas (times the Retina factor), so the per-event
      * scale must be undone here before either the normal input path or the
-     * window-move gesture consumes them. */
-    if (event->type == MOUSE_MOVED_RELATIVE && hwnd == NtUserGetDesktopWindow() &&
-        macdrv_is_virtual_desktop())
+     * window-move gesture consumes them.  The event may be addressed to the
+     * desktop window or, once routed, to a virtual desktop child window, so
+     * both count as virtual desktop events; the division is done exactly
+     * once and never for absolute events. */
+    if (event->type == MOUSE_MOVED_RELATIVE && macdrv_is_virtual_desktop() &&
+        (hwnd == NtUserGetDesktopWindow() || macdrv_is_virtual_desktop_child(hwnd)))
     {
         double scale = macdrv_get_virtual_desktop_scale();
 
