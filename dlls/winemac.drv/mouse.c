@@ -1921,7 +1921,7 @@ void macdrv_apply_virtual_desktop_cursor(void)
      * clip is active a valid custom cursor therefore stays visible even if
      * the publish reports visible 0; without a custom cursor the normal
      * hide/show state is respected. */
-    hidden = (virtual_desktop_clip_active() && custom && custom_generation) ? FALSE : !visible;
+    hidden = !visible;
     TRACE("applying virtual desktop cursor id %u custom %u visible %u capture %u clip %u hidden %u\n",
           id, custom_generation, visible, capture, virtual_desktop_clip_active(), hidden);
 
