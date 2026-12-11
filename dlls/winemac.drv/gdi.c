@@ -261,6 +261,7 @@ static const struct user_driver_funcs macdrv_funcs =
     .pSetCapture = macdrv_SetCapture,
     .pSetCursor = macdrv_SetCursor,
     .pSetCursorPos = macdrv_SetCursorPos,
+    .pShowCursor = macdrv_ShowCursor,
     .pSetDesktopWindow = macdrv_SetDesktopWindow,
     .pActivateWindow = macdrv_ActivateWindow,
     .pSetLayeredWindowAttributes = macdrv_SetLayeredWindowAttributes,

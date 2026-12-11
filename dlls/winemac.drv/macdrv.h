@@ -269,9 +269,28 @@ extern BOOL macdrv_virtual_desktop_get_content_rect(CGRect *rect);
 extern void macdrv_store_virtual_desktop_clip(const RECT *clip);
 extern BOOL macdrv_load_virtual_desktop_clip(RECT *clip, BOOL *valid);
 extern void macdrv_apply_virtual_desktop_clip(void);
-extern void macdrv_set_virtual_desktop_cursor_id(unsigned int id);
+/* Capture state carried with the published virtual desktop cursor.  HELD is
+ * published by the thread which owns the capture, RELEASED explicitly clears
+ * a previous capture, and NONE means the publisher is not capturing.  The
+ * desktop process gives the capture owner's state priority so that a
+ * background process cannot override the cursor visibility of a game which
+ * has the mouse captured. */
+enum
+{
+    VD_CURSOR_CAPTURE_NONE,
+    VD_CURSOR_CAPTURE_HELD,
+    VD_CURSOR_CAPTURE_RELEASED,
+};
+
+extern void macdrv_publish_virtual_desktop_cursor(unsigned int id, BOOL visible, unsigned int capture);
+extern BOOL macdrv_load_virtual_desktop_cursor(unsigned int *id, BOOL *visible, unsigned int *capture);
 extern unsigned int macdrv_get_virtual_desktop_cursor_id(void);
 extern void macdrv_apply_virtual_desktop_cursor(void);
+extern void macdrv_reset_virtual_desktop_cursor(void);
+extern void macdrv_suspend_virtual_desktop_cursor(void);
+extern void macdrv_resume_virtual_desktop_cursor(void);
+extern void macdrv_ShowCursor(BOOL visible);
+extern BOOL macdrv_set_app_cursor_hidden(BOOL hidden);
 extern RGNDATA *get_region_data(HRGN hrgn, HDC hdc_lptodp);
 extern void activate_on_following_focus(void);
 

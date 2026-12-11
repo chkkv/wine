@@ -783,7 +783,12 @@ static BOOL clip_virtual_desktop(const RECT *clip)
     if (!clip)
     {
         macdrv_store_virtual_desktop_clip(NULL);
-        if (macdrv_is_virtual_desktop_host()) return macdrv_clip_cursor(CGRectInfinite);
+        if (macdrv_is_virtual_desktop_host())
+        {
+            BOOL ret = macdrv_clip_cursor(CGRectInfinite);
+            macdrv_apply_virtual_desktop_cursor();
+            return ret;
+        }
         return desktop && NtUserPostMessage(desktop, WM_MACDRV_CLIP_CHANGED, 0, 0);
     }
 
@@ -795,10 +800,15 @@ static BOOL clip_virtual_desktop(const RECT *clip)
     macdrv_store_virtual_desktop_clip(&guest);
     if (macdrv_is_virtual_desktop_host())
     {
-        if (apply_virtual_desktop_clip_rect(&guest)) return TRUE;
-        /* The window geometry is not known yet (very early startup); keep
-         * the legacy behaviour until the first mapping is published. */
-        return macdrv_clip_cursor(cgrect_from_rect(guest));
+        BOOL ret = apply_virtual_desktop_clip_rect(&guest);
+        if (!ret)
+        {
+            /* The window geometry is not known yet (very early startup); keep
+             * the legacy behaviour until the first mapping is published. */
+            ret = macdrv_clip_cursor(cgrect_from_rect(guest));
+        }
+        macdrv_apply_virtual_desktop_cursor();
+        return ret;
     }
 
     /* Only the desktop process owns the Cocoa window which can install the
@@ -820,10 +830,12 @@ void macdrv_apply_virtual_desktop_clip(void)
     {
         TRACE("resetting virtual desktop cursor clip\n");
         macdrv_clip_cursor(CGRectInfinite);
+        macdrv_apply_virtual_desktop_cursor();
         return;
     }
 
     apply_virtual_desktop_clip_rect(&guest);
+    macdrv_apply_virtual_desktop_cursor();
 }
 
 BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
@@ -892,6 +904,19 @@ BOOL macdrv_GetCursorPos(LPPOINT pos)
 
 
 /***********************************************************************
+ *              virtual desktop cursor state helpers
+ */
+static unsigned int current_capture_state(void)
+{
+    GUITHREADINFO info;
+
+    info.cbSize = sizeof(info);
+    if (NtUserGetGUIThreadInfo(GetCurrentThreadId(), &info) && info.hwndCapture)
+        return VD_CURSOR_CAPTURE_HELD;
+    return VD_CURSOR_CAPTURE_NONE;
+}
+
+/***********************************************************************
  *              SetCapture (MACDRV.@)
  */
  void macdrv_SetCapture(HWND hwnd, UINT flags)
@@ -901,6 +926,19 @@ BOOL macdrv_GetCursorPos(LPPOINT pos)
     macdrv_window cocoa_window = macdrv_get_cocoa_window(top, FALSE);
 
     TRACE("hwnd %p top %p/%p flags 0x%08x\n", hwnd, top, cocoa_window, flags);
+
+    /* The capture state is part of the cursor state published to the desktop
+     * process.  Only real captures are published: the temporary captures
+     * used for window moves and menu loops are internal to this process. */
+    if (!(flags & (GUI_INMOVESIZE | GUI_INMENUMODE)) && macdrv_is_virtual_desktop())
+    {
+        unsigned int id = 0, capture;
+        BOOL visible = TRUE;
+
+        macdrv_load_virtual_desktop_cursor(&id, &visible, &capture);
+        macdrv_publish_virtual_desktop_cursor(id, visible,
+            hwnd ? VD_CURSOR_CAPTURE_HELD : VD_CURSOR_CAPTURE_RELEASED);
+    }
 
     if (!thread_data) return;
 
@@ -1018,21 +1056,63 @@ void macdrv_SetCursor(HWND hwnd, HCURSOR cursor)
 
 done:
     TRACE("setting cursor with cursor_name %s cursor_frames %p\n", debugstr_cf(cursor_name), cursor_frames);
-    if (cursor_name)
     {
-        unsigned int i;
-        for (i = 0; i < ARRAY_SIZE(cocoa_cursor_names); i++)
+        unsigned int i, id = 0;
+
+        if (cursor_name)
         {
-            if (CFEqual(cursor_name, cocoa_cursor_names[i]))
+            for (i = 0; i < ARRAY_SIZE(cocoa_cursor_names); i++)
             {
-                macdrv_set_virtual_desktop_cursor_id(i + 1);
-                break;
+                if (CFEqual(cursor_name, cocoa_cursor_names[i]))
+                {
+                    id = i + 1;
+                    break;
+                }
             }
         }
+
+        if (macdrv_is_virtual_desktop())
+        {
+            /* Only the desktop process owns the Cocoa window and may change
+             * the display cursor.  Everybody else (including the desktop
+             * process itself) only publishes the desired state; the desktop
+             * process applies it from its own message loop, so there is a
+             * single owner of the NSCursor hide/unhide count. */
+            macdrv_publish_virtual_desktop_cursor(id, cursor != NULL, current_capture_state());
+            TRACE("published virtual desktop cursor id %u visible %u\n", id, cursor != NULL);
+            if (cursor_name) CFRelease(cursor_name);
+            if (cursor_frames) CFRelease(cursor_frames);
+            return;
+        }
+
+        macdrv_set_cursor(cursor_name, cursor_frames);
+        if (cursor_name) CFRelease(cursor_name);
+        if (cursor_frames) CFRelease(cursor_frames);
     }
-    macdrv_set_cursor(cursor_name, cursor_frames);
-    if (cursor_name) CFRelease(cursor_name);
-    if (cursor_frames) CFRelease(cursor_frames);
+}
+
+
+/***********************************************************************
+ *              ShowCursor (MACDRV.@)
+ *
+ * Called by win32u whenever ShowCursor() changes the show count or
+ * SetCursor() changes the cursor handle.  A virtual desktop game may not
+ * own the Cocoa window, so publish the resulting visibility for the
+ * desktop process instead of changing this process's cursor.
+ */
+void macdrv_ShowCursor(BOOL visible)
+{
+    unsigned int id, capture;
+    BOOL shown;
+
+    if (!macdrv_is_virtual_desktop()) return;
+
+    shown = visible && NtUserGetCursor() != 0;
+    id = macdrv_get_virtual_desktop_cursor_id();
+    capture = current_capture_state();
+    TRACE("show_cursor visible %u cursor %p -> id %u shown %u capture %u\n",
+          visible, NtUserGetCursor(), id, shown, capture);
+    macdrv_publish_virtual_desktop_cursor(id, shown, capture);
 }
 
 
@@ -1070,21 +1150,143 @@ BOOL macdrv_SetCursorPos(INT x, INT y)
  *              macdrv_apply_virtual_desktop_cursor
  *
  * The cursor of a virtual desktop is applied by the process which owns
- * the Cocoa desktop window.  Read the cursor published by whichever
- * process called SetCursor and apply it to our own Cocoa application.
+ * the Cocoa desktop window.  Read the state published by whichever
+ * process last changed the cursor and apply it to our own Cocoa
+ * application.  This is the only place which hides or shows the display
+ * cursor, so the NSCursor hide/unhide count cannot be unbalanced by the
+ * game and the desktop process at the same time.
  */
-static unsigned int applied_virtual_desktop_cursor;
+static unsigned int applied_virtual_desktop_cursor = ~0u;
+static BOOL applied_virtual_desktop_cursor_hidden;
+
+/* The hide/show has to be synchronous: the desktop process's Cocoa main
+ * thread spends most of its life in a nested event-tracking run loop, and
+ * macdrv_set_cursor()'s asynchronous requests are not reliable there.  The
+ * Cocoa controller pairs [NSCursor hide]/[NSCursor unhide] and AppKit
+ * restores the cursor when the process exits. */
+static BOOL app_cursor_hidden;
+
+static BOOL set_app_cursor_hidden(BOOL hidden)
+{
+    if (hidden == app_cursor_hidden) return TRUE;
+    TRACE("app cursor hide=%u\n", hidden);
+    if (!macdrv_set_app_cursor_hidden(hidden)) return FALSE;
+    app_cursor_hidden = hidden;
+    TRACE("app cursor %s\n", hidden ? "hidden" : "shown");
+    return TRUE;
+}
+
+/* Set while the Cocoa application is not active.  The system cursor must be
+ * visible for the other applications in that case, even if a game still
+ * wants it hidden inside the virtual desktop. */
+static BOOL virtual_desktop_cursor_suspended;
+
+/* The capture owner's state wins over the state published by other
+ * processes, until the capture is released. */
+static BOOL capture_anchor_valid;
+static unsigned int capture_anchor_cursor;
+static BOOL capture_anchor_visible;
+
+static BOOL virtual_desktop_clip_active(void)
+{
+    RECT guest;
+    BOOL valid;
+
+    return macdrv_load_virtual_desktop_clip(&guest, &valid) && valid;
+}
 
 void macdrv_apply_virtual_desktop_cursor(void)
 {
-    unsigned int id = macdrv_get_virtual_desktop_cursor_id();
+    unsigned int id = 0, capture = VD_CURSOR_CAPTURE_NONE;
+    BOOL visible = TRUE, hidden;
     CFStringRef name;
 
-    if (id == applied_virtual_desktop_cursor) return;
-    applied_virtual_desktop_cursor = id;
-    name = (id && id <= ARRAY_SIZE(cocoa_cursor_names)) ? cocoa_cursor_names[id - 1] : CFSTR("arrowCursor");
-    TRACE("applying virtual desktop cursor id %u (%s)\n", id, debugstr_cf(name));
-    macdrv_set_cursor(name, NULL);
+    if (!macdrv_is_virtual_desktop_host()) return;
+    if (virtual_desktop_cursor_suspended) return;
+    macdrv_load_virtual_desktop_cursor(&id, &visible, &capture);
+
+    if (capture == VD_CURSOR_CAPTURE_HELD)
+    {
+        capture_anchor_valid = TRUE;
+        capture_anchor_cursor = id;
+        capture_anchor_visible = visible;
+    }
+    else if (capture == VD_CURSOR_CAPTURE_RELEASED)
+        capture_anchor_valid = FALSE;
+    else if (capture_anchor_valid)
+    {
+        id = capture_anchor_cursor;
+        visible = capture_anchor_visible;
+    }
+
+    /* A locked (clipped) cursor is normally a hidden cursor as well.  Keep
+     * it hidden for as long as the clip is in effect; releasing the clip
+     * re-evaluates the published visibility. */
+    hidden = !visible || virtual_desktop_clip_active();
+    TRACE("applying virtual desktop cursor id %u (%s) visible %u capture %u clip %u hidden %u\n",
+          id, debugstr_cf((id && id <= ARRAY_SIZE(cocoa_cursor_names)) ? cocoa_cursor_names[id - 1] : CFSTR("arrowCursor")),
+          visible, capture, virtual_desktop_clip_active(), hidden);
+
+    if (hidden)
+    {
+        if (!applied_virtual_desktop_cursor_hidden &&
+            set_app_cursor_hidden(TRUE))
+            applied_virtual_desktop_cursor_hidden = TRUE;
+        applied_virtual_desktop_cursor = ~0u;
+    }
+    else if (applied_virtual_desktop_cursor_hidden || id != applied_virtual_desktop_cursor)
+    {
+        name = (id && id <= ARRAY_SIZE(cocoa_cursor_names)) ? cocoa_cursor_names[id - 1] : CFSTR("arrowCursor");
+        if (applied_virtual_desktop_cursor_hidden) set_app_cursor_hidden(FALSE);
+        macdrv_set_cursor(name, NULL);
+        applied_virtual_desktop_cursor = id;
+        applied_virtual_desktop_cursor_hidden = FALSE;
+    }
+}
+
+/***********************************************************************
+ *              macdrv_reset_virtual_desktop_cursor
+ *
+ * Restore the visible system cursor when the virtual desktop window goes
+ * away.  Without this, a process which hid the cursor and then exits
+ * would leave the display cursor hidden.
+ */
+void macdrv_reset_virtual_desktop_cursor(void)
+{
+    if (app_cursor_hidden) set_app_cursor_hidden(FALSE);
+    if (applied_virtual_desktop_cursor_hidden)
+        macdrv_set_cursor(CFSTR("arrowCursor"), NULL);
+    applied_virtual_desktop_cursor_hidden = FALSE;
+    applied_virtual_desktop_cursor = ~0u;
+    capture_anchor_valid = FALSE;
+    virtual_desktop_cursor_suspended = FALSE;
+}
+
+/***********************************************************************
+ *              macdrv_suspend_virtual_desktop_cursor
+ *
+ * The desktop application lost activation.  Show the system cursor for the
+ * other applications; macdrv_resume_virtual_desktop_cursor() re-applies the
+ * game's state when the virtual desktop becomes active again.
+ */
+void macdrv_suspend_virtual_desktop_cursor(void)
+{
+    if (!macdrv_is_virtual_desktop_host()) return;
+
+    virtual_desktop_cursor_suspended = TRUE;
+    if (app_cursor_hidden) set_app_cursor_hidden(FALSE);
+    applied_virtual_desktop_cursor_hidden = FALSE;
+    applied_virtual_desktop_cursor = ~0u;
+    TRACE("suspended\n");
+}
+
+void macdrv_resume_virtual_desktop_cursor(void)
+{
+    if (!macdrv_is_virtual_desktop_host()) return;
+
+    virtual_desktop_cursor_suspended = FALSE;
+    TRACE("resumed\n");
+    macdrv_apply_virtual_desktop_cursor();
 }
 
 

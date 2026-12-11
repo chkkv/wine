@@ -45,6 +45,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
  * (see programs/explorer/desktop.c).  It is visible from every process. */
 static const WCHAR virtual_desktop_propW[] = {'_','_','w','i','n','e','_','v','i','r','t','u','a','l','_','d','e','s','k','t','o','p',0};
 static const WCHAR virtual_desktop_cursor_propW[] = {'_','_','w','i','n','e','_','v','d','_','c','u','r','s','o','r',0};
+static const WCHAR virtual_desktop_cursor_state_propW[] = {'_','_','w','i','n','e','_','v','d','_','c','u','r','s','o','r','_','s',0};
 
 /* Cross-process geometry of the virtual desktop window.  Only the desktop
  * process owns the Cocoa window, but every process which calls the cursor
@@ -445,27 +446,68 @@ BOOL macdrv_load_virtual_desktop_clip(RECT *clip, BOOL *valid)
  *
  * The cursor is owned by the Cocoa application, which is the desktop
  * process for a virtual desktop, while the window which wants a cursor
- * may live in another process.  The process calling SetCursor resolves
- * the cursor to one of the standard Cocoa cursor names and publishes it
- * as a property of the desktop window.  The desktop process then applies
- * it to its own Cocoa application, where it is actually visible.
+ * may live in another process.  The process which changes the cursor
+ * publishes its *desired* state as a property of the desktop window and
+ * the desktop process -- the only process which owns a Cocoa window --
+ * applies it to its application, where it is actually visible.
+ *
+ * A single packed property keeps the cursor id, the desired visibility and
+ * the capture state consistent, so that the desktop process can never read
+ * a mix of two processes' values.  The legacy __wine_vd_cursor property is
+ * kept in sync for debugging.
  */
-void macdrv_set_virtual_desktop_cursor_id(unsigned int id)
+#define VD_CURSOR_STATE_ID_MASK       0xff
+#define VD_CURSOR_STATE_VISIBLE       0x100
+#define VD_CURSOR_STATE_CAPTURE_SHIFT 9
+#define VD_CURSOR_STATE_CAPTURE_MASK  0x600
+#define VD_CURSOR_STATE_VALID         0x800
+
+static ULONG_PTR pack_virtual_desktop_cursor(unsigned int id, BOOL visible, unsigned int capture)
+{
+    ULONG_PTR state = VD_CURSOR_STATE_VALID | (id & VD_CURSOR_STATE_ID_MASK);
+
+    if (visible) state |= VD_CURSOR_STATE_VISIBLE;
+    state |= ((ULONG_PTR)capture << VD_CURSOR_STATE_CAPTURE_SHIFT) & VD_CURSOR_STATE_CAPTURE_MASK;
+    return state;
+}
+
+void macdrv_publish_virtual_desktop_cursor(unsigned int id, BOOL visible, unsigned int capture)
 {
     HWND desktop = NtUserGetDesktopWindow();
+    ULONG_PTR state;
 
     if (!is_virtual_desktop_window(desktop)) return;
-    if ((ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_propW) == id) return;
+
+    state = pack_virtual_desktop_cursor(id, visible, capture);
+    if ((ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_state_propW) == state) return;
+
+    NtUserSetProp(desktop, virtual_desktop_cursor_state_propW, (HANDLE)state);
     NtUserSetProp(desktop, virtual_desktop_cursor_propW, (HANDLE)(ULONG_PTR)id);
+    TRACE("publishing virtual desktop cursor id %u visible %u capture %u\n", id, visible, capture);
     NtUserPostMessage(desktop, WM_MACDRV_CURSOR_CHANGED, 0, 0);
+}
+
+BOOL macdrv_load_virtual_desktop_cursor(unsigned int *id, BOOL *visible, unsigned int *capture)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    ULONG_PTR state;
+
+    if (!is_virtual_desktop_window(desktop)) return FALSE;
+    state = (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_state_propW);
+    if (!(state & VD_CURSOR_STATE_VALID)) return FALSE;
+
+    if (id) *id = state & VD_CURSOR_STATE_ID_MASK;
+    if (visible) *visible = !!(state & VD_CURSOR_STATE_VISIBLE);
+    if (capture) *capture = (state & VD_CURSOR_STATE_CAPTURE_MASK) >> VD_CURSOR_STATE_CAPTURE_SHIFT;
+    return TRUE;
 }
 
 unsigned int macdrv_get_virtual_desktop_cursor_id(void)
 {
-    HWND desktop = NtUserGetDesktopWindow();
+    unsigned int id = 0;
 
-    if (!is_virtual_desktop_window(desktop)) return 0;
-    return (unsigned int)(ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_propW);
+    macdrv_load_virtual_desktop_cursor(&id, NULL, NULL);
+    return id;
 }
 
 
@@ -2326,6 +2368,7 @@ void macdrv_DestroyWindow(HWND hwnd)
 
     if (hwnd == virtual_desktop_hwnd)
     {
+        macdrv_reset_virtual_desktop_cursor();
         virtual_desktop_hwnd = 0;
         if (desktop_layer_hwnd == hwnd)
         {
@@ -3169,6 +3212,7 @@ void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event)
 void macdrv_app_activated(void)
 {
     TRACE("\n");
+    macdrv_resume_virtual_desktop_cursor();
     macdrv_UpdateClipboard();
 }
 
@@ -3180,6 +3224,7 @@ void macdrv_app_activated(void)
  */
 void macdrv_app_deactivated(void)
 {
+    macdrv_suspend_virtual_desktop_cursor();
     NtUserClipCursor(NULL);
 
     if (get_active_window() == NtUserGetForegroundWindow())

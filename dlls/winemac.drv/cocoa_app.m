@@ -2853,6 +2853,69 @@ void macdrv_set_cursor(CFStringRef name, CFArrayRef frames)
 }
 
 /***********************************************************************
+ *              macdrv_set_app_cursor_hidden
+ *
+ * Hide or show the cursor through the Cocoa controller, on the main
+ * thread.  NSCursor's hide count is per application and AppKit restores
+ * the cursor automatically when the application exits, which is what a
+ * virtual desktop game needs: a crashed desktop process must not leave
+ * the system cursor hidden.
+ *
+ * The WindowServer only honors the request for an application which AppKit
+ * considers active.  The process which owns the virtual desktop window can
+ * be inactive while another Wine process (the explicit "explorer /desktop"
+ * instance) has the frontmost window, even though both show the same
+ * desktop.  In that case activate the Wine application first; if the
+ * frontmost application is unrelated, leave the cursor alone
+ * (macdrv_suspend_virtual_desktop_cursor() re-applies the state when the
+ * desktop becomes active again).
+ */
+BOOL macdrv_set_app_cursor_hidden(BOOL hidden)
+{
+    __block BOOL applied = TRUE;
+
+    OnMainThread(^{
+        WineApplicationController *controller = [WineApplicationController sharedController];
+
+        if (hidden)
+        {
+            if (![NSApp isActive])
+            {
+                NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+                NSRunningApplication *current = [NSRunningApplication currentApplication];
+                BOOL same_app = front && ![front bundleIdentifier] &&
+                                [[front localizedName] isEqualToString:[current localizedName]];
+
+                if (same_app)
+                {
+                    [controller tryToActivateIgnoringOtherApps:YES];
+
+                    if (![NSApp isActive])
+                    {
+                        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.5];
+                        while (![NSApp isActive] && [deadline timeIntervalSinceNow] > 0)
+                            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+                    }
+                }
+
+                if (![NSApp isActive])
+                {
+                    applied = FALSE;
+                    return;
+                }
+            }
+
+            [controller hideCursor];
+        }
+        else
+            [controller unhideCursor];
+    });
+
+    return applied;
+}
+
+/***********************************************************************
  *              macdrv_get_cursor_position
  *
  * Obtains the current cursor position.  Returns zero on failure,
