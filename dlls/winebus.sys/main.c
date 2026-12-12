@@ -1319,7 +1319,7 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
         winebus_call(xbox_stop, NULL);
 
         WaitForMultipleObjects(bus_count, bus_thread, TRUE, INFINITE);
-        while (bus_count--) CloseHandle(bus_thread[bus_count]);
+        while (bus_count) CloseHandle(bus_thread[--bus_count]);
 
         irp->IoStatus.Status = STATUS_SUCCESS;
         IoSkipCurrentIrpStackLocation(irp);

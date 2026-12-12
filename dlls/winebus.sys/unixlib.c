@@ -23,6 +23,7 @@
 #include "config.h"
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 #include "ntstatus.h"
@@ -435,37 +436,60 @@ BOOL bus_event_queue_pop(struct list *queue, struct bus_event *event)
 
 typedef ULONG PTR32;
 
+struct bus_options32
+{
+    BOOL disable_sdl;
+    BOOL disable_hidraw;
+    BOOL disable_input;
+    BOOL disable_udevd;
+    BOOL split_controllers;
+    BOOL map_controllers;
+    UINT mappings_count;
+    PTR32 devices_next, devices_prev;
+    PTR32 mappings;
+};
+
+C_ASSERT(offsetof(struct bus_options32, disable_sdl) == 0);
+C_ASSERT(offsetof(struct bus_options32, disable_hidraw) == 4);
+C_ASSERT(offsetof(struct bus_options32, disable_input) == 8);
+C_ASSERT(offsetof(struct bus_options32, disable_udevd) == 12);
+C_ASSERT(offsetof(struct bus_options32, split_controllers) == 16);
+C_ASSERT(offsetof(struct bus_options32, map_controllers) == 20);
+C_ASSERT(offsetof(struct bus_options32, mappings_count) == 24);
+C_ASSERT(offsetof(struct bus_options32, devices_next) == 28);
+C_ASSERT(offsetof(struct bus_options32, devices_prev) == 32);
+C_ASSERT(offsetof(struct bus_options32, mappings) == 36);
+C_ASSERT(sizeof(struct bus_options32) == 40);
+
 static NTSTATUS wow64_sdl_bus_init(void *args)
 {
-    struct
-    {
-        BOOL disable_sdl;
-        BOOL disable_hidraw;
-        BOOL disable_input;
-        BOOL disable_udevd;
-        BOOL split_controllers;
-        BOOL map_controllers;
-        UINT mappings_count;
-        PTR32 mappings;
-    } const *params32 = args;
+    const struct bus_options32 *params32 = args;
     struct bus_options params =
     {
-        params32->disable_sdl,
-        params32->disable_hidraw,
-        params32->disable_input,
-        params32->disable_udevd,
-        params32->split_controllers,
-        params32->map_controllers,
-        params32->mappings_count,
+        .disable_sdl = params32->disable_sdl,
+        .disable_hidraw = params32->disable_hidraw,
+        .disable_input = params32->disable_input,
+        .disable_udevd = params32->disable_udevd,
+        .split_controllers = params32->split_controllers,
+        .map_controllers = params32->map_controllers,
+        .mappings_count = params32->mappings_count,
+        .mappings = NULL,
     };
-    PTR32 *mappings = UlongToPtr(params32->mappings);
+    size_t count = params.mappings_count, i;
     NTSTATUS status;
-    int i;
 
-    params.mappings = malloc(params32->mappings_count * sizeof(char *));
-    for (i = 0; i < params32->mappings_count; ++i) params.mappings[i] = UlongToPtr(mappings[i]);
+    list_init(&params.devices);
+    if (count)
+    {
+        const PTR32 *mappings = UlongToPtr(params32->mappings);
 
-    status = sdl_bus_init(args);
+        if (!mappings) return STATUS_INVALID_PARAMETER;
+        if (count > SIZE_MAX / sizeof(*params.mappings)) return STATUS_NO_MEMORY;
+        if (!(params.mappings = malloc(count * sizeof(*params.mappings)))) return STATUS_NO_MEMORY;
+        for (i = 0; i < count; ++i) params.mappings[i] = UlongToPtr(mappings[i]);
+    }
+
+    status = sdl_bus_init(&params);
 
     free(params.mappings);
     return status;
