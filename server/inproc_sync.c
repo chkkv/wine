@@ -24,6 +24,10 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+
 #include "ntstatus.h"
 #include "winternl.h"
 
@@ -240,7 +244,7 @@ static int get_obj_inproc_sync( struct object *obj, int *type )
     return fd;
 }
 
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
 
 #include <fcntl.h>
 

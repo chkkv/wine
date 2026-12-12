@@ -66,11 +66,22 @@
 #if defined(__APPLE__)
 #define host_page_size mac_host_page_size
 # include <mach/mach_init.h>
-# include <mach/mach_vm.h>
+# include <TargetConditionals.h>
+# if !TARGET_OS_IPHONE
+#  include <mach/mach_vm.h>
+# endif
 # include <mach/task.h>
 # include <mach/thread_state.h>
 # include <mach/vm_map.h>
 #undef host_page_size
+# if TARGET_OS_IPHONE
+/* The public iOS interfaces retain 64-bit addresses and sizes on arm64. */
+#  define mach_vm_address_t vm_address_t
+#  define mach_vm_size_t vm_size_t
+#  define mach_vm_map vm_map_64
+#  define mach_vm_deallocate vm_deallocate
+#  define mach_vm_region vm_region_64
+# endif
 #endif
 
 #if defined(HAVE_LINUX_USERFAULTFD_H) && defined(HAVE_LINUX_FS_H)

@@ -19,9 +19,13 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-#ifdef __APPLE__
-
 #include "config.h"
+
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 
 #include <errno.h>
 #include <fcntl.h>
@@ -823,7 +827,7 @@ void msync_grab_object( struct msync *msync )
     __atomic_fetch_add( &obj->refcount, 1, __ATOMIC_SEQ_CST );
 }
 
-#else /* __APPLE__ */
+#else /* no msync */
 
 int do_msync(void)
 {
@@ -838,4 +842,4 @@ void msync_init(void)
 {
 }
 
-#endif /* __APPLE__ */
+#endif

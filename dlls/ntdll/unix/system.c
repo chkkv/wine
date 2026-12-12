@@ -60,8 +60,11 @@
 #ifdef __APPLE__
 # include <CoreFoundation/CoreFoundation.h>
 # include <IOKit/IOKitLib.h>
-# include <IOKit/ps/IOPSKeys.h>
-# include <IOKit/ps/IOPowerSources.h>
+# include <TargetConditionals.h>
+# if !TARGET_OS_IPHONE
+#  include <IOKit/ps/IOPSKeys.h>
+#  include <IOKit/ps/IOPowerSources.h>
+# endif
 # include <mach/mach.h>
 # include <mach/machine.h>
 # include <mach/mach_init.h>
@@ -4311,6 +4314,17 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
     }
 
     closedir(d);
+    return STATUS_SUCCESS;
+}
+
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+
+static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
+{
+    /* The iOS host has no IOPowerSources interface. Report external power
+     * without a Windows-visible battery, and no runtime estimate. */
+    bs->AcOnLine = TRUE;
+    bs->EstimatedTime = ~0u;
     return STATUS_SUCCESS;
 }
 

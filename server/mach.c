@@ -45,8 +45,21 @@
 #include <mach/mach.h>
 #include <mach/mach_error.h>
 #include <mach/thread_act.h>
-#include <mach/mach_vm.h>
-#include <servers/bootstrap.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+# include <mach/vm_map.h>
+/* The public iOS interfaces retain 64-bit addresses and sizes on arm64. */
+# define mach_vm_address_t vm_address_t
+# define mach_vm_size_t vm_size_t
+# define mach_vm_offset_t vm_offset_t
+# define mach_vm_read_overwrite vm_read_overwrite
+# define mach_vm_write vm_write
+# define mach_vm_region vm_region_64
+# define mach_vm_protect vm_protect
+#else
+# include <mach/mach_vm.h>
+# include <servers/bootstrap.h>
+#endif
 
 static mach_port_t server_mach_port;
 
@@ -92,14 +105,24 @@ static int is_rosetta( void )
     return rosetta_status;
 }
 
+#if TARGET_OS_IPHONE
+extern kern_return_t bootstrap_register2( mach_port_t bp, const char *name, mach_port_t sp, uint64_t flags )
+    __attribute__((weak_import));
+#else
 extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, mach_port_t sp, uint64_t flags );
+#endif
 
 /* initialize the process control mechanism */
 void init_tracing_mechanism(void)
 {
     mach_port_t bp;
 
+#if TARGET_OS_IPHONE
+    if (!bootstrap_register2) fatal_error( "bootstrap_register2 is unavailable\n" );
+    if (task_get_special_port( mach_task_self(), TASK_BOOTSTRAP_PORT, &bp ) != KERN_SUCCESS)
+#else
     if (task_get_bootstrap_port( mach_task_self(), &bp ) != KERN_SUCCESS)
+#endif
         fatal_error( "Can't find bootstrap port\n" );
     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &server_mach_port ) != KERN_SUCCESS)
         fatal_error( "Can't allocate port\n" );

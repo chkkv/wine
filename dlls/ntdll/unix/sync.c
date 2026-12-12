@@ -141,20 +141,55 @@ static inline int futex_wake_one( const LONG *addr )
 
 #include <AvailabilityMacros.h>
 
-#ifdef MAC_OS_VERSION_14_4
-#include <os/os_sync_wait_on_address.h>
+#include <TargetConditionals.h>
+
+#if TARGET_OS_IPHONE
+# if __has_include(<os/os_sync_wait_on_address.h>)
+#  define HAVE_OS_SYNC_WAIT_ON_ADDRESS
+# endif
+#elif defined(MAC_OS_VERSION_14_4)
+# define HAVE_OS_SYNC_WAIT_ON_ADDRESS
+#endif
+
+#ifdef HAVE_OS_SYNC_WAIT_ON_ADDRESS
+# include <os/os_sync_wait_on_address.h>
 #endif
 
 #define UL_COMPARE_AND_WAIT 1
 
+#if TARGET_OS_IPHONE
+extern int __ulock_wait( uint32_t operation, void *addr, uint64_t value, uint32_t timeout ) __attribute__((weak_import));
+extern int __ulock_wake( uint32_t operation, void *addr, uint64_t wake_value ) __attribute__((weak_import));
+
+static pthread_mutex_t alert_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t alert_cond = PTHREAD_COND_INITIALIZER;
+
+static int alert_cond_wait( const LONG *addr, int val, const struct timespec *timeout )
+{
+    int ret = 0;
+
+    pthread_mutex_lock( &alert_mutex );
+    if (__atomic_load_n( addr, __ATOMIC_ACQUIRE ) == val)
+    {
+        if (timeout) ret = pthread_cond_timedwait_relative_np( &alert_cond, &alert_mutex, timeout );
+        else ret = pthread_cond_wait( &alert_cond, &alert_mutex );
+    }
+    pthread_mutex_unlock( &alert_mutex );
+
+    if (!ret) return 0;
+    errno = ret;
+    return -1;
+}
+#else
 extern int __ulock_wait( uint32_t operation, void *addr, uint64_t value, uint32_t timeout );
 
 extern int __ulock_wake( uint32_t operation, void *addr, uint64_t wake_value );
+#endif
 
 static inline int futex_wait( const LONG *addr, int val, struct timespec *timeout )
 {
-#ifdef MAC_OS_VERSION_14_4
-    if (__builtin_available( macOS 14.4, * ))
+#ifdef HAVE_OS_SYNC_WAIT_ON_ADDRESS
+    if (__builtin_available( macOS 14.4, iOS 17.4, * ))
     {
         /* 18446744073 seconds could overflow a uint64_t in nanoseconds */
         if (timeout && timeout->tv_sec < 18446744073)
@@ -171,6 +206,18 @@ static inline int futex_wait( const LONG *addr, int val, struct timespec *timeou
         }
 
         return os_sync_wait_on_address( (void *)addr, (uint64_t)val, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE );
+    }
+#endif
+
+#if TARGET_OS_IPHONE
+    if (!__ulock_wait || !__ulock_wake) return alert_cond_wait( addr, val, timeout );
+    /* The legacy timeout is 32-bit. Use a bounded wait and let the caller
+     * recompute the remaining time for longer deadlines. */
+    if (timeout && timeout->tv_sec >= 4294)
+    {
+        int ret = __ulock_wait( UL_COMPARE_AND_WAIT, (void *)addr, (uint64_t)val, UINT32_MAX );
+        if (ret == -1 && errno == ETIMEDOUT) errno = EAGAIN;
+        return ret;
     }
 #endif
 
@@ -192,9 +239,19 @@ static inline int futex_wait( const LONG *addr, int val, struct timespec *timeou
 
 static inline int futex_wake_one( const LONG *addr )
 {
-#ifdef MAC_OS_VERSION_14_4
-    if (__builtin_available( macOS 14.4, * ))
+#ifdef HAVE_OS_SYNC_WAIT_ON_ADDRESS
+    if (__builtin_available( macOS 14.4, iOS 17.4, * ))
         return os_sync_wake_by_address_any( (void *)addr, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE );
+#endif
+#if TARGET_OS_IPHONE
+    if (!__ulock_wait || !__ulock_wake)
+    {
+        pthread_mutex_lock( &alert_mutex );
+        /* The condition variable is shared by all alert addresses. */
+        pthread_cond_broadcast( &alert_cond );
+        pthread_mutex_unlock( &alert_mutex );
+        return 0;
+    }
 #endif
     return __ulock_wake( UL_COMPARE_AND_WAIT, (void *)addr, 0 );
 }

@@ -1471,7 +1471,14 @@ static int server_connect(void)
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_error.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+/* The task port right cannot be sent over the Unix request socket. */
+extern kern_return_t bootstrap_look_up( mach_port_t port, const char *name, mach_port_t *service )
+    __attribute__((weak_import));
+#else
 #include <servers/bootstrap.h>
+#endif
 
 /* send our task port to the server */
 static void send_server_task_port(void)
@@ -1485,7 +1492,13 @@ static void send_server_task_port(void)
         mach_msg_port_descriptor_t  task_port;
     } msg;
 
+#if TARGET_OS_IPHONE
+    if (!bootstrap_look_up) fatal_error( "bootstrap_look_up is unavailable\n" );
+    if (task_get_special_port( mach_task_self(), TASK_BOOTSTRAP_PORT, &bootstrap_port ) != KERN_SUCCESS)
+        fatal_error( "cannot get the bootstrap port\n" );
+#else
     if (task_get_bootstrap_port(mach_task_self(), &bootstrap_port) != KERN_SUCCESS) return;
+#endif
 
     if (!server_dir)
     {
