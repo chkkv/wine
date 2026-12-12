@@ -1082,9 +1082,11 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
         break;
 
     case WM_CLOSE:
-        /* A virtual desktop window must stay alive even if the window manager
-         * asks it to close; apps keep running on that desktop. */
-        TRACE( "ignoring WM_CLOSE for desktop %p\n", hwnd );
+        /* The server posts WM_CLOSE through the one-second desktop close
+         * timeout after the last application exits.  Quit the desktop process
+         * so the virtual desktop window closes, matching the X11/upstream
+         * behaviour. */
+        PostQuitMessage( 0 );
         return 0;
 
     case WM_SETCURSOR:
@@ -1552,9 +1554,12 @@ void manage_desktop( WCHAR *arg )
     status = NtSetInformationProcess( GetCurrentProcess(), ProcessWineGrantAdminToken, NULL, 0 );
     if (status) WARN( "couldn't set admin token for desktop, error %08lx\n", status );
 
-    /* create the desktop window */
+    /* create the desktop window.  A virtual desktop window is presented with
+     * a Cocoa title bar and a minimize button (see macdrv's window features),
+     * so it needs WS_MINIMIZEBOX for SC_MINIMIZE to be accepted. */
     hwnd = CreateWindowExW( 0, DESKTOP_CLASS_ATOM, NULL,
-                            WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 0, 0, 0, 0, 0, &guid );
+                            WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN |
+                            (using_root ? 0 : WS_MINIMIZEBOX), 0, 0, 0, 0, 0, 0, 0, &guid );
 
     if (hwnd)
     {
