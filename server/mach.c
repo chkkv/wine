@@ -48,6 +48,9 @@
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
 # include <mach/vm_map.h>
+# include <string.h>
+# include <sys/socket.h>
+# include <sys/un.h>
 /* The public iOS interfaces retain 64-bit addresses and sizes on arm64. */
 # define mach_vm_address_t vm_address_t
 # define mach_vm_size_t vm_size_t
@@ -61,7 +64,9 @@
 # include <servers/bootstrap.h>
 #endif
 
+#if !TARGET_OS_IPHONE
 static mach_port_t server_mach_port;
+#endif
 
 void sigchld_callback(void)
 {
@@ -106,23 +111,72 @@ static int is_rosetta( void )
 }
 
 #if TARGET_OS_IPHONE
-extern kern_return_t bootstrap_register2( mach_port_t bp, const char *name, mach_port_t sp, uint64_t flags )
-    __attribute__((weak_import));
-#else
-extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, mach_port_t sp, uint64_t flags );
+
+void init_tracing_mechanism(void)
+{
+}
+
+void init_process_tracing( struct process *process )
+{
+}
+
+/* Only accept a task port for a connection accepted by our master socket.
+ * An inherited socketpair identifies its creator, not the child, so those
+ * clients intentionally have no Mach tracing. In particular, never pass an
+ * untrusted protocol PID to task_for_pid using the server's credentials. */
+void init_master_process_tracing( struct process *process, int client )
+{
+#if defined(LOCAL_PEERTOKEN) && defined(LOCAL_PEERPID) && defined(TASK_AUDIT_TOKEN)
+    audit_token_t peer;
+    audit_token_t task;
+    socklen_t len = sizeof(peer);
+    mach_msg_type_number_t count = TASK_AUDIT_TOKEN_COUNT;
+    mach_port_t port;
+    kern_return_t ret;
+    pid_t pid;
+
+    if (getsockopt( client, SOL_LOCAL, LOCAL_PEERTOKEN, &peer, &len ) || len != sizeof(peer))
+        goto no_peer;
+    len = sizeof(pid);
+    if (getsockopt( client, SOL_LOCAL, LOCAL_PEERPID, &pid, &len ) || len != sizeof(pid) || pid <= 0)
+        goto no_peer;
+
+    if ((ret = task_for_pid( mach_task_self(), pid, &port )) != KERN_SUCCESS)
+    {
+        fprintf( stderr, "wineserver: task_for_pid(%d) failed: %x\n", pid, ret );
+        return;
+    }
+
+    /* A PID can be recycled between connect and task_for_pid. The audit
+     * token includes the process generation; never use a mismatched right. */
+    if (task_info( port, TASK_AUDIT_TOKEN, (task_info_t)&task, &count ) == KERN_SUCCESS &&
+        count == TASK_AUDIT_TOKEN_COUNT && !memcmp( &peer, &task, sizeof(peer) ))
+    {
+        process->trace_data = port;
+        return;
+    }
+    mach_port_deallocate( mach_task_self(), port );
+    fprintf( stderr, "wineserver: task audit token could not be verified for pid %d\n", pid );
+    return;
+
+no_peer:
 #endif
+    {
+        static int warned;
+        if (!warned++) fprintf( stderr, "wineserver: cannot authenticate socket peer for Mach tracing\n" );
+    }
+}
+
+#else
+
+extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, mach_port_t sp, uint64_t flags );
 
 /* initialize the process control mechanism */
 void init_tracing_mechanism(void)
 {
     mach_port_t bp;
 
-#if TARGET_OS_IPHONE
-    if (!bootstrap_register2) fatal_error( "bootstrap_register2 is unavailable\n" );
-    if (task_get_special_port( mach_task_self(), TASK_BOOTSTRAP_PORT, &bp ) != KERN_SUCCESS)
-#else
     if (task_get_bootstrap_port( mach_task_self(), &bp ) != KERN_SUCCESS)
-#endif
         fatal_error( "Can't find bootstrap port\n" );
     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &server_mach_port ) != KERN_SUCCESS)
         fatal_error( "Can't allocate port\n" );
@@ -181,6 +235,8 @@ void init_process_tracing( struct process *process )
      * reapply all thread priorities here after process tracing is initialized */
     set_process_base_priority( process, process->base_priority );
 }
+
+#endif
 
 /* terminate the per-process tracing mechanism */
 void finish_process_tracing( struct process *process )

@@ -134,6 +134,7 @@ extern struct thread *console_get_renderer( struct console *console );
 
 extern void init_tracing_mechanism(void);
 extern void init_process_tracing( struct process *process );
+extern void init_master_process_tracing( struct process *process, int client );
 extern void finish_process_tracing( struct process *process );
 extern int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, char *dest );
 extern int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, const char *src,

@@ -46,6 +46,7 @@
 #include <poll.h>
 #ifdef __APPLE__
 # include <mach/mach_time.h>
+# include <TargetConditionals.h>
 #endif
 
 #include "ntstatus.h"
@@ -562,6 +563,9 @@ static void master_socket_poll_event( struct fd *fd, int event )
         fcntl( client, F_SETFL, O_NONBLOCK );
         if ((process = create_process( client, NULL, 0, NULL, NULL, NULL, 0, NULL )))
         {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+            init_master_process_tracing( process, client );
+#endif
             create_thread( -1, process, NULL );
             release_object( process );
         }
