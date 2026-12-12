@@ -27,6 +27,33 @@
 
 #include "config.h"
 
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+
+#include <unistd.h>
+
+#include "ntstatus.h"
+#include "unix_private.h"
+
+NTSTATUS cdrom_DeviceIoControl( HANDLE device, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                                IO_STATUS_BLOCK *io, UINT code, void *in_buffer,
+                                UINT in_size, void *out_buffer, UINT out_size )
+{
+    NTSTATUS status;
+    int fd, needs_close;
+
+    if ((status = server_get_unix_fd( device, 0, &fd, &needs_close, NULL, NULL ))) return status;
+    if (needs_close) close( fd );
+
+    /* No native storage controls. Let the server handle emulated devices. */
+    return STATUS_NOT_SUPPORTED;
+}
+
+#else
+
 #include <errno.h>
 #include <string.h>
 #include <stdarg.h>
@@ -126,9 +153,6 @@ typedef struct
 #include "wine/server.h"
 #include "unix_private.h"
 
-#if defined(__APPLE__) && !TARGET_OS_IPHONE
-#include <TargetConditionals.h>
-#endif
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(cdrom);
@@ -3252,3 +3276,5 @@ NTSTATUS cdrom_DeviceIoControl( HANDLE device, HANDLE event, PIO_APC_ROUTINE apc
         file_complete_async( device, options, event, apc, apc_user, io, status, sz );
     return status;
 }
+
+#endif /* iOS */

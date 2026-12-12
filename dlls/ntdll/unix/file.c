@@ -26,6 +26,13 @@
 
 #include "config.h"
 
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+# if TARGET_OS_IPHONE
+#  define IOS_FAKEFS
+# endif
+#endif
+
 #include <assert.h>
 #include <sys/types.h>
 #include <dirent.h>
@@ -87,7 +94,7 @@
 #ifdef HAVE_SYS_PARAM_H
 #include <sys/param.h>
 #endif
-#ifdef HAVE_SYS_CONF_H
+#if defined(HAVE_SYS_CONF_H) && !defined(IOS_FAKEFS)
 #include <sys/conf.h>
 #endif
 #ifdef HAVE_SYS_MOUNT_H
@@ -103,7 +110,7 @@
 #undef XATTR_ADDITIONAL_OPTIONS
 #include <sys/extattr.h>
 #endif
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(IOS_FAKEFS)
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 #include <time.h>
@@ -263,7 +270,9 @@ static const WCHAR unix_prefixW[] = {'\\','?','?','\\','u','n','i','x'};
 static const BOOL is_case_sensitive = FALSE;
 
 static pthread_mutex_t dir_mutex = PTHREAD_MUTEX_INITIALIZER;
+#ifndef IOS_FAKEFS
 static pthread_mutex_t mnt_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 /* check if a given Unicode char is OK in a DOS short name */
 static inline BOOL is_invalid_dos_char( WCHAR ch )
@@ -273,6 +282,7 @@ static inline BOOL is_invalid_dos_char( WCHAR ch )
     return wcschr( invalid_chars, ch ) != NULL;
 }
 
+#ifndef IOS_FAKEFS
 /* check if the device can be a mounted volume */
 static inline BOOL is_valid_mounted_device( const struct stat *st )
 {
@@ -283,6 +293,8 @@ static inline BOOL is_valid_mounted_device( const struct stat *st )
     return S_ISCHR( st->st_mode );
 #endif
 }
+
+#endif
 
 static inline void ignore_file( const char *name )
 {
@@ -346,6 +358,7 @@ static BOOL is_wildcard( WCHAR c )
     return c == '*' || c == '?' || c == '>' || c == '<' || c == '\"';
 }
 
+#ifndef IOS_FAKEFS
 static inline BOOL has_wildcard( const UNICODE_STRING *mask )
 {
     int i;
@@ -356,6 +369,7 @@ static inline BOOL has_wildcard( const UNICODE_STRING *mask )
 
     return FALSE;
 }
+#endif
 
 NTSTATUS errno_to_status( int err )
 {
@@ -984,6 +998,9 @@ static char *get_default_drive_device( const char *root )
     if (device) ret = strdup( device );
     mutex_unlock( &mnt_mutex );
 
+#elif defined(IOS_FAKEFS)
+    /* The prefix and dosdevices paths are already backed by POSIX files.
+     * Do not auto-discover raw host disks for those paths. */
 #elif defined(__APPLE__)
     struct statfs *mntStat;
     struct stat st;
@@ -1030,6 +1047,7 @@ static char *get_default_drive_device( const char *root )
 }
 
 
+#ifndef IOS_FAKEFS
 /***********************************************************************
  *           get_device_mount_point
  *
@@ -1114,9 +1132,10 @@ static char *get_device_mount_point( dev_t dev )
 #endif
     return ret;
 }
+#endif
 
 
-#if defined(HAVE_GETATTRLIST) && defined(ATTR_VOL_CAPABILITIES) && \
+#if !defined(IOS_FAKEFS) && defined(HAVE_GETATTRLIST) && defined(ATTR_VOL_CAPABILITIES) && \
     defined(VOL_CAPABILITIES_FORMAT) && defined(VOL_CAP_FMT_CASE_SENSITIVE)
 
 static pthread_mutex_t fs_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -1266,7 +1285,10 @@ done:
  */
 static BOOLEAN get_dir_case_sensitivity_stat( int root_fd, const char *dir )
 {
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__FreeBSD_kernel__)
+#if defined(IOS_FAKEFS)
+    /* Let Wine perform case-insensitive path lookups when needed. */
+    return TRUE;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__FreeBSD_kernel__)
     struct statfs stfs;
     int fd;
 
@@ -1351,7 +1373,7 @@ static BOOLEAN get_dir_case_sensitivity_stat( int root_fd, const char *dir )
  */
 static BOOLEAN get_dir_case_sensitivity( int root_fd, const char *dir )
 {
-#if defined(HAVE_GETATTRLIST) && defined(ATTR_VOL_CAPABILITIES) && \
+#if !defined(IOS_FAKEFS) && defined(HAVE_GETATTRLIST) && defined(ATTR_VOL_CAPABILITIES) && \
     defined(VOL_CAPABILITIES_FORMAT) && defined(VOL_CAP_FMT_CASE_SENSITIVE)
     int case_sensitive = get_dir_case_sensitivity_attr( root_fd, dir );
     if (case_sensitive != -1) return case_sensitive;
@@ -2189,7 +2211,7 @@ static NTSTATUS server_get_name_info( HANDLE handle, FILE_NAME_INFORMATION *info
 }
 
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(IOS_FAKEFS)
 static LONGLONG get_free_bytes_for_important_data(int fd)
 {
     CFURLRef url = NULL;
@@ -2221,7 +2243,7 @@ static NTSTATUS get_full_size_info(int fd, FILE_FS_FULL_SIZE_INFORMATION *info) 
     struct statfs stfs;
 #endif
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(IOS_FAKEFS)
     LONGLONG important_free_bytes;
 #endif
 
@@ -2237,17 +2259,19 @@ static NTSTATUS get_full_size_info(int fd, FILE_FS_FULL_SIZE_INFORMATION *info) 
     bsize = stfs.f_bsize;
 #endif
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(IOS_FAKEFS)
     important_free_bytes = get_free_bytes_for_important_data( fd );
     if (important_free_bytes != -1) stfs.f_bavail = stfs.f_bfree = important_free_bytes / bsize;
 #endif
 
+#ifndef IOS_FAKEFS
     if (bsize == 2048)  /* assume CD-ROM */
     {
         info->BytesPerSector = 2048;
         info->SectorsPerAllocationUnit = 1;
     }
     else
+#endif
     {
         info->BytesPerSector = 512;
         info->SectorsPerAllocationUnit = 8;
@@ -2621,6 +2645,7 @@ done:
 #endif /* VFAT_IOCTL_READDIR_BOTH */
 
 
+#ifndef IOS_FAKEFS
 #ifdef HAVE_GETATTRLIST
 /***********************************************************************
  *           read_directory_getattrlist
@@ -2687,6 +2712,8 @@ static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *uni
 }
 
 
+#endif /* !IOS_FAKEFS */
+
 /***********************************************************************
  *           read_directory_readdir
  *
@@ -2722,6 +2749,7 @@ done:
  */
 static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICODE_STRING *mask )
 {
+#ifndef IOS_FAKEFS
     NTSTATUS status;
 
 #ifdef VFAT_IOCTL_READDIR_BOTH
@@ -2744,6 +2772,7 @@ static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICOD
         }
     }
 
+#endif
     return read_directory_data_readdir( data, mask );
 }
 
@@ -4576,6 +4605,9 @@ NTSTATUS ntdll_get_unix_file_name( const WCHAR *dos, char **unix_name, UINT disp
  */
 static NTSTATUS unmount_device( HANDLE handle )
 {
+#ifdef IOS_FAKEFS
+    return STATUS_INVALID_DEVICE_REQUEST;
+#else
     NTSTATUS status;
     int unix_fd, needs_close;
 
@@ -4612,6 +4644,7 @@ static NTSTATUS unmount_device( HANDLE handle )
         if (needs_close) close( unix_fd );
     }
     return status;
+#endif
 }
 
 
@@ -7198,7 +7231,7 @@ NTSTATUS WINAPI NtNotifyChangeDirectoryFile( HANDLE handle, HANDLE event, PIO_AP
 }
 
 
-#if defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__)
+#if defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__) || (defined(__APPLE__) && !defined(IOS_FAKEFS))
 /* helper for FILE_GetDeviceInfo to hide some platform differences in fstatfs */
 static inline void get_device_info_fstatfs( FILE_FS_DEVICE_INFORMATION *info, const char *fstypename,
                                             unsigned int flags )
@@ -7265,6 +7298,15 @@ NTSTATUS get_device_info( int fd, FILE_FS_DEVICE_INFORMATION *info )
         case SCSI_TAPE_MAJOR:
             info->DeviceType = FILE_DEVICE_TAPE;
             break;
+        }
+#elif defined(IOS_FAKEFS)
+        if (isatty( fd )) info->DeviceType = FILE_DEVICE_SERIAL_PORT;
+        else
+        {
+            struct stat null_st;
+
+            if (!stat( "/dev/null", &null_st ) && st.st_rdev == null_st.st_rdev)
+                info->DeviceType = FILE_DEVICE_NULL;
         }
 #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__APPLE__)
         {
@@ -7347,6 +7389,12 @@ NTSTATUS get_device_info( int fd, FILE_FS_DEVICE_INFORMATION *info )
             info->DeviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
             break;
         }
+#elif defined(IOS_FAKEFS)
+        struct statvfs stfs;
+
+        info->DeviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
+        if (!fstatvfs( fd, &stfs ) && (stfs.f_flag & ST_RDONLY))
+            info->Characteristics |= FILE_READ_ONLY_DEVICE;
 #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__)
         struct statfs stfs;
 
@@ -7505,6 +7553,7 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
         }
 
         if (!get_mountmgr_fs_info( handle, fd, &drive, sizeof(drive) )) fs_type = drive.fs_type;
+#ifndef IOS_FAKEFS
         else
         {
             struct statfs stfs;
@@ -7536,6 +7585,7 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
 #endif
             }
         }
+#endif
 
         switch (fs_type)
         {
@@ -7591,7 +7641,30 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
 
         if (get_mountmgr_fs_info( handle, fd, drive, sizeof(data) ))
         {
+#ifdef IOS_FAKEFS
+            struct stat st;
+
+            if (fstat( fd, &st ) < 0)
+            {
+                status = errno_to_status( errno );
+                break;
+            }
+            if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))
+            {
+                status = STATUS_INVALID_DEVICE_REQUEST;
+                break;
+            }
+
+            /* Synthesize an unlabeled volume for directory-backed drives. */
+            info->VolumeCreationTime.QuadPart = 0;
+            info->VolumeSerialNumber = st.st_dev;
+            info->VolumeLabelLength = 0;
+            info->SupportsObjects = FALSE;
+            io->Information = offsetof( FILE_FS_VOLUME_INFORMATION, VolumeLabel );
+            status = STATUS_SUCCESS;
+#else
             status = STATUS_NOT_IMPLEMENTED;
+#endif
             break;
         }
 
