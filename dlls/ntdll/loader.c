@@ -4970,6 +4970,10 @@ static void init_wow64( CONTEXT *context )
             default_load_path = params->DllPath.Buffer;
             if (!default_load_path)
                 get_dll_load_path( params->ImagePathName.Buffer, NULL, dll_safe_mode, &default_load_path );
+#ifdef __WINE_IOS__
+            if (!default_load_path || !default_load_path[0])
+                default_load_path = (WCHAR *)L"C:\\windows\\system32;C:\\windows";
+#endif
             status = load_dll( NULL, wow64_dll, 0, &wm, FALSE );
         }
         else
@@ -5142,6 +5146,10 @@ void loader_init( CONTEXT *context, void **entry )
         default_load_path = peb->ProcessParameters->DllPath.Buffer;
         if (!default_load_path)
             get_dll_load_path( peb->ProcessParameters->ImagePathName.Buffer, NULL, dll_safe_mode, &default_load_path );
+#ifdef __WINE_IOS__
+        if (!default_load_path || !default_load_path[0])
+            default_load_path = (WCHAR *)L"C:\\windows\\system32;C:\\windows";
+#endif
 
         if (NtCurrentTeb()->WowTebOffset) init_wow64( context );
 
