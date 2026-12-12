@@ -108,9 +108,9 @@ set +e
     --enable-archs=arm64ec \
     --prefix="$PREFIX" \
     --without-x --without-freetype --without-gnutls --without-sdl \
-    --without-vulkan --without-cups --without-alsa --without-pulse \
+    --without-opengl --without-vulkan --without-cups --without-alsa --without-pulse \
     --without-coreaudio --without-dbus --without-udev --without-gstreamer \
-    enable_explorer=yes \
+    enable_explorer=yes enable_opengl32=no enable_winebus_sys=no enable_winspool_drv=no \
     ${WINE_TOOLS:+--with-wine-tools="$WINE_TOOLS"} \
     CC="$IOS_CC" CXX="$IOS_CXX" \
     > configure.log 2>&1
