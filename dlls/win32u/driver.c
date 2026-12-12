@@ -1011,6 +1011,11 @@ static BOOL load_desktop_driver( HWND hwnd )
 static void load_display_driver(void)
 {
     USEROBJECTFLAGS flags;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    null_user_driver.pCreateWindow = nulldrv_CreateWindow;
+    __wine_set_user_driver( &null_user_driver, WINE_GDI_DRIVER_VERSION );
+    return;
+#endif
     HWINSTA winstation;
 
     if (is_service_process() || !load_desktop_driver( get_desktop_window() ) || user_driver == &lazy_load_driver)
