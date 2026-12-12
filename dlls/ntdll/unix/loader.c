@@ -477,7 +477,16 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
  *
  * argv[0] and argv[1] must be reserved for the preloader and loader respectively.
  */
-NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info )
+/* WOA (Windows on ARM) KUSER_SHARED_DATA emulation switch.  The full
+ * 11.0 implementation read a per-prefix file; the iOS/ARM64EC build keeps the
+ * environment-variable form only. */
+BOOL woa_emu_enabled(void)
+{
+    const char *env = getenv( "WINE_WOA_EMU" );
+    return env && *env && strcmp( env, "0" ) != 0;
+}
+
+NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info, const char *image_path )
 {
     WORD machine = pe_info->machine;
     ULONGLONG res_start = pe_info->base;

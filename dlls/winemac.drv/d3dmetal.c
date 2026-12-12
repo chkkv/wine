@@ -22,7 +22,7 @@
 #pragma makedep unix
 #endif
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 
 #include "config.h"
 

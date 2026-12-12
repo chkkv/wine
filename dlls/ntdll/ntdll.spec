@@ -1767,5 +1767,3 @@
 @ cdecl wine_get_build_id()
 @ cdecl wine_get_host_version(ptr ptr)
 
-# CrossOver RPC read helper used by the macOS loader/syscall path.
-@ stdcall -syscall __wine_rpc_NtReadFile(long long ptr ptr ptr ptr long ptr ptr)
