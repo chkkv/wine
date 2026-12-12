@@ -7,6 +7,7 @@ ROOT_DIR=$(cd "$SCRIPT_DIR/.." && pwd -P)
 DEST=""
 SRC=""
 FORCE=0
+DISCARD_PREFIX=0
 WITH_GPTK=0
 GPTK_IMAGE=""
 
@@ -20,7 +21,8 @@ The source defaults to <repo>/build/wine.
 
 Options:
   --source=DIR      Wine tree to install (default: $ROOT_DIR/build/wine)
-  --force           replace <destination> if it already contains files
+  --force           replace a recognized Wine installation
+  --discard-prefix  allow --force to discard the existing destination/prefix
   --gptk            install a user-supplied GPTK image as an overlay
   --gptk-image=FILE GPTK DMG to use (implies --gptk)
   -h, --help        show this help
@@ -33,6 +35,7 @@ while [ $# -gt 0 ]; do
         --source)   [ $# -ge 2 ] || { echo "error: --source requires a value" >&2; exit 1; }
                     SRC=$2; shift 2 ;;
         --force)    FORCE=1; shift ;;
+        --discard-prefix) DISCARD_PREFIX=1; shift ;;
         --gptk)     WITH_GPTK=1; shift ;;
         --gptk-image=*) GPTK_IMAGE=${1#*=}; WITH_GPTK=1; shift ;;
         --gptk-image)
@@ -55,41 +58,188 @@ if [ -z "$SRC" ]; then
 fi
 
 [ -d "$SRC" ] || { echo "error: Wine source directory not found: $SRC" >&2; exit 1; }
-SRC=$(cd "$SRC" && pwd -P)
-[ -x "$SRC/bin/wine" ] || { echo "error: not a Wine installation tree: $SRC" >&2; exit 1; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+no_newline() {
+    case "$1" in *$'\n'*) die 'paths containing newlines are not supported' ;; esac
+}
+physical_dir() (
+    CDPATH= cd -P -- "$1" || exit 1
+    no_newline "$PWD"
+    pwd -P
+)
 
-mkdir -p "$DEST"
-DEST=$(cd "$DEST" && pwd -P)
+# Resolve existing components physically, without creating missing directories.
+physical_path() {
+    local path=$1 parent base
+    while [ "$path" != / ] && [ "${path%/}" != "$path" ]; do
+        path=${path%/}
+    done
+    if [ -d "$path" ]; then
+        physical_dir "$path"
+        return
+    fi
+    if exists "$path"; then
+        die "not a directory: $path"
+    fi
+    base=${path##*/}
+    parent=$(physical_path "${path%/*}/") || return 1
+    case "$base" in
+        .)  printf '%s\n' "$parent" ;;
+        ..) parent=${parent%/*}; printf '%s\n' "${parent:-/}" ;;
+        *)  printf '%s/%s\n' "${parent%/}" "$base" ;;
+    esac
+}
 
-[ "$SRC" != "$DEST" ] || { echo "error: source and destination are the same: $DEST" >&2; exit 1; }
-case "$DEST" in
-    /|"$HOME")
-        echo "error: refusing to install into $DEST" >&2
-        exit 1
-        ;;
-esac
-case "$DEST/" in
-    "$SRC"/*)
-        echo "error: destination must not be inside the source tree: $DEST" >&2
-        exit 1
-        ;;
-esac
+# Compare directory identities as well as names (macOS volumes may ignore case).
+within() {
+    local path=$1 ancestor=$2
+    while :; do
+        if [ "$path" = "$ancestor" ] || [ "$path" -ef "$ancestor" ]; then return 0; fi
+        [ "$path" != / ] || return 1
+        path=${path%/*}
+        path=${path:-/}
+    done
+}
 
-if [ -n "$(ls -A "$DEST" 2>/dev/null || true)" ] && [ "$FORCE" -ne 1 ]; then
-    echo "error: destination is not empty: $DEST" >&2
-    echo "       use --force to replace it" >&2
-    exit 1
-fi
+check_destination() {
+    if [ "$DEST" = / ] || [ "$DEST" = "$HOME_DIR" ] || [ "$DEST" -ef "$HOME_DIR" ]; then
+        die "refusing to install into $DEST"
+    fi
+    if within "$DEST" "$SRC" || within "$SRC" "$DEST"; then
+        die "source and destination must not overlap: $SRC and $DEST"
+    fi
+}
 
-TMP_DEST="${DEST}.installing.$$"
-trap 'rm -rf "$TMP_DEST"' EXIT
-rm -rf "$TMP_DEST"
-mkdir -p "$TMP_DEST"
+no_newline "$SRC"
+no_newline "$DEST"
+no_newline "$HOME"
+SRC=$(physical_dir "$SRC")
+[ -x "$SRC/bin/wine" ] || die "not a Wine installation tree: $SRC"
+HOME_DIR=$(physical_dir "$HOME") || die "cannot resolve HOME: $HOME"
+case "$DEST" in /*) ;; *) DEST="$(physical_dir .)/$DEST" ;; esac
+while [ "$DEST" != / ] && [ "${DEST%/}" != "$DEST" ]; do DEST=${DEST%/}; done
+[ ! -L "$DEST" ] || die "destination must not be a symbolic link: $DEST"
+DEST=$(physical_path "$DEST") || die "cannot resolve destination"
+check_destination
+
+PARENT=${DEST%/*}
+PARENT=${PARENT:-/}
+mkdir -p "$PARENT"
+PARENT=$(physical_dir "$PARENT")
+DEST="${PARENT%/}/${DEST##*/}"
+check_destination
+
+MARKER=.wine-install
+MARKER_FORMAT='portable-wine-install v1'
+LOCK="$DEST.lock"
+OLD="$DEST.old.$$"
+LOCK_ID=""
+STAGE=""
+STAGE_ID=""
+OLD_ID=""
+OLD_MANAGED=0
+PARENT_DEV=$(stat -f %d "$PARENT")
+
+managed() {
+    [ -f "$1/$MARKER" ] && [ ! -L "$1/$MARKER" ] &&
+        printf '%s\n' "$MARKER_FORMAT" | cmp -s - "$1/$MARKER"
+}
+
+dir_id() {
+    [ -d "$1" ] && [ ! -L "$1" ] && stat -f '%d:%i' "$1"
+}
+
+same_dir() {
+    local id
+    [ -n "$2" ] && id=$(dir_id "$1") && [ "$id" = "$2" ]
+}
+
+check_existing() {
+    local entries id
+    DEST_MANAGED=0
+    if ! exists "$DEST"; then return 0; fi
+    id=$(dir_id "$DEST") || die "destination is not a real directory: $DEST"
+    [ "${id%%:*}" = "$PARENT_DEV" ] || die "destination is on a different filesystem: $DEST"
+    if exists "$DEST/prefix" && [ "$DISCARD_PREFIX" -ne 1 ]; then
+        die "Wine prefix found at $DEST/prefix; move or back it up first, or explicitly pass --force --discard-prefix to delete it"
+    fi
+    entries=$(ls -Ab "$DEST") || die "cannot inspect destination: $DEST"
+    if [ -n "$entries" ]; then
+        managed "$DEST" || die "unrecognized installation (missing or invalid $MARKER); refusing to replace $DEST"
+        [ "$FORCE" -eq 1 ] || die "destination is not empty: $DEST (use --force to replace it)"
+        DEST_MANAGED=1
+    fi
+}
+
+cleanup() {
+    local status=$?
+    trap '' INT TERM HUP
+    set +e
+    if [ -n "$OLD_ID" ] && exists "$OLD"; then
+        if ! same_dir "$OLD" "$OLD_ID"; then
+            printf 'error: unexpected backup path; left untouched: %s\n' "$OLD" >&2
+            [ "$status" -ne 0 ] || status=1
+        elif ! exists "$DEST"; then
+            if ! mv -h "$OLD" "$DEST"; then
+                printf 'error: could not restore the original tree; backup is at %s\n' "$OLD" >&2
+                [ "$status" -ne 0 ] || status=1
+            fi
+        elif [ "$status" -eq 0 ] && same_dir "$DEST" "$STAGE_ID"; then
+            if [ "$OLD_MANAGED" -eq 0 ]; then
+                rmdir "$OLD" || status=1
+            elif managed "$OLD" && { [ "$DISCARD_PREFIX" -eq 1 ] || ! exists "$OLD/prefix"; }; then
+                if ! rm -rfx "$OLD" || exists "$OLD"; then
+                    printf 'error: backup cleanup incomplete; remaining files are at %s\n' "$OLD" >&2
+                    status=1
+                fi
+            else
+                printf 'error: backup changed or now contains a Wine prefix; not deleting %s\n' "$OLD" >&2
+                status=1
+            fi
+        else
+            printf 'warning: original tree retained at %s\n' "$OLD" >&2
+        fi
+    fi
+    if [ -n "$STAGE" ] && exists "$STAGE"; then
+        if same_dir "$STAGE" "$STAGE_ID"; then
+            rm -rfx "$STAGE" || { [ "$status" -ne 0 ] || status=1; }
+        else
+            printf 'warning: unexpected stage path; left untouched: %s\n' "$STAGE" >&2
+            [ "$status" -ne 0 ] || status=1
+        fi
+    fi
+    if [ -n "$LOCK_ID" ]; then
+        if same_dir "$LOCK" "$LOCK_ID"; then
+            rmdir "$LOCK" || { [ "$status" -ne 0 ] || status=1; }
+        else
+            printf 'warning: unexpected lock path; left untouched: %s\n' "$LOCK" >&2
+            [ "$status" -ne 0 ] || status=1
+        fi
+    fi
+    exit "$status"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+mkdir "$LOCK" || die "cannot acquire installation lock: $LOCK"
+LOCK_ID=$(dir_id "$LOCK")
+check_existing
+INITIAL_ID=""
+if exists "$DEST"; then INITIAL_ID=$(dir_id "$DEST"); fi
+
+STAGE=$(mktemp -d "${PARENT%/}/.wine-install.XXXXXXXX")
+STAGE_ID=$(dir_id "$STAGE")
+[ "${STAGE_ID%%:*}" = "$PARENT_DEV" ] || die "stage is on a different filesystem: $STAGE"
 
 # ditto preserves symlinks and permissions, which the Wine tree relies on.
-ditto "$SRC/" "$TMP_DEST/"
-
-cat > "$TMP_DEST/wine" <<'LAUNCHER'
+ditto "$SRC/" "$STAGE/"
+same_dir "$STAGE" "$STAGE_ID" || die "stage directory changed: $STAGE"
+# Never truncate a symlink or hard link copied from the source tree.
+rm -f "$STAGE/wine" "$STAGE/$MARKER"
+cat > "$STAGE/wine" <<'LAUNCHER'
 #!/bin/sh
 set -e
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -168,17 +318,60 @@ fi
 
 exec "$here/bin/wine" "$@"
 LAUNCHER
-chmod +x "$TMP_DEST/wine"
-
-rm -rf "$DEST"
-mv "$TMP_DEST" "$DEST"
-trap - EXIT
+chmod +x "$STAGE/wine"
 
 if [ "$WITH_GPTK" -eq 1 ]; then
-    gptk_args=(--wine "$DEST" --overlay)
+    # These are write locations used by the GPTK installer. Do not let a
+    # copied symlink redirect the overlay or generated script out of stage.
+    GPTK_SUBDIR=lib/backends/d3dmetal
+    for rel in lib lib/backends "$GPTK_SUBDIR" \
+        "$GPTK_SUBDIR/x86_64-windows" "$GPTK_SUBDIR/x86_64-unix" "$GPTK_SUBDIR/external"; do
+        [ ! -L "$STAGE/$rel" ] || die "GPTK write directory is a symbolic link: $rel"
+    done
+    rm -f "$STAGE/gptk-env.sh"
+    gptk_args=(--wine "$STAGE" --overlay)
     [ -n "$GPTK_IMAGE" ] && gptk_args+=(--image "$GPTK_IMAGE")
     "$ROOT_DIR/third_party/gptk/install.sh" "${gptk_args[@]}"
+    [ -f "$STAGE/$GPTK_SUBDIR/x86_64-windows/d3d11.dll" ] &&
+        [ -f "$STAGE/$GPTK_SUBDIR/external/D3DMetal.framework/D3DMetal" ] &&
+        [ -f "$STAGE/$GPTK_SUBDIR/external/libd3dshared.dylib" ] || die "incomplete GPTK overlay"
+
+    # GPTK's generated environment file embeds its absolute --wine path.
+    # Rewrite it for the final destination, quoting paths for POSIX shells.
+    overlay="$DEST/$GPTK_SUBDIR"
+    overlay=${overlay//\'/\'\\\'\'}
+    {
+        printf '# Generated by scripts/install.sh\n'
+        printf 'export DYLD_FALLBACK_LIBRARY_PATH=\x27%s:%s/external\x27"${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"\n' "$overlay" "$overlay"
+        printf 'export D3DMETAL_FRAMEWORK_PATH=\x27%s/external/D3DMetal.framework/D3DMetal\x27\n' "$overlay"
+        printf 'export CX_APPLEGPTK_LIBD3DSHARED_PATH=\x27%s/external/libd3dshared.dylib\x27\n' "$overlay"
+    } > "$STAGE/gptk-env.sh"
+    /bin/sh -n "$STAGE/gptk-env.sh" || die "invalid GPTK environment file"
 fi
+
+same_dir "$STAGE" "$STAGE_ID" || die "stage directory changed: $STAGE"
+[ -f "$STAGE/bin/wine" ] && [ -x "$STAGE/bin/wine" ] && [ -x "$STAGE/wine" ] || die "incomplete Wine tree in $STAGE"
+/bin/sh -n "$STAGE/wine" || die "invalid Wine launcher"
+(set -C; printf '%s\n' "$MARKER_FORMAT" > "$STAGE/$MARKER")
+# Publish with the permissions the old mkdir-based installer provided.
+install_umask=$(umask)
+chmod "$(printf '%03o' "$((0777 & ~install_umask))")" "$STAGE"
+
+# Recheck the destination immediately before any rename. The lock stays
+# held until rollback or backup cleanup completes.
+[ "$(stat -f %d "$PARENT")" = "$PARENT_DEV" ] || die "destination parent filesystem changed"
+check_existing
+! exists "$OLD" || die "backup path already exists: $OLD"
+if [ -n "$INITIAL_ID" ]; then
+    same_dir "$DEST" "$INITIAL_ID" || die "destination changed during installation: $DEST"
+    OLD_ID=$INITIAL_ID
+    OLD_MANAGED=$DEST_MANAGED
+    mv -h "$DEST" "$OLD"
+    same_dir "$OLD" "$OLD_ID" || die "could not verify backup: $OLD"
+fi
+! exists "$DEST" || die "destination appeared during installation: $DEST"
+mv -h "$STAGE" "$DEST"
+same_dir "$DEST" "$STAGE_ID" || die "could not verify installed tree: $DEST"
 
 echo "==> Wine installed to $DEST"
 echo "    run: $DEST/wine"
