@@ -2101,6 +2101,11 @@ void WINAPI LdrInitializeThunk( CONTEXT *arm_context, ULONG_PTR unk2, ULONG_PTR 
     }
 
     context_arm_to_x64( &context, (ARM64_NT_CONTEXT *)arm_context );
+#ifdef __WINE_IOS__
+    /* The host can clear x18 while faulting in the guest stack. Reload the
+     * TEB saved by init_syscall_frame after building the ARM64EC context. */
+    __asm__ volatile( "mov x18, %0" :: "r" (((ARM64_NT_CONTEXT *)arm_context)->X18) : "memory" );
+#endif
     loader_init( &context.AMD64_Context, (void **)&context.X0 );
     TRACE_(relay)( "\1Starting thread proc %p (arg=%p)\n", (void *)context.X0, (void *)context.X1 );
     NtContinue( &context.AMD64_Context, TRUE );

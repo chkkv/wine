@@ -276,6 +276,9 @@ static const char *get_so_dir( WORD machine )
 
 static const char *get_pe_dir( WORD machine )
 {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    return "/arm64ec-windows";
+#endif
     switch(machine)
     {
     case IMAGE_FILE_MACHINE_I386:  return "/i386-windows";

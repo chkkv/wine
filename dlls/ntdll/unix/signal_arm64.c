@@ -26,6 +26,10 @@
 
 #include "config.h"
 
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+
 #include <assert.h>
 #include <pthread.h>
 #include <signal.h>
@@ -697,6 +701,15 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
 /***********************************************************************
  *           setup_raise_exception
  */
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+/* Darwin owns x18 across signal return. Set it in user mode before entering
+ * the guest dispatcher; the interrupted registers remain in CONTEXT. */
+extern void ios_exception_dispatch(void);
+__ASM_GLOBAL_FUNC( ios_exception_dispatch,
+                   "mov x18, x16\n\t"
+                   "br x17" )
+#endif
+
 static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec, CONTEXT *context )
 {
     struct exc_stack_layout *stack;
@@ -719,8 +732,17 @@ static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec
     context_init_empty_xstate( &stack->context, stack->redzone );
 
     SP_sig(sigcontext) = (ULONG_PTR)stack;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    REGn_sig(16, sigcontext) = (ULONG_PTR)NtCurrentTeb();
+    REGn_sig(17, sigcontext) = (ULONG_PTR)pKiUserExceptionDispatcher;
+    PC_sig(sigcontext) = (ULONG_PTR)ios_exception_dispatch;
+    TRACE( "iOS exception %08x pc %p fault %p x18 %#llx teb %p\n",
+           rec->ExceptionCode, rec->ExceptionAddress, (void *)rec->ExceptionInformation[1],
+           (unsigned long long)context->X18, NtCurrentTeb() );
+#else
     PC_sig(sigcontext) = (ULONG_PTR)pKiUserExceptionDispatcher;
     REGn_sig(18, sigcontext) = (ULONG_PTR)NtCurrentTeb();
+#endif
 }
 
 
@@ -1536,8 +1558,21 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
 /***********************************************************************
  *           __wine_syscall_dispatcher
  */
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define IOS_RELOAD_TEB "adrp x10, _ios_teb_tls_slot_offset@PAGE\n\t" \
+                       "ldr w11, [x10, _ios_teb_tls_slot_offset@PAGEOFF]\n\t" \
+                       "tbnz w11, #31, 9f\n\t" \
+                       "mrs x10, TPIDRRO_EL0\n\t" \
+                       "and x10, x10, #-8\n\t" \
+                       "ldr x18, [x10, x11]\n\t" \
+                       "9:\n\t"
+#else
+#define IOS_RELOAD_TEB
+#endif
+
 __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "hint 34\n\t" /* bti c */
+                   IOS_RELOAD_TEB
                    "ldr x10, [x18, #0x378]\n\t" /* thread_data->syscall_frame */
                    "stp x18, x19, [x10, #0x90]\n\t"
                    "stp x20, x21, [x10, #0xa0]\n\t"
@@ -1704,6 +1739,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
  */
 __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "hint 34\n\t" /* bti c */
+                   IOS_RELOAD_TEB
                    "ldr x10, [x18, #0x378]\n\t" /* thread_data->syscall_frame */
                    "stp x18, x19, [x10, #0x90]\n\t"
                    "stp x20, x21, [x10, #0xa0]\n\t"

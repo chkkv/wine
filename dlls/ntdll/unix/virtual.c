@@ -146,6 +146,10 @@ struct file_view
     void         *base;          /* base address */
     size_t        size;          /* size in bytes */
     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    void         *ios_trampolines;
+    size_t        ios_trampoline_size;
+#endif
 };
 
 /* per-page protection flags */
@@ -1566,11 +1570,21 @@ static struct wine_rb_entry *find_view_inside_range( void **base_ptr, void **end
 static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
                                 void *start, size_t size, int unix_prot )
 {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    unsigned int boundary_retries = 64;
+#endif
+
     while (start && base <= start && (char*)start + size <= (char*)end)
     {
         if (anon_mmap_tryfixed( start, size, unix_prot, 0 ) != MAP_FAILED) return start;
         TRACE( "Found free area is already mapped, start %p.\n", start );
-        if (errno != EEXIST)
+        if (errno != EEXIST
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+            /* The fixed Mach probe can reject a candidate in a host-only
+             * range even below the nominal VA limit. Try nearby candidates. */
+            && !(errno == ENOMEM && step && boundary_retries--)
+#endif
+           )
         {
             ERR( "mmap() error %s, range %p-%p, unix_prot %#x.\n",
                  strerror(errno), start, (char *)start + size, unix_prot );
@@ -1820,6 +1834,9 @@ static void unregister_view( struct file_view *view )
  */
 static void delete_view( struct file_view *view ) /* [in] View */
 {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (view->ios_trampolines) munmap( view->ios_trampolines, view->ios_trampoline_size );
+#endif
     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
     set_page_vprot( view->base, view->size, 0 );
     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
@@ -3073,6 +3090,152 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
  * Map an executable (PE format) image into an existing view.
  * virtual_mutex must be held by caller.
  */
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+int ios_teb_tls_slot_offset = -1;
+
+/* The initial thread discovers the offset of Wine's existing TEB key.
+ * Subsequent Windows threads already publish their TEB to the same key. */
+static void init_ios_teb_slot( TEB *teb )
+{
+    static char sentinel;
+    ULONG_PTR tsd;
+    size_t i, size;
+
+    __asm__ volatile( "mrs %0, TPIDRRO_EL0" : "=r"(tsd) );
+    tsd &= ~(ULONG_PTR)7;
+    size = host_page_size - (tsd & host_page_mask);
+    if (tsd && !pthread_setspecific( teb_key, &sentinel ))
+    {
+        for (i = 0; i < size; i += sizeof(void *))
+        {
+            if (*(void *volatile *)(tsd + i) != &sentinel) continue;
+            ios_teb_tls_slot_offset = i;
+            break;
+        }
+    }
+    pthread_setspecific( teb_key, teb );
+    if (ios_teb_tls_slot_offset < 0) WARN( "could not locate the iOS TEB slot\n" );
+    else TRACE( "iOS TEB slot: %#x\n", ios_teb_tls_slot_offset );
+}
+
+/* Restrict this prototype to instructions whose result can serve as its
+ * own scratch register. Never clobber live x16/x17 or the guest stack. */
+static BOOL ios_rewrite_teb_insn( UINT insn, UINT *replacement )
+{
+    UINT dest = insn & 31;
+
+    if (dest == 18 || dest == 31) return FALSE;
+    if ((insn & 0xffffffe0) == 0xaa1203e0)  /* mov Xd,x18 */
+    {
+        *replacement = 0xd503201f;
+        return TRUE;
+    }
+    if (((insn >> 5) & 31) != 18) return FALSE;
+    if ((insn & 0xff000000) != 0x91000000 &&   /* add Xd,x18,#imm */
+        (insn & 0x3fc00000) != 0x39400000)     /* ldr[b/h] Rd,[x18,#imm] */
+        return FALSE;
+    *replacement = (insn & ~(31u << 5)) | (dest << 5);
+    return TRUE;
+}
+
+static UINT ios_branch( const UINT *from, const UINT *to )
+{
+    INT_PTR delta = (ULONG_PTR)to - (ULONG_PTR)from;
+    return 0x14000000 | ((delta / 4) & 0x03ffffff);
+}
+
+static void ios_patch_teb_reads( struct file_view *view, IMAGE_NT_HEADERS *nt,
+                                const IMAGE_SECTION_HEADER *sections, const UNICODE_STRING *name )
+{
+    const IMAGE_DATA_DIRECTORY *dir;
+    const IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
+    const IMAGE_ARM64EC_METADATA *metadata;
+    const IMAGE_CHPE_RANGE_ENTRY *ranges;
+    struct site { UINT *pc; UINT insn; } *sites = NULL, *new_sites;
+    SIZE_T count = 0, capacity = 0, rva, i, j, k, size;
+    char *base = view->base;
+    UINT *pool = MAP_FAILED;
+    ULONG_PTR start;
+
+    /* Initial prototype: only process ARM64EC metadata in an AMD64 image.
+     * Do not scan x64 code, padding, or nonexecutable sections. */
+    if (ios_teb_tls_slot_offset < 0 || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return;
+    if (!(dir = get_data_dir( nt, view->size, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG )) ||
+        dir->Size < offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer ) + sizeof(ULONG_PTR)) return;
+    cfg = (void *)(base + dir->VirtualAddress);
+    if (cfg->Size < offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer ) + sizeof(ULONG_PTR)) return;
+    rva = cfg->CHPEMetadataPointer - nt->OptionalHeader.ImageBase;
+    if (!cfg->CHPEMetadataPointer || rva > view->size || sizeof(*metadata) > view->size - rva) return;
+    metadata = (void *)(base + rva);
+    if (metadata->CodeMap > view->size ||
+        metadata->CodeMapCount > (view->size - metadata->CodeMap) / sizeof(*ranges)) return;
+    ranges = (void *)(base + metadata->CodeMap);
+    for (i = 0; i < metadata->CodeMapCount; ++i)
+    {
+        SIZE_T end;
+        if ((ranges[i].StartOffset & 3) != 1) continue;
+        rva = ranges[i].StartOffset & ~3u;
+        if (rva > view->size || ranges[i].Length > view->size - rva) goto failed;
+        end = rva + ranges[i].Length;
+        for (j = 0; j < nt->FileHeader.NumberOfSections; ++j)
+        {
+            SIZE_T section_start = sections[j].VirtualAddress;
+            SIZE_T section_size = sections[j].Misc.VirtualSize;
+            if ((sections[j].Characteristics & IMAGE_SCN_MEM_EXECUTE) && rva >= section_start &&
+                end - section_start <= section_size) break;
+        }
+        if (j == nt->FileHeader.NumberOfSections) continue;
+        for (; rva + sizeof(UINT) <= end; rva += sizeof(UINT))
+        {
+            UINT *pc = (UINT *)(base + rva), insn;
+            if (!ios_rewrite_teb_insn( *pc, &insn )) continue;
+            if (count == capacity)
+            {
+                capacity = capacity ? capacity * 2 : 256;
+                if (!(new_sites = realloc( sites, capacity * sizeof(*sites) ))) goto failed;
+                sites = new_sites;
+            }
+            sites[count++] = (struct site){ pc, insn };
+        }
+    }
+    if (!count) goto done;
+    size = ROUND_SIZE( 0, count * 5 * sizeof(UINT), host_page_mask );
+    if (view->size + size >= 0x4000000) goto failed;
+    start = (ULONG_PTR)base + ROUND_SIZE( 0, view->size, host_page_mask );
+    for (i = 0; i < 0x4000000; i += 0x10000)
+    {
+        pool = anon_mmap_tryfixed( (void *)(start + i), size, PROT_READ | PROT_WRITE, 0 );
+        if (pool != MAP_FAILED) break;
+    }
+    if (pool == MAP_FAILED) goto failed;
+    for (k = 0; k < count; ++k)
+    {
+        UINT *code = pool + k * 5, reg = sites[k].insn == 0xd503201f ? (*sites[k].pc & 31) : sites[k].insn & 31;
+        code[0] = 0xd53bd060 | reg;                           /* mrs Xd,TPIDRRO_EL0 */
+        code[1] = 0x927df000 | (reg << 5) | reg;             /* and Xd,Xd,#~7 */
+        code[2] = 0xf9400000 | ((ios_teb_tls_slot_offset / 8) << 10) | (reg << 5) | reg;
+        code[3] = sites[k].insn;
+        code[4] = ios_branch( code + 4, sites[k].pc + 1 );
+    }
+    sys_icache_invalidate( pool, size );
+    if (mprotect( pool, size, PROT_READ | PROT_EXEC ))
+    {
+        munmap( pool, size );
+        goto failed;
+    }
+    for (k = 0; k < count; ++k) *sites[k].pc = ios_branch( sites[k].pc, pool + k * 5 );
+    view->ios_trampolines = pool;
+    view->ios_trampoline_size = size;
+    TRACE_(module)( "iOS TEB: patched %lu reads in %s\n", count, debugstr_us(name) );
+    goto done;
+
+failed:
+    WARN_(module)( "iOS TEB: could not patch %s\n", debugstr_us(name) );
+done:
+    free( sites );
+}
+#endif
+
 static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
                                      struct pe_image_info *image_info, USHORT machine,
                                      int shared_fd, BOOL removable )
@@ -3333,6 +3496,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     /* set the image protections */
 
 #if defined(__APPLE__) && TARGET_OS_IPHONE
+    ios_patch_teb_reads( view, nt, sec, nt_name );
     sys_icache_invalidate( ptr, total_size );
     /* Start from no access so unused gaps don't stay writable. */
     if (mprotect( ptr, total_size, PROT_NONE ))
@@ -4198,7 +4362,11 @@ TEB *virtual_alloc_first_teb(void)
     peb = (PEB *)((char *)teb_block + 31 * block_size + (is_win64 ? 0 : page_size));
     teb = init_teb( ptr, FALSE );
     pthread_key_create( &teb_key, NULL );
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    init_ios_teb_slot( teb );
+#else
     pthread_setspecific( teb_key, teb );
+#endif
     return teb;
 }
 

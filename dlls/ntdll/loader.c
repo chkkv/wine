@@ -5148,7 +5148,9 @@ void loader_init( CONTEXT *context, void **entry )
         wm = build_main_module();
         build_ntdll_module();
 #ifdef __arm64ec__
+#ifndef __WINE_IOS__
         load_arm64ec_module();
+#endif
         update_load_config( wm->ldr.DllBase );
 #endif
 
