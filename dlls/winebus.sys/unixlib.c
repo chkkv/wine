@@ -23,6 +23,7 @@
 #include "config.h"
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 #include "ntstatus.h"
@@ -310,6 +311,9 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     iohid_bus_init,
     iohid_bus_wait,
     iohid_bus_stop,
+    xbox_bus_init,
+    xbox_bus_wait,
+    xbox_bus_stop,
     mouse_device_create,
     keyboard_device_create,
     unix_device_remove,
@@ -426,3 +430,164 @@ BOOL bus_event_queue_pop(struct list *queue, struct bus_event *event)
 
     return TRUE;
 }
+
+#ifdef _WIN64
+
+typedef ULONG PTR32;
+
+struct bus_options32
+{
+    BOOL disable_sdl;
+    BOOL disable_hidraw;
+    BOOL disable_input;
+    BOOL disable_udevd;
+    BOOL split_controllers;
+    BOOL map_controllers;
+    UINT mappings_count;
+    PTR32 devices_next, devices_prev;
+    PTR32 mappings;
+};
+
+C_ASSERT(offsetof(struct bus_options32, disable_sdl) == 0);
+C_ASSERT(offsetof(struct bus_options32, disable_hidraw) == 4);
+C_ASSERT(offsetof(struct bus_options32, disable_input) == 8);
+C_ASSERT(offsetof(struct bus_options32, disable_udevd) == 12);
+C_ASSERT(offsetof(struct bus_options32, split_controllers) == 16);
+C_ASSERT(offsetof(struct bus_options32, map_controllers) == 20);
+C_ASSERT(offsetof(struct bus_options32, mappings_count) == 24);
+C_ASSERT(offsetof(struct bus_options32, devices_next) == 28);
+C_ASSERT(offsetof(struct bus_options32, devices_prev) == 32);
+C_ASSERT(offsetof(struct bus_options32, mappings) == 36);
+C_ASSERT(sizeof(struct bus_options32) == 40);
+
+static NTSTATUS wow64_sdl_bus_init(void *args)
+{
+    const struct bus_options32 *params32 = args;
+    struct bus_options params =
+    {
+        .disable_sdl = params32->disable_sdl,
+        .disable_hidraw = params32->disable_hidraw,
+        .disable_input = params32->disable_input,
+        .disable_udevd = params32->disable_udevd,
+        .split_controllers = params32->split_controllers,
+        .map_controllers = params32->map_controllers,
+        .mappings_count = params32->mappings_count,
+        .mappings = NULL,
+    };
+    size_t count = params.mappings_count, i;
+    NTSTATUS status;
+
+    list_init(&params.devices);
+    if (count)
+    {
+        const PTR32 *mappings = UlongToPtr(params32->mappings);
+
+        if (!mappings) return STATUS_INVALID_PARAMETER;
+        if (count > SIZE_MAX / sizeof(*params.mappings)) return STATUS_NO_MEMORY;
+        if (!(params.mappings = malloc(count * sizeof(*params.mappings)))) return STATUS_NO_MEMORY;
+        for (i = 0; i < count; ++i) params.mappings[i] = UlongToPtr(mappings[i]);
+    }
+
+    status = sdl_bus_init(&params);
+
+    free(params.mappings);
+    return status;
+}
+
+static NTSTATUS wow64_unix_device_get_report_descriptor(void *args)
+{
+    struct
+    {
+        UINT64 device;
+        PTR32 buffer;
+        UINT length;
+        PTR32 out_length;
+    } const *params32 = args;
+    struct device_descriptor_params params =
+    {
+        params32->device,
+        ULongToPtr(params32->buffer),
+        params32->length,
+        ULongToPtr(params32->out_length),
+    };
+    return unix_device_get_report_descriptor(&params);
+}
+
+static NTSTATUS wow64_unix_device_set_output_report(void *args)
+{
+    struct
+    {
+        UINT64 device;
+        PTR32 packet;
+        PTR32 io;
+    } const *params32 = args;
+    struct device_report_params params =
+    {
+        params32->device,
+        ULongToPtr(params32->packet),
+        ULongToPtr(params32->io),
+    };
+    return unix_device_set_output_report(&params);
+}
+
+static NTSTATUS wow64_unix_device_get_feature_report(void *args)
+{
+    struct
+    {
+        UINT64 device;
+        PTR32 packet;
+        PTR32 io;
+    } const *params32 = args;
+    struct device_report_params params =
+    {
+        params32->device,
+        ULongToPtr(params32->packet),
+        ULongToPtr(params32->io),
+    };
+    return unix_device_get_feature_report(&params);
+}
+
+static NTSTATUS wow64_unix_device_set_feature_report(void *args)
+{
+    struct
+    {
+        UINT64 device;
+        PTR32 packet;
+        PTR32 io;
+    } const *params32 = args;
+    struct device_report_params params =
+    {
+        params32->device,
+        ULongToPtr(params32->packet),
+        ULongToPtr(params32->io),
+    };
+    return unix_device_set_feature_report(&params);
+}
+
+const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+{
+    wow64_sdl_bus_init,
+    sdl_bus_wait,
+    sdl_bus_stop,
+    udev_bus_init,
+    udev_bus_wait,
+    udev_bus_stop,
+    iohid_bus_init,
+    iohid_bus_wait,
+    iohid_bus_stop,
+    xbox_bus_init,
+    xbox_bus_wait,
+    xbox_bus_stop,
+    mouse_device_create,
+    keyboard_device_create,
+    unix_device_remove,
+    unix_device_start,
+    wow64_unix_device_get_report_descriptor,
+    wow64_unix_device_set_output_report,
+    wow64_unix_device_get_feature_report,
+    wow64_unix_device_set_feature_report,
+};
+
+C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count);
+
+#endif  /* _WIN64 */

@@ -498,6 +498,7 @@ SOURCES = \
 	mscat.h \
 	mscoree.idl \
 	msctf.idl \
+	ctffunc.idl \
 	msdadc.idl \
 	msdaguid.h \
 	msdasc.idl \

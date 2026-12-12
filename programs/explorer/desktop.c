@@ -787,6 +787,266 @@ static DWORD WINAPI display_settings_restorer_thread( void *param )
     return 0;
 }
 
+/* desktop layer registry: begin (extracted verbatim by the standalone self-test) */
+/* -------------------------------------------------------------------------
+ * Virtual desktop child layer bookkeeping
+ *
+ * Kept as the explorer-side mirror of the wineserver layer registry
+ * (set_desktop_layer / get_desktop_layer).  The current integration routes
+ * layer updates through a winemac driver event and updates the CALayerHost
+ * tree inside the winemac unixlib, so this list is intentionally not wired to
+ * a window message or driver call yet.  The entry points are non-static so
+ * that an eventual WM_WINE_DESKTOP_LAYER_UPDATE branch (or an out-of-tree
+ * harness) can use them without triggering unused-function warnings.
+ *
+ * For a future message path: wparam carries context_id in the low 32 bits and
+ * the DESKTOP_LAYER_FLAG_* value in the high 32 bits, lparam carries the child
+ * HWND, and rect/z_order must be fetched with the get_desktop_layer request
+ * before calling desktop_layer_update().
+ *
+ * rect is in virtual-desktop client coordinates (Win32, top-left origin).
+ * Layers are ordered by ascending z_order, so a larger z_order is on top.
+ * Re-registering the same child updates its entry; context_id == 0 or the
+ * DESKTOP_LAYER_FLAG_REMOVE flag removes it.
+ * ------------------------------------------------------------------------- */
+
+struct desktop_layer
+{
+    HWND child;
+    UINT context_id;
+    RECT rect;
+    UINT z_order;
+    BOOL visible;
+    UINT seq;  /* insertion order, keeps equal z_order values stable */
+};
+
+static struct desktop_layer *desktop_layers;
+static unsigned int desktop_layer_count;
+static unsigned int desktop_layer_capacity;
+static UINT desktop_layer_seq;
+
+static struct desktop_layer *desktop_layer_find( HWND child )
+{
+    unsigned int i;
+
+    for (i = 0; i < desktop_layer_count; i++)
+        if (desktop_layers[i].child == child) return &desktop_layers[i];
+    return NULL;
+}
+
+static BOOL desktop_layer_reserve( unsigned int count )
+{
+    struct desktop_layer *layers;
+    unsigned int capacity = desktop_layer_capacity ? desktop_layer_capacity : 8;
+
+    if (count <= desktop_layer_capacity) return TRUE;
+    while (capacity < count) capacity *= 2;
+
+    if (!(layers = realloc( desktop_layers, capacity * sizeof(*layers) )))
+    {
+        ERR( "out of memory growing desktop layer list to %u entries\n", capacity );
+        return FALSE;
+    }
+
+    desktop_layers = layers;
+    desktop_layer_capacity = capacity;
+    return TRUE;
+}
+
+/* stable insertion sort by z_order, then by registration order */
+static void desktop_layer_sort( void )
+{
+    unsigned int i, j;
+
+    for (i = 1; i < desktop_layer_count; i++)
+    {
+        struct desktop_layer layer = desktop_layers[i];
+
+        for (j = i; j > 0; j--)
+        {
+            struct desktop_layer *prev = &desktop_layers[j - 1];
+
+            if (prev->z_order < layer.z_order ||
+                (prev->z_order == layer.z_order && prev->seq <= layer.seq))
+                break;
+            desktop_layers[j] = *prev;
+        }
+        desktop_layers[j] = layer;
+    }
+}
+
+static void desktop_layer_dump( const char *reason )
+{
+    unsigned int i;
+
+    TRACE( "desktop layer list (%s): %u entr%s\n", reason, desktop_layer_count,
+           desktop_layer_count == 1 ? "y" : "ies" );
+
+    for (i = 0; i < desktop_layer_count; i++)
+    {
+        const struct desktop_layer *layer = &desktop_layers[i];
+
+        TRACE( "  [%u] child %p context %u rect %s z %u visible %u\n", i, layer->child,
+               layer->context_id, wine_dbgstr_rect( &layer->rect ), layer->z_order,
+               layer->visible );
+    }
+}
+
+void desktop_layer_remove( HWND child )
+{
+    struct desktop_layer *layer;
+    unsigned int i;
+
+    if (!(layer = desktop_layer_find( child )))
+    {
+        TRACE( "desktop layer remove: no layer registered for child %p\n", child );
+        return;
+    }
+
+    TRACE( "desktop layer remove: child %p context %u\n", child, layer->context_id );
+
+    for (i = layer - desktop_layers; i + 1 < desktop_layer_count; i++)
+        desktop_layers[i] = desktop_layers[i + 1];
+    desktop_layer_count--;
+
+    desktop_layer_dump( "remove" );
+}
+
+/* add or update a child layer; context_id 0 or DESKTOP_LAYER_FLAG_REMOVE removes it */
+void desktop_layer_update( HWND child, UINT context_id, const RECT *rect, UINT z_order, UINT flags )
+{
+    struct desktop_layer *layer;
+
+    if (!child)
+    {
+        WARN( "ignoring desktop layer update without a child window\n" );
+        return;
+    }
+
+    if (!context_id || (flags & DESKTOP_LAYER_FLAG_REMOVE))
+    {
+        desktop_layer_remove( child );
+        return;
+    }
+
+    if (!rect)
+    {
+        WARN( "ignoring desktop layer update for child %p without a rectangle\n", child );
+        return;
+    }
+
+    if ((layer = desktop_layer_find( child )))
+    {
+        TRACE( "desktop layer update: child %p context %u -> %u rect %s -> %s z %u -> %u flags %#x\n",
+               child, layer->context_id, context_id, wine_dbgstr_rect( &layer->rect ),
+               wine_dbgstr_rect( rect ), layer->z_order, z_order, flags );
+        layer->context_id = context_id;
+        layer->rect = *rect;
+        layer->z_order = z_order;
+        layer->visible = !!(flags & DESKTOP_LAYER_FLAG_VISIBLE);
+    }
+    else
+    {
+        if (!desktop_layer_reserve( desktop_layer_count + 1 )) return;
+
+        layer = &desktop_layers[desktop_layer_count++];
+        layer->child = child;
+        layer->context_id = context_id;
+        layer->rect = *rect;
+        layer->z_order = z_order;
+        layer->visible = !!(flags & DESKTOP_LAYER_FLAG_VISIBLE);
+        layer->seq = ++desktop_layer_seq;
+
+        TRACE( "desktop layer add: child %p context %u rect %s z %u flags %#x\n", child,
+               context_id, wine_dbgstr_rect( rect ), z_order, flags );
+    }
+
+    desktop_layer_sort();
+    desktop_layer_dump( "update" );
+}
+
+/* drop every registered layer, e.g. when the desktop window is destroyed */
+void desktop_layer_remove_all( void )
+{
+    unsigned int count = desktop_layer_count;
+
+    free( desktop_layers );
+    desktop_layers = NULL;
+    desktop_layer_count = 0;
+    desktop_layer_capacity = 0;
+    desktop_layer_seq = 0;
+
+    TRACE( "desktop layer list cleared (%u entr%s)\n", count, count == 1 ? "y" : "ies" );
+}
+/* desktop layer registry: end */
+
+struct desktop_process_list
+{
+    DWORD pids[256];
+    unsigned int count;
+};
+
+static void add_desktop_process( struct desktop_process_list *list, DWORD pid )
+{
+    unsigned int i;
+
+    if (!pid) return;
+    for (i = 0; i < list->count; i++)
+        if (list->pids[i] == pid) return;
+    if (list->count < ARRAY_SIZE( list->pids ))
+        list->pids[list->count++] = pid;
+}
+
+static BOOL CALLBACK collect_desktop_process( HWND hwnd, LPARAM lparam )
+{
+    struct desktop_process_list *list = (struct desktop_process_list *)lparam;
+    DWORD pid = 0;
+
+    GetWindowThreadProcessId( hwnd, &pid );
+    add_desktop_process( list, pid );
+    return TRUE;
+}
+
+/* Closing a virtual desktop must not leave the hidden explorer.exe /desktop
+ * shell process (and any other explorer process showing windows on this
+ * desktop) behind.  Only processes which still own a window on the current
+ * desktop are considered, so other virtual desktops are left alone. */
+static void terminate_desktop_shell_processes(void)
+{
+    struct desktop_process_list list;
+    DWORD self = GetCurrentProcessId();
+    unsigned int i;
+
+    memset( &list, 0, sizeof(list) );
+    EnumWindows( collect_desktop_process, (LPARAM)&list );
+    EnumChildWindows( GetDesktopWindow(), collect_desktop_process, (LPARAM)&list );
+
+    for (i = 0; i < list.count; i++)
+    {
+        WCHAR path[MAX_PATH];
+        DWORD len = ARRAY_SIZE( path );
+        const WCHAR *base;
+        HANDLE process;
+
+        if (list.pids[i] == self) continue;
+        if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE,
+                                     list.pids[i] )))
+            continue;
+
+        if (QueryFullProcessImageNameW( process, 0, path, &len ))
+        {
+            base = wcsrchr( path, '\\' );
+            base = base ? base + 1 : path;
+            if (!wcsicmp( base, L"explorer.exe" ))
+            {
+                TRACE( "terminating leftover explorer process %lu\n", (unsigned long)list.pids[i] );
+                TerminateProcess( process, 0 );
+            }
+        }
+        CloseHandle( process );
+    }
+}
+
 static WNDPROC desktop_orig_wndproc;
 
 /* window procedure for the desktop window */
@@ -801,12 +1061,32 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
         {
         case SC_CLOSE:
             ExitWindows( 0, 0 );
+            /* ExitWindows only ends the session.  Remove the hidden shell
+             * explorer process(es) which were started for this desktop, then
+             * quit the desktop process itself. */
+            terminate_desktop_shell_processes();
+            PostQuitMessage( 0 );
             return 0;
         }
         break;
 
+    case WM_ENDSESSION:
+        /* Backup path when the session is ended by another process, including
+         * an abnormal shutdown request: don't leave the hidden shell explorer
+         * of this desktop running behind. */
+        if (wp)
+        {
+            terminate_desktop_shell_processes();
+            PostQuitMessage( 0 );
+        }
+        break;
+
     case WM_CLOSE:
-        PostQuitMessage(0);
+        /* The server posts WM_CLOSE through the one-second desktop close
+         * timeout after the last application exits.  Quit the desktop process
+         * so the virtual desktop window closes, matching the X11/upstream
+         * behaviour. */
+        PostQuitMessage( 0 );
         return 0;
 
     case WM_SETCURSOR:
@@ -1087,6 +1367,27 @@ static const char *debugstr_devmodew( const DEVMODEW *devmode )
                              position );
 }
 
+/* Apply the virtual desktop size to the display settings.  Kept separate from
+ * initialize_display_settings() so that a second explorer process reusing an
+ * active desktop can resize that desktop without installing a display
+ * settings restorer (and its message window) on a desktop it does not own. */
+static void apply_display_mode( unsigned int width, unsigned int height )
+{
+    DEVMODEW devmode =
+    {
+        .dmSize = sizeof(DEVMODEW),
+        .dmFields = DM_PELSWIDTH | DM_PELSHEIGHT,
+        .dmPelsWidth = width,
+        .dmPelsHeight = height,
+    };
+
+    if (using_root) return;
+
+    /* in virtual desktop mode, set the primary display settings to match desktop size */
+    if (ChangeDisplaySettingsExW( NULL, &devmode, 0, CDS_GLOBAL | CDS_UPDATEREGISTRY, NULL ))
+        ERR( "Failed to set primary display settings.\n" );
+}
+
 static void initialize_display_settings( unsigned int width, unsigned int height )
 {
     DISPLAY_DEVICEW device = {.cb = sizeof(DISPLAY_DEVICEW)};
@@ -1110,20 +1411,7 @@ static void initialize_display_settings( unsigned int width, unsigned int height
             ERR( "Failed to initialize registry display settings for %s.\n", debugstr_w( device.DeviceName ) );
     }
 
-    if (!using_root)
-    {
-        DEVMODEW devmode =
-        {
-            .dmSize = sizeof(DEVMODEW),
-            .dmFields = DM_PELSWIDTH | DM_PELSHEIGHT,
-            .dmPelsWidth = width,
-            .dmPelsHeight = height,
-        };
-
-        /* in virtual desktop mode, set the primary display settings to match desktop size */
-        if (ChangeDisplaySettingsExW( NULL, &devmode, 0, flags, NULL ))
-            ERR( "Failed to set primary display settings.\n" );
-    }
+    apply_display_mode( width, height );
 
     thread = CreateThread( NULL, 0, display_settings_restorer_thread, NULL, 0, NULL );
     if (thread) CloseHandle( thread );
@@ -1266,15 +1554,23 @@ void manage_desktop( WCHAR *arg )
     status = NtSetInformationProcess( GetCurrentProcess(), ProcessWineGrantAdminToken, NULL, 0 );
     if (status) WARN( "couldn't set admin token for desktop, error %08lx\n", status );
 
-    /* create the desktop window */
+    /* create the desktop window.  A virtual desktop window is presented with
+     * a Cocoa title bar and a minimize button (see macdrv's window features),
+     * so it needs WS_MINIMIZEBOX for SC_MINIMIZE to be accepted. */
     hwnd = CreateWindowExW( 0, DESKTOP_CLASS_ATOM, NULL,
-                            WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 0, 0, 0, 0, 0, &guid );
+                            WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN |
+                            (using_root ? 0 : WS_MINIMIZEBOX), 0, 0, 0, 0, 0, 0, 0, &guid );
 
     if (hwnd)
     {
         /* create the HWND_MESSAGE parent */
         CreateWindowExW( 0, L"Message", NULL, WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                          0, 0, 100, 100, 0, 0, 0, NULL );
+
+        /* Tell the graphics driver that windows of this desktop are rendered
+         * as layers inside the desktop window. */
+        if (!using_root && name && width && height)
+            SetPropW( hwnd, L"__wine_virtual_desktop", (HANDLE)1 );
 
         desktop_orig_wndproc = (WNDPROC)SetWindowLongPtrW( hwnd, GWLP_WNDPROC,
             (LONG_PTR)desktop_wnd_proc );
@@ -1298,6 +1594,18 @@ void manage_desktop( WCHAR *arg )
         {
             pShellDDEInit( TRUE );
         }
+    }
+    else
+    {
+        /* Reusing an active desktop: the desktop window is already owned by
+         * another process (a desktop-class window cannot be created twice on
+         * the same desktop).  CreateDesktopW() has refreshed the size stored
+         * on the desktop object; apply it so that the existing desktop window
+         * is resized, then let the current owner keep running the desktop. */
+        TRACE( "desktop %s already has a window (error %lu), updating size\n",
+               debugstr_w(name), GetLastError() );
+        if (!using_root && name && width && height) apply_display_mode( width, height );
+        ExitProcess( 0 );
     }
 
     /* if we have a command line, execute it */

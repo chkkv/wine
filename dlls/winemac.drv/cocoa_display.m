@@ -1017,6 +1017,30 @@ done:
 }
 
 /***********************************************************************
+ *              macdrv_get_virtual_desktop_screen_rect
+ *
+ * Returns the work area (visible frame) of the screen used for the virtual
+ * desktop window, in Wine window coordinates.  The primary screen is used.
+ */
+CGRect macdrv_get_virtual_desktop_screen_rect(void)
+{
+@autoreleasepool
+{
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    NSScreen *screen;
+    NSRect primary_frame;
+
+    if (!screens || screens.count < 1)
+        return CGRectNull;
+
+    screen = screens[0];
+    primary_frame = screens[0].frame;
+
+    return cgrect_win_from_mac(convert_display_rect(screen.visibleFrame, primary_frame));
+}
+}
+
+/***********************************************************************
  *              macdrv_free_monitors
  *
  * Frees an monitor list allocated from macdrv_get_monitors()

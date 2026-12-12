@@ -1753,6 +1753,7 @@
 @ extern -private __wine_unix_call_dispatcher
 @ extern -private -arch=arm64ec __wine_unix_call_dispatcher_arm64ec
 @ extern -private __wine_unixlib_handle
+@ stdcall __wine_unix_call(int64 long ptr) __wine_unix_call_exported
 
 # Debugging
 @ stdcall -norelay __wine_dbg_write(ptr long)
@@ -1765,3 +1766,6 @@
 @ cdecl wine_get_version()
 @ cdecl wine_get_build_id()
 @ cdecl wine_get_host_version(ptr ptr)
+
+# CrossOver RPC read helper used by the macOS loader/syscall path.
+@ stdcall -syscall __wine_rpc_NtReadFile(long long ptr ptr ptr ptr long ptr ptr)

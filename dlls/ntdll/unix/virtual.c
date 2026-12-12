@@ -4482,6 +4482,22 @@ void virtual_init_user_shared_data(void)
     }
 
     init_shared_data_cpuinfo( data );
+    if (woa_emu_enabled())
+    {
+        data->NativeProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM64;
+        data->ProcessorFeatures[PF_ARM_VFP_32_REGISTERS_AVAILABLE] = TRUE;
+        data->ProcessorFeatures[PF_ARM_NEON_INSTRUCTIONS_AVAILABLE] = TRUE;
+        data->ProcessorFeatures[PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE] = TRUE;
+        data->ProcessorFeatures[PF_ARM_64BIT_LOADSTORE_ATOMIC] = TRUE;
+        data->ProcessorFeatures[PF_ARM_FMAC_INSTRUCTIONS_AVAILABLE] = TRUE;
+        data->ProcessorFeatures[PF_ARM_V8_INSTRUCTIONS_AVAILABLE] = TRUE;
+        data->ProcessorFeatures[PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE] = TRUE;
+        data->ProcessorFeatures[PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE] = TRUE;
+        data->ProcessorFeatures[PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE] = TRUE;
+        data->ProcessorFeatures[PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE] = TRUE;
+        data->ProcessorFeatures[PF_ARM_V83_JSCVT_INSTRUCTIONS_AVAILABLE] = TRUE;
+        data->ProcessorFeatures[PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE] = TRUE;
+    }
     munmap( data, sizeof(*data) );
 }
 

@@ -1715,6 +1715,87 @@ static void dump_get_desktop_window_reply( const struct get_desktop_window_reply
     fprintf( stderr, ", msg_window=%08x", req->msg_window );
 }
 
+static void dump_set_desktop_layer_request( const struct set_desktop_layer_request *req )
+{
+    fprintf( stderr, " desktop=%08x", req->desktop );
+    fprintf( stderr, ", child=%08x", req->child );
+    fprintf( stderr, ", context_id=%08x", req->context_id );
+    dump_rectangle( ", rect=", &req->rect );
+    fprintf( stderr, ", z_order=%08x", req->z_order );
+    fprintf( stderr, ", flags=%08x", req->flags );
+    fprintf( stderr, ", refresh=%08x", req->refresh );
+}
+
+static void dump_set_desktop_layer_surface_request( const struct set_desktop_layer_surface_request *req )
+{
+    fprintf( stderr, " desktop=%08x", req->desktop );
+    fprintf( stderr, ", child=%08x", req->child );
+    fprintf( stderr, ", surface_id=%08x", req->surface_id );
+    fprintf( stderr, ", surface_width=%08x", req->surface_width );
+    fprintf( stderr, ", surface_height=%08x", req->surface_height );
+    fprintf( stderr, ", surface_stride=%08x", req->surface_stride );
+    fprintf( stderr, ", surface_format=%08x", req->surface_format );
+    fprintf( stderr, ", surface_x=%d", req->surface_x );
+    fprintf( stderr, ", surface_y=%d", req->surface_y );
+    fprintf( stderr, ", surface_dest_width=%08x", req->surface_dest_width );
+    fprintf( stderr, ", surface_dest_height=%08x", req->surface_dest_height );
+    fprintf( stderr, ", surface_opaque=%08x", req->surface_opaque );
+    fprintf( stderr, ", surface_seq=%08x", req->surface_seq );
+}
+
+static void dump_set_desktop_layer_surface_reply( const struct set_desktop_layer_surface_reply *req )
+{
+    fprintf( stderr, " surface_seq=%08x", req->surface_seq );
+}
+
+static void dump_set_desktop_layer_damage_request( const struct set_desktop_layer_damage_request *req )
+{
+    fprintf( stderr, " desktop=%08x", req->desktop );
+    fprintf( stderr, ", child=%08x", req->child );
+    fprintf( stderr, ", surface_id=%08x", req->surface_id );
+    fprintf( stderr, ", surface_slot=%08x", req->surface_slot );
+    fprintf( stderr, ", surface_seq=%08x", req->surface_seq );
+    fprintf( stderr, ", damage_x=%d", req->damage_x );
+    fprintf( stderr, ", damage_y=%d", req->damage_y );
+    fprintf( stderr, ", damage_width=%08x", req->damage_width );
+    fprintf( stderr, ", damage_height=%08x", req->damage_height );
+}
+
+static void dump_set_desktop_layer_base_surface_request( const struct set_desktop_layer_base_surface_request *req )
+{
+    fprintf( stderr, " desktop=%08x", req->desktop );
+    fprintf( stderr, ", child=%08x", req->child );
+    fprintf( stderr, ", surface_id=%08x", req->surface_id );
+    fprintf( stderr, ", surface_width=%08x", req->surface_width );
+    fprintf( stderr, ", surface_height=%08x", req->surface_height );
+    fprintf( stderr, ", surface_stride=%08x", req->surface_stride );
+    fprintf( stderr, ", surface_format=%08x", req->surface_format );
+    fprintf( stderr, ", surface_dest_width=%08x", req->surface_dest_width );
+    fprintf( stderr, ", surface_dest_height=%08x", req->surface_dest_height );
+    fprintf( stderr, ", surface_opaque=%08x", req->surface_opaque );
+    fprintf( stderr, ", surface_seq=%08x", req->surface_seq );
+}
+
+static void dump_set_desktop_layer_base_surface_reply( const struct set_desktop_layer_base_surface_reply *req )
+{
+    fprintf( stderr, " surface_seq=%08x", req->surface_seq );
+}
+
+static void dump_get_desktop_layers_request( const struct get_desktop_layers_request *req )
+{
+    fprintf( stderr, " desktop=%08x", req->desktop );
+    fprintf( stderr, ", since_seq=%08x", req->since_seq );
+    fprintf( stderr, ", offset=%08x", req->offset );
+    fprintf( stderr, ", count=%08x", req->count );
+}
+
+static void dump_get_desktop_layers_reply( const struct get_desktop_layers_reply *req )
+{
+    fprintf( stderr, " seq=%08x", req->seq );
+    fprintf( stderr, ", total=%08x", req->total );
+    dump_varargs_bytes( ", layers=", cur_size );
+}
+
 static void dump_set_window_owner_request( const struct set_window_owner_request *req )
 {
     fprintf( stderr, " handle=%08x", req->handle );
@@ -2086,6 +2167,8 @@ static void dump_enum_winstation_reply( const struct enum_winstation_reply *req 
 static void dump_create_desktop_request( const struct create_desktop_request *req )
 {
     fprintf( stderr, " flags=%08x", req->flags );
+    fprintf( stderr, ", width=%08x", req->width );
+    fprintf( stderr, ", height=%08x", req->height );
     fprintf( stderr, ", access=%08x", req->access );
     fprintf( stderr, ", attributes=%08x", req->attributes );
     dump_varargs_unicode_str( ", name=", cur_size );
@@ -3395,6 +3478,7 @@ static void dump_get_inproc_sync_fd_reply( const struct get_inproc_sync_fd_reply
 {
     fprintf( stderr, " type=%d", req->type );
     fprintf( stderr, ", access=%08x", req->access );
+    fprintf( stderr, ", shm_idx=%08x", req->shm_idx );
 }
 
 static void dump_get_inproc_alert_fd_request( const struct get_inproc_alert_fd_request *req )
@@ -3657,6 +3741,11 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_create_window_request,
     (dump_func)dump_destroy_window_request,
     (dump_func)dump_get_desktop_window_request,
+    (dump_func)dump_set_desktop_layer_request,
+    (dump_func)dump_set_desktop_layer_surface_request,
+    (dump_func)dump_set_desktop_layer_damage_request,
+    (dump_func)dump_set_desktop_layer_base_surface_request,
+    (dump_func)dump_get_desktop_layers_request,
     (dump_func)dump_set_window_owner_request,
     (dump_func)dump_get_window_info_request,
     (dump_func)dump_init_window_info_request,
@@ -3967,6 +4056,11 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_create_window_reply,
     NULL,
     (dump_func)dump_get_desktop_window_reply,
+    NULL,
+    (dump_func)dump_set_desktop_layer_surface_reply,
+    NULL,
+    (dump_func)dump_set_desktop_layer_base_surface_reply,
+    (dump_func)dump_get_desktop_layers_reply,
     (dump_func)dump_set_window_owner_reply,
     (dump_func)dump_get_window_info_reply,
     NULL,
@@ -4277,6 +4371,11 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "create_window",
     "destroy_window",
     "get_desktop_window",
+    "set_desktop_layer",
+    "set_desktop_layer_surface",
+    "set_desktop_layer_damage",
+    "set_desktop_layer_base_surface",
+    "get_desktop_layers",
     "set_window_owner",
     "get_window_info",
     "init_window_info",
@@ -4478,7 +4577,9 @@ static const struct
     { "ERROR_INVALID_CURSOR_HANDLE", 0xc0010000 | ERROR_INVALID_CURSOR_HANDLE },
     { "ERROR_INVALID_HANDLE",        0xc0010000 | ERROR_INVALID_HANDLE },
     { "ERROR_INVALID_INDEX",         0xc0010000 | ERROR_INVALID_INDEX },
+    { "ERROR_INVALID_PARAMETER",     0xc0010000 | ERROR_INVALID_PARAMETER },
     { "ERROR_INVALID_WINDOW_HANDLE", 0xc0010000 | ERROR_INVALID_WINDOW_HANDLE },
+    { "ERROR_NOT_FOUND",             0xc0010000 | ERROR_NOT_FOUND },
     { "ERROR_NO_MORE_USER_HANDLES",  0xc0010000 | ERROR_NO_MORE_USER_HANDLES },
     { "ERROR_WINDOW_OF_OTHER_THREAD", 0xc0010000 | ERROR_WINDOW_OF_OTHER_THREAD },
     { "FILE_DELETED",                STATUS_FILE_DELETED },

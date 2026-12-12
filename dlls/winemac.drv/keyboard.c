@@ -36,6 +36,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(keyboard);
 WINE_DECLARE_DEBUG_CHANNEL(key);
+WINE_DECLARE_DEBUG_CHANNEL(imm);
 
 
 /* Indexed by Mac virtual keycode values defined above. */
@@ -897,12 +898,433 @@ void macdrv_compute_keyboard_layout(struct macdrv_thread_data *thread_data)
 }
 
 
+static const WCHAR virtual_desktop_propW[] =
+    {'_','_','w','i','n','e','_','v','i','r','t','u','a','l','_','d','e','s','k','t','o','p',0};
+static const WCHAR virtual_desktop_focus_propW[] =
+    {'_','_','w','i','n','e','_','v','i','r','t','u','a','l','_','d','e','s','k','t','o','p','_','f','o','c','u','s',0};
+
+/* Last virtual-desktop child which had keyboard focus.  @vd_cached_focus is
+ * the window which actually had the focus (it may be a child control inside
+ * a hosted top-level window), @vd_cached_root its top-level window, which is
+ * a direct child of the desktop window.
+ *
+ * The authoritative copy is the __wine_virtual_desktop_focus property on the
+ * desktop window: it is stored in the wineserver, so the desktop process
+ * (which owns the Cocoa window and therefore receives the keys) can read the
+ * child remembered by the process which owns the game. */
+static HWND vd_cached_focus;
+static HWND vd_cached_root;
+static HWND vd_cached_desktop;
+/* Throttle for the cross-process focus restore request. */
+static DWORD vd_restore_tick;
+
+static HWND get_virtual_desktop_key_target(HWND *focus_out, BOOL *fallback);
+
+
+/* Check whether hwnd is a top-level window hosted by the virtual desktop
+ * window.  Such windows have no Cocoa window of their own. */
+static HWND virtual_desktop_root(HWND desktop, HWND hwnd)
+{
+    HWND root;
+
+    if (!hwnd) return 0;
+    root = NtUserGetAncestor(hwnd, GA_ROOT);
+    if (!root || root == desktop) return 0;
+    if (NtUserGetAncestor(root, GA_PARENT) != desktop) return 0;
+    return root;
+}
+
+
+static void vd_remember_focus(HWND desktop, HWND focus, HWND root)
+{
+    if (!desktop || !focus || !root) return;
+    NtUserSetProp(desktop, virtual_desktop_focus_propW, (HANDLE)(ULONG_PTR)focus);
+    vd_cached_focus = focus;
+    vd_cached_root = root;
+    vd_cached_desktop = desktop;
+}
+
+
+/* Remember the focused virtual desktop child.  Called from the focus event
+ * (in whichever process owns the child) and from the keyboard target lookup;
+ * the value is stored on the desktop window so the desktop process can read
+ * it when a Cocoa menu action steals the focus. */
+void macdrv_note_virtual_desktop_focus(HWND hwnd)
+{
+    HWND desktop, root;
+
+    if (!hwnd) return;
+    if (!(desktop = NtUserGetDesktopWindow())) return;
+    if (!NtUserGetProp(desktop, virtual_desktop_propW)) return;
+
+    root = virtual_desktop_root(desktop, hwnd);
+    if (!root) return;
+
+    /* Keep the actual focus window (not just its root) so the owning process
+     * can restore focus to an edit control inside a hosted top-level window.
+     */
+    vd_remember_focus(desktop, hwnd, root);
+
+    if (getenv("VD_TRACE_FOCUS"))
+        fprintf(stderr, "VDTRACE focus note desktop=%p hwnd=%p target=%p\n",
+                (void *)desktop, (void *)hwnd, (void *)root);
+}
+
+
+/***********************************************************************
+ *              macdrv_sample_virtual_desktop_focus
+ *
+ * Remember the current foreground window when it is a hosted child.  The
+ * desktop process samples this from its message loop, so a game which was
+ * last activated with the mouse (and never received a key) is known when a
+ * Cocoa menu action steals the keyboard focus.
+ */
+void macdrv_sample_virtual_desktop_focus(void)
+{
+    HWND desktop, focus = 0, root;
+
+    if (!(desktop = NtUserGetDesktopWindow())) return;
+    if (!NtUserGetProp(desktop, virtual_desktop_propW)) return;
+
+    /* Capture the exact focus window, not just the foreground top-level
+     * window.  A notepad/game edit child keeps the Win32 focus while the
+     * foreground window is its root; storing the root here made the periodic
+     * resync clobber the remembered edit and the menu restore then called
+     * SetFocus(root), which the server rejects. */
+    root = get_virtual_desktop_key_target(&focus, NULL);
+    if (!root || !focus) return;
+    if (vd_cached_desktop == desktop && vd_cached_focus == focus) return;
+
+    vd_remember_focus(desktop, focus, root);
+    if (getenv("VD_TRACE_FOCUS"))
+        fprintf(stderr, "VDTRACE focus sample desktop=%p focus=%p root=%p\n",
+                (void *)desktop, (void *)focus, (void *)root);
+}
+
+
+/***********************************************************************
+ *              vd_request_focus_restore
+ *
+ * Ask the process which owns @focus to restore its own keyboard focus.  A
+ * SetFocus from this process would be rejected by the wineserver
+ * (set_focus_window is only accepted for a window of the calling thread
+ * input), so the request is posted as the internal driver message
+ * WM_WINE_RESTORE_FOCUS: win32u dispatches it on the thread which owns
+ * @focus, which is the only thread allowed to change its focus.
+ *
+ * This is the cross-process part of the menu-action focus restore.  The
+ * request is throttled so a burst of keys does not post a message per key.
+ */
+static void vd_request_focus_restore(HWND focus, HWND root, BOOL force)
+{
+    DWORD now = NtGetTickCount();
+
+    if (!focus || !root) return;
+    if (!force && vd_restore_tick && now - vd_restore_tick < 500) return;
+    vd_restore_tick = now;
+
+    if (!NtUserPostMessage(focus, WM_WINE_RESTORE_FOCUS, (WPARAM)focus, (LPARAM)root))
+    {
+        if (getenv("VD_TRACE_FOCUS"))
+            fprintf(stderr, "VDTRACE focus post failed focus=%p root=%p\n",
+                    (void *)focus, (void *)root);
+        return;
+    }
+    if (getenv("VD_TRACE_FOCUS"))
+        fprintf(stderr, "VDTRACE focus post restore focus=%p root=%p\n",
+                (void *)focus, (void *)root);
+}
+
+
+/***********************************************************************
+ *              get_virtual_desktop_key_target
+ *
+ * A virtual desktop has a single Cocoa window owned by the desktop
+ * process, so all key events are delivered with the desktop window as
+ * their target.  The actual keyboard focus is the focus (or active)
+ * window of the desktop's foreground thread input, which may belong to
+ * another process.  Returns that window's top-level window, which is a
+ * direct child of the desktop window, so the hardware input can be
+ * queued to the thread that owns the focus.
+ *
+ * Several independent fallbacks are used because a Cocoa menu action can
+ * leave the desktop window itself as the foreground window, while the game
+ * still has a valid focus in its own thread input:
+ *
+ *   1. the focus/active/capture window of the foreground thread input;
+ *   2. the foreground window (the application the user last interacted
+ *      with, e.g. after a mouse click switched windows);
+ *   3. the focus window remembered in this process;
+ *   4. the __wine_virtual_desktop_focus property (cross-process).
+ *
+ * @focus_out receives the exact window to address the hardware input to
+ * (the remembered child when a fallback was used, otherwise the focused
+ * window).  @fallback is set when the result did not come from the current
+ * foreground thread input; the caller then also asks the owning process to
+ * restore its focus.
+ *
+ * NULL is returned when no virtual desktop child can be resolved.
+ */
+static HWND get_virtual_desktop_key_target(HWND *focus_out, BOOL *fallback)
+{
+    GUITHREADINFO info;
+    HWND desktop, target = 0, focus = 0, foreground;
+    BOOL from_fallback = FALSE;
+
+    if (focus_out) *focus_out = 0;
+    if (fallback) *fallback = FALSE;
+
+    if (!(desktop = NtUserGetDesktopWindow()) ||
+        !NtUserGetProp(desktop, virtual_desktop_propW))
+        return 0;
+
+    memset(&info, 0, sizeof(info));
+    info.cbSize = sizeof(info);
+    if (NtUserGetGUIThreadInfo(0, &info))
+    {
+        /* The focus can be momentarily empty while a window is being
+         * activated or destroyed.  Fall back to the active window, then to
+         * the capture window, but only if the result is really a child of
+         * this desktop; never redirect a desktop key event to an unrelated
+         * window. */
+        if ((target = virtual_desktop_root(desktop, info.hwndFocus)))
+            focus = info.hwndFocus;
+        else if ((target = virtual_desktop_root(desktop, info.hwndActive)))
+            focus = info.hwndActive;
+        else if ((target = virtual_desktop_root(desktop, info.hwndCapture)))
+            focus = info.hwndCapture;
+    }
+
+    if (!target && (foreground = NtUserGetForegroundWindow()))
+    {
+        /* The menu (or another activation) made the desktop window the
+         * foreground window, but if the user clicked a hosted child before,
+         * the foreground window is still its application. */
+        target = virtual_desktop_root(desktop, foreground);
+        if (target) focus = foreground;
+        from_fallback = target != 0;
+    }
+
+    if (!target && vd_cached_desktop == desktop)
+    {
+        target = virtual_desktop_root(desktop, vd_cached_focus);
+        if (target) focus = vd_cached_focus;
+        from_fallback = target != 0;
+    }
+
+    if (!target)
+    {
+        HWND remembered = (HWND)(ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_focus_propW);
+
+        target = virtual_desktop_root(desktop, remembered);
+        if (target) focus = remembered;
+        from_fallback = target != 0;
+    }
+
+    if (!target) return 0;
+    if (!focus) focus = target;
+
+    /* Remember the actual focus window, so a later restore can select the
+     * same control even after the desktop window took the activation. */
+    vd_remember_focus(desktop, focus, target);
+
+    TRACE_(key)("virtual desktop focus %p active %p -> target %p%s\n",
+                info.hwndFocus, info.hwndActive, target, from_fallback ? " (fallback)" : "");
+    if (getenv("VD_TRACE_FOCUS"))
+        fprintf(stderr, "VDTRACE focus target desktop=%p focus=%p active=%p foreground=%p "
+                "target=%p->%p%s\n",
+                (void *)desktop, (void *)info.hwndFocus, (void *)info.hwndActive,
+                (void *)NtUserGetForegroundWindow(), (void *)focus, (void *)target,
+                from_fallback ? " (fallback)" : "");
+
+    if (focus_out) *focus_out = focus;
+    if (fallback) *fallback = from_fallback;
+    return target;
+}
+
+
+/***********************************************************************
+ *              macdrv_restore_virtual_desktop_focus_for
+ *
+ * Runs in the process and on the thread which owns @focus (the
+ * WM_WINE_RESTORE_FOCUS driver message handler).  Make @root the foreground
+ * window and give the keyboard focus back to @focus.  Only here is
+ * NtUserSetFocus() accepted for a window owned by another thread input.
+ */
+void macdrv_restore_virtual_desktop_focus_for(HWND focus, HWND root)
+{
+    HWND desktop, before_focus = 0, before_fg, setfocus_ret;
+    GUITHREADINFO info;
+
+    if (!focus || !root) return;
+    if (!(desktop = NtUserGetDesktopWindow())) return;
+    if (!virtual_desktop_root(desktop, focus))
+    {
+        /* The remembered window disappeared (the application closed its
+         * window while the menu was open).  Nothing to restore. */
+        return;
+    }
+
+    info.cbSize = sizeof(info);
+    if (NtUserGetGUIThreadInfo(GetCurrentThreadId(), &info)) before_focus = info.hwndFocus;
+    before_fg = NtUserGetForegroundWindow();
+
+    if (getenv("VD_TRACE_FOCUS"))
+        fprintf(stderr, "VDTRACE focus restore-owner before focus=%p fg=%p target=%p root=%p\n",
+                (void *)before_focus, (void *)before_fg, (void *)focus, (void *)root);
+
+    NtUserSetForegroundWindowInternal(root);
+    if (before_focus && (before_focus == focus ||
+                         NtUserGetAncestor(before_focus, GA_ROOT) == root))
+    {
+        /* The thread input already has the right focus (the edit control or
+         * the game window).  Forcing focus to the remembered root would fail
+         * and could move focus away from the child. */
+        focus = before_focus;
+        setfocus_ret = before_focus;
+    }
+    else
+        setfocus_ret = NtUserSetFocus(focus);
+    vd_remember_focus(desktop, focus, root);
+
+    if (getenv("VD_TRACE_FOCUS"))
+    {
+        HWND after_focus = 0;
+
+        if (NtUserGetGUIThreadInfo(GetCurrentThreadId(), &info)) after_focus = info.hwndFocus;
+        fprintf(stderr, "VDTRACE focus restore-owner after focus=%p fg=%p active=%p target=%p "
+                "setfocus=%p%s\n",
+                (void *)after_focus, (void *)NtUserGetForegroundWindow(),
+                (void *)info.hwndActive,
+                (void *)focus, (void *)setfocus_ret,
+                after_focus == focus ? "" : " (failed)");
+    }
+}
+
+
+/***********************************************************************
+ *              macdrv_restore_virtual_desktop_focus
+ *
+ * Runs on the Win32 thread in response to the RESTORE_FOCUS event which a
+ * Cocoa menu action posts.  Pull the last focused child from the desktop
+ * property, make its application the foreground window and ask the process
+ * which owns it to restore the exact focus (see vd_request_focus_restore;
+ * SetFocus from this process would be rejected).
+ */
+void macdrv_restore_virtual_desktop_focus(void)
+{
+    HWND desktop, focus, root, before_focus = 0, before_fg;
+    GUITHREADINFO info;
+
+    if (!(desktop = NtUserGetDesktopWindow())) return;
+    if (!NtUserGetProp(desktop, virtual_desktop_propW)) return;
+
+    focus = (HWND)(ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_focus_propW);
+    root = virtual_desktop_root(desktop, focus);
+    if (!root)
+    {
+        focus = get_virtual_desktop_key_target(&root, NULL);
+        if (!root) return;
+        if (!focus) focus = root;
+    }
+
+    info.cbSize = sizeof(info);
+    if (NtUserGetGUIThreadInfo(0, &info))
+    {
+        before_focus = info.hwndFocus;
+        /* Keep the exact child focus when it still belongs to this root;
+         * the remembered property may only have the top-level window. */
+        if (before_focus && virtual_desktop_root(desktop, before_focus) == root)
+            focus = before_focus;
+    }
+    before_fg = NtUserGetForegroundWindow();
+
+    if (getenv("VD_TRACE_FOCUS"))
+        fprintf(stderr, "VDTRACE focus restore before focus=%p fg=%p target=%p root=%p\n",
+                (void *)before_focus, (void *)before_fg, (void *)focus, (void *)root);
+
+    /* Foreground activation is allowed across processes; the focus change is
+     * not, so it is delegated to the owner. */
+    NtUserSetForegroundWindowInternal(root);
+    vd_request_focus_restore(focus, root, TRUE);
+
+    if (getenv("VD_TRACE_FOCUS"))
+    {
+        HWND after_focus = 0;
+
+        if (NtUserGetGUIThreadInfo(0, &info)) after_focus = info.hwndFocus;
+        fprintf(stderr, "VDTRACE focus restore after focus=%p fg=%p target=%p\n",
+                (void *)after_focus, (void *)NtUserGetForegroundWindow(), (void *)focus);
+    }
+}
+
+void *macdrv_virtual_desktop_focus_target(void)
+{
+    return (void *)vd_cached_focus;
+}
+
+
 /***********************************************************************
  *              macdrv_send_keyboard_input
+ *
+ * Input generated by the desktop process (key events, the Cocoa Edit
+ * menu and hotkeys) is addressed to the foreground focus of a virtual
+ * desktop, not to the desktop window itself.  Passing the target window
+ * to the server makes it queue the hardware message to the thread input
+ * which owns the focus, even when that is another process.
  */
 static void macdrv_send_keyboard_input(HWND hwnd, WORD vkey, WORD scan, unsigned int flags, unsigned int time)
 {
     INPUT input;
+
+    if (getenv("VD_TRACE_FOCUS"))
+    {
+        fprintf(stderr, "VDTRACE focus send hwnd=%p vkey=%04x scan=%04x flags=%04x\n",
+                (void *)hwnd, vkey, scan, flags);
+        fflush(stderr);
+    }
+
+    if (!hwnd || hwnd == NtUserGetDesktopWindow())
+    {
+        HWND focus = 0, target;
+        BOOL fallback = FALSE;
+
+        target = get_virtual_desktop_key_target(&focus, &fallback);
+        if (target)
+        {
+            /* A menu action may have left the desktop window as the
+             * foreground window.  Making the target's application foreground
+             * is allowed across processes (internal activation) and is what
+             * routes the hardware message into its thread input. */
+            if (NtUserGetForegroundWindow() != target)
+                NtUserSetForegroundWindowInternal(target);
+            hwnd = focus ? focus : target;
+
+            /* If the target had to be recovered from a fallback, ask the
+             * owning process to restore its focus as well; the current key
+             * can still be delivered because the thread input usually kept
+             * its focus through the activation change. */
+            if (fallback) vd_request_focus_restore(focus ? focus : target, target, FALSE);
+        }
+        else if (vd_cached_desktop == NtUserGetDesktopWindow() && vd_cached_focus && vd_cached_root)
+        {
+            /* No key target at all: the server would queue this key to the
+             * desktop window and the character would be beeped away.  Repair
+             * the focus and post the key to the remembered child directly so
+             * typing is never silently lost. */
+            vd_request_focus_restore(vd_cached_focus, vd_cached_root, TRUE);
+            NtUserPostMessage(vd_cached_focus,
+                              (flags & KEYEVENTF_KEYUP) ? WM_KEYUP : WM_KEYDOWN,
+                              vkey,
+                              1 | ((LPARAM)(scan & 0xff) << 16) |
+                              ((flags & KEYEVENTF_EXTENDEDKEY) ? 0x01000000 : 0) |
+                              ((flags & KEYEVENTF_KEYUP) ? 0xC0000000 : 0));
+            if (getenv("VD_TRACE_FOCUS"))
+                fprintf(stderr, "VDTRACE focus key-post vkey=%04x flags=%04x focus=%p\n",
+                        vkey, flags, (void *)vd_cached_focus);
+            return;
+        }
+    }
 
     TRACE_(key)("hwnd %p vkey=%04x scan=%04x flags=%04x\n", hwnd, vkey, scan, flags);
 
@@ -974,6 +1396,15 @@ void macdrv_key_event(HWND hwnd, const macdrv_event *event)
                 hwnd, event->window, (event->type == KEY_PRESS ? "press" : "release"),
                 event->key.keycode, event->key.modifiers);
 
+    if (getenv("VD_TRACE_FOCUS"))
+    {
+        fprintf(stderr, "VDTRACE focus key-event hwnd=%p window=%p type=%s keycode=%hu modifiers=%#llx\n",
+                (void *)hwnd, (void *)event->window,
+                event->type == KEY_PRESS ? "press" : "release",
+                event->key.keycode, (unsigned long long)event->key.modifiers);
+        fflush(stderr);
+    }
+
     thread_data->last_modifiers = event->key.modifiers;
 
     if (event->key.keycode < ARRAY_SIZE(thread_data->keyc2vkey))
@@ -987,7 +1418,34 @@ void macdrv_key_event(HWND hwnd, const macdrv_event *event)
     TRACE_(key)("keycode %hu converted to vkey 0x%X scan 0x%02x\n",
                 event->key.keycode, vkey, scan);
 
-    if (!vkey) return;
+    if (!vkey)
+    {
+        if (getenv("VD_TRACE_FOCUS"))
+            fprintf(stderr, "VDTRACE focus key-event dropped: keycode %hu has no vkey mapping\n",
+                    event->key.keycode);
+        return;
+    }
+
+    /* In a virtual desktop all key events arrive for the desktop window while
+     * the focused child lives in another process.  Let the native input method
+     * run first; when it consumes the key its text is forwarded separately and
+     * the raw key must not reach the game. */
+    if (macdrv_is_virtual_desktop())
+    {
+        if (event->type == KEY_PRESS)
+        {
+            BOOL consumed = macdrv_virtual_desktop_ime_process_key(event->key.keycode, event->key.modifiers);
+            TRACE_(imm)("virtual desktop key keycode %u modifiers %#x consumed %d\n",
+                        event->key.keycode, (unsigned int)event->key.modifiers, consumed);
+            if (getenv("VD_TRACE_FOCUS"))
+                fprintf(stderr, "VDTRACE focus key-event ime consumed=%d keycode=%hu\n",
+                        consumed, event->key.keycode);
+            if (consumed) return;
+        }
+        else if (event->type == KEY_RELEASE &&
+                 macdrv_virtual_desktop_ime_release_key(event->key.keycode))
+            return;
+    }
 
     flags = 0;
     if (event->type == KEY_RELEASE) flags |= KEYEVENTF_KEYUP;
@@ -1142,6 +1600,7 @@ UINT macdrv_ImeProcessKey(HIMC himc, UINT wparam, UINT lparam, const BYTE *key_s
     ret = (UINT)macdrv_ime_process_key(keyc, flags, repeat, himc);
     NtUserMsgWaitForMultipleObjectsEx(0, NULL, 0, QS_POSTMESSAGE | QS_SENDMESSAGE, 0);
     TRACE("returning %u\n", ret);
+    TRACE_(imm)("ImeProcessKey: vkey %#x using ime, native consumed %u\n", vkey, ret);
     return ret;
 }
 

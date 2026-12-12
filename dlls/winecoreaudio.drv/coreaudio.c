@@ -48,6 +48,8 @@
 #include <AudioToolbox/AudioConverter.h>
 #include <AudioUnit/AudioUnit.h>
 #include <os/lock.h>
+#include <pthread/qos.h>
+#include <dispatch/dispatch.h>
 
 #undef LoadResource
 #undef CompareString
@@ -68,12 +70,14 @@
 #include "wine/unixlib.h"
 
 #include "unixlib.h"
+#include "coreaudio_cocoa.h"
 
 #if !defined(MAC_OS_VERSION_12_0) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_VERSION_12_0
 #define kAudioObjectPropertyElementMain kAudioObjectPropertyElementMaster
 #endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(coreaudio);
+WINE_DECLARE_DEBUG_CHANNEL(winediag);
 
 struct coreaudio_stream
 {
@@ -105,6 +109,45 @@ static const REFERENCE_TIME def_period = 100000;
 static const REFERENCE_TIME min_period = 50000;
 
 static ULONG_PTR zero_bits = 0;
+
+static dispatch_semaphore_t default_device_sem;
+static BOOL default_device_listener_registered;
+
+static OSStatus default_device_changed(AudioObjectID object, UInt32 address_count,
+                                       const AudioObjectPropertyAddress *addresses, void *context)
+{
+    if (default_device_sem) dispatch_semaphore_signal(default_device_sem);
+    return noErr;
+}
+
+static void init_default_device_listener(void)
+{
+    AudioObjectPropertyAddress addr =
+    {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+
+    if (default_device_sem) return;
+    if (!(default_device_sem = dispatch_semaphore_create(0))) return;
+
+    if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr,
+                                       default_device_changed, NULL) == noErr)
+        default_device_listener_registered = TRUE;
+
+    addr.mSelector = kAudioHardwarePropertyDefaultInputDevice;
+    if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr,
+                                       default_device_changed, NULL) == noErr)
+        default_device_listener_registered = TRUE;
+}
+
+static NTSTATUS unix_wait_default_device_change(void *args)
+{
+    if (!default_device_listener_registered) return STATUS_NOT_SUPPORTED;
+    dispatch_semaphore_wait(default_device_sem, DISPATCH_TIME_FOREVER);
+    return STATUS_SUCCESS;
+}
 
 static NTSTATUS unix_not_implemented(void *args)
 {
@@ -201,6 +244,7 @@ static BOOL device_has_channels(AudioDeviceID device, EDataFlow flow)
 
 static NTSTATUS unix_process_attach(void *args)
 {
+    init_default_device_listener();
 #ifdef _WIN64
     if (NtCurrentTeb()->WowTebOffset)
     {
@@ -779,6 +823,22 @@ static NTSTATUS unix_create_stream(void *args)
         WARN("Couldn't set callback: %x\n", (int)sc);
         params->result = osstatus_to_hresult(sc);
         goto end;
+    }
+
+    if (stream->flow == eCapture) {
+        /* On 10.14 and later:
+         * Check the audio capture/microphone authorization status, and explicitly
+         * request it if the user hasn't previously granted or denied permission.
+         */
+        int authstatus = CoreAudio_get_capture_authorization_status();
+        TRACE("Audio capture authorization status: %d\n", authstatus);
+
+        if (authstatus == NOT_DETERMINED)
+            authstatus = CoreAudio_request_capture_authorization();
+
+        if (authstatus == 0)
+            ERR_(winediag)("Microphone/audio capture permission was denied. "
+                           "This can be enabled under Security & Privacy in System Preferences.\n");
     }
 
     sc = AudioUnitInitialize(stream->unit);
@@ -1430,12 +1490,30 @@ static NTSTATUS unix_reset(void *args)
     return STATUS_SUCCESS;
 }
 
+static void timer_fire(void *ctx)
+{
+    dispatch_semaphore_signal((dispatch_semaphore_t)ctx);
+}
+
 static NTSTATUS unix_timer_loop(void *args)
 {
     struct timer_loop_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
     LARGE_INTEGER delay, next, last;
+    dispatch_semaphore_t sem;
+    dispatch_source_t timer;
+    dispatch_queue_t queue;
+    uint64_t ns;
     int adjust;
+
+    queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    sem = dispatch_semaphore_create(0);
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0,
+                                   DISPATCH_TIMER_STRICT, queue);
+    dispatch_set_context(timer, sem);
+    dispatch_source_set_event_handler_f(timer, timer_fire);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+    dispatch_resume(timer);
 
     delay.QuadPart = -stream->period;
     NtQueryPerformanceCounter(&last, NULL);
@@ -1443,7 +1521,13 @@ static NTSTATUS unix_timer_loop(void *args)
 
     while(!stream->please_quit){
         NtSetEvent(stream->event, NULL);
-        NtDelayExecution(FALSE, &delay);
+
+        /* NtDelayExecution() ends up in select(), whose timeout is subject to
+         * background timer coalescing.  A strict dispatch timer is not. */
+        ns = (uint64_t)(-delay.QuadPart) * 100;
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
+                                  DISPATCH_TIME_FOREVER, 0);
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
         NtQueryPerformanceCounter(&last, NULL);
 
         adjust = next.QuadPart - last.QuadPart;
@@ -1455,6 +1539,12 @@ static NTSTATUS unix_timer_loop(void *args)
         delay.QuadPart = -(stream->period + adjust);
         next.QuadPart += stream->period;
     }
+
+    dispatch_source_cancel(timer);
+#if !OS_OBJECT_USE_OBJC
+    dispatch_release(timer);
+    dispatch_release(sem);
+#endif
 
     return STATUS_SUCCESS;
 }
@@ -1823,6 +1913,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     unix_midi_in_message,
     unix_midi_notify_wait,
     unix_not_implemented,
+    unix_wait_default_device_change,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
@@ -2279,6 +2370,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     unix_wow64_midi_in_message,
     unix_wow64_midi_notify_wait,
     unix_not_implemented,
+    unix_wait_default_device_change,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == funcs_count);

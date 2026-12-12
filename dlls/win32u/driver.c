@@ -712,6 +712,10 @@ static BOOL nulldrv_ClipCursor( const RECT *clip, BOOL reset )
     return TRUE;
 }
 
+static void nulldrv_ShowCursor( BOOL visible, HCURSOR cursor )
+{
+}
+
 static LRESULT nulldrv_NotifyIcon( HWND hwnd, UINT msg, NOTIFYICONDATAW *data )
 {
     return -1;
@@ -1319,6 +1323,30 @@ static const struct user_driver_funcs lazy_load_driver =
 
 const struct user_driver_funcs *user_driver = &lazy_load_driver;
 
+/**********************************************************************
+ *           user_driver_show_cursor
+ *
+ * Notify the display driver that the cursor visibility may have changed.
+ * The driver is only told about this once it has been loaded, so that
+ * ShowCursor() calls made before any window is created don't force the
+ * display driver (and a Cocoa application) to start.
+ */
+void user_driver_show_cursor( BOOL visible, HCURSOR cursor )
+{
+    TRACE( "visible %u cursor %p driver %p lazy %p\n", visible, cursor,
+           user_driver, &lazy_load_driver );
+
+    /* In a virtual desktop a game's windows are composited layers owned by
+     * the desktop process, so the server's WM_WINE_SETCURSOR never reaches
+     * the game and the display driver may still be lazy when SetCursor()
+     * runs.  Load it here to publish the custom cursor bitmap; this only
+     * affects virtual desktops and only when there is a cursor handle. */
+    if (user_driver == &lazy_load_driver && cursor && is_virtual_desktop())
+        load_driver();
+
+    if (user_driver != &lazy_load_driver) user_driver->pShowCursor( visible, cursor );
+}
+
 /******************************************************************************
  *	     __wine_set_user_driver   (win32u.so)
  */
@@ -1366,6 +1394,7 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     SET_USER_FUNC(GetCursorPos);
     SET_USER_FUNC(SetCursorPos);
     SET_USER_FUNC(ClipCursor);
+    SET_USER_FUNC(ShowCursor);
     SET_USER_FUNC(NotifyIcon);
     SET_USER_FUNC(CleanupIcons);
     SET_USER_FUNC(SystrayDockInit);

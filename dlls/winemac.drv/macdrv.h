@@ -35,6 +35,7 @@
 #include "ntgdi.h"
 #include "wine/debug.h"
 #include "wine/gdi_driver.h"
+#include "wine/list.h"
 #include "unixlib.h"
 
 
@@ -44,6 +45,9 @@ extern BOOL allow_software_rendering;
 
 extern UINT64 app_icon_callback;
 extern UINT64 app_quit_request_callback;
+extern UINT64 regcreateopenkeyexa_callback;
+extern UINT64 regqueryvalueexa_callback;
+extern UINT64 regsetvalueexa_callback;
 
 extern const char* debugstr_cf(CFTypeRef t);
 
@@ -83,6 +87,8 @@ extern const char* debugstr_cf(CFTypeRef t);
 
 extern CGRect macdrv_get_desktop_rect(void);
 extern void macdrv_reset_device_metrics(void);
+extern void macdrv_set_virtual_desktop_size(int width, int height);
+extern BOOL macdrv_get_virtual_desktop_guest_size(SIZE *guest);
 extern BOOL macdrv_GetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp);
 extern BOOL macdrv_SetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp);
 
@@ -96,6 +102,9 @@ enum macdrv_window_messages
 {
     WM_MACDRV_SET_WIN_REGION = WM_WINE_FIRST_DRIVER_MSG,
     WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS,
+    WM_MACDRV_CURSOR_CHANGED,
+    WM_MACDRV_CLIP_CHANGED,
+    WM_MACDRV_VD_IME_UPDATE,
 };
 
 struct macdrv_thread_data
@@ -188,6 +197,67 @@ struct macdrv_win_data
     unsigned int        per_pixel_alpha : 1;    /* is window using per-pixel alpha? */
     unsigned int        minimized : 1;          /* is window minimized? */
     unsigned int        fullscreen : 1;         /* is the window visible rect fullscreen? (unrelated to native AppKit/Cocoa fullscreen) */
+
+    /* Virtual desktop compositing: CAContext id of the layer which renders
+     * this window in the desktop window, or 0 if the window is not a virtual
+     * desktop child.  Such windows have no Cocoa window of their own. */
+    uint32_t            desktop_layer_context;
+    unsigned int        desktop_layer_registered : 1; /* current layer is in the server registry */
+    /* Shared IOSurface carrying the window pixels to the desktop host. */
+    uint32_t            desktop_layer_surface_id;
+    unsigned int        desktop_layer_surface_width;
+    unsigned int        desktop_layer_surface_height;
+    unsigned int        desktop_layer_surface_stride;
+    unsigned int        desktop_layer_surface_format;
+    int                 desktop_layer_surface_x;
+    int                 desktop_layer_surface_y;
+    unsigned int        desktop_layer_surface_dest_width;
+    unsigned int        desktop_layer_surface_dest_height;
+    unsigned int        desktop_layer_surface_opaque;
+    /* Host-visible sequence returned by the wineserver for the last accepted
+     * publish.  The server owns this number and only ever increases it, so it
+     * is the value the host uses to order frames. */
+    unsigned int        desktop_layer_surface_seq;
+    /* Producer frame id of the last publish.  It is only used to match a
+     * set_desktop_layer_damage request against the surface registration; it
+     * may restart when a producer recreates its layer, which is why the host
+     * never sees it. */
+    unsigned int        desktop_layer_surface_client_seq;
+    unsigned int        desktop_layer_surface_client : 1; /* surface comes from a D3D/DXMT drawable */
+    /* Full-window base surface: the window surface (title bar, frame and the
+     * GDI-painted parts) which stays behind a D3D/DXMT client drawable.  It
+     * is cached here on every window surface flush and republished through
+     * set_desktop_layer_base_surface() when the window owner has repainted the
+     * non-client area at the new geometry. */
+    uint32_t            desktop_layer_base_surface_id;
+    unsigned int        desktop_layer_base_width;
+    unsigned int        desktop_layer_base_height;
+    unsigned int        desktop_layer_base_stride;
+    unsigned int        desktop_layer_base_format;
+    unsigned int        desktop_layer_base_dest_width;
+    unsigned int        desktop_layer_base_dest_height;
+    unsigned int        desktop_layer_base_opaque;
+    /* Producer frame id of the base frame; the local cache is only
+     * republished when this advances. */
+    unsigned int        desktop_layer_base_client_seq;
+    /* Producer frame id which was actually published, 0 if never. */
+    unsigned int        desktop_layer_base_published_seq;
+    /* Generation counter bumped whenever the layer tree of this context
+     * changes.  It is sent to the desktop process together with the layer
+     * registration; the host re-mounts its CALayerHost when the generation
+     * changes, which is a deterministic replacement for the old "touch the
+     * view layer" workaround. */
+    unsigned int        desktop_layer_refresh;
+
+    /* Client surfaces (OpenGL/Vulkan/D3DMetal/DXMT) created for this window
+     * or one of its child windows.  The list is owned by the toplevel window
+     * data and holds raw pointers; the surface unlinks itself when it is
+     * detached. */
+    struct list         client_surfaces;
+
+    /* GPTK/D3DMetal swap chain references.  Kept only so that D3DMetal's
+     * surfaces live as long as the window; window.c uses client_surfaces. */
+    CFMutableArrayRef   d3dmetal_client_surfaces;
 };
 
 struct macdrv_client_surface
@@ -196,6 +266,39 @@ struct macdrv_client_surface
     macdrv_view           cocoa_view;
     macdrv_metal_device   metal_device;
     macdrv_metal_view     metal_view;
+    struct list           entry;         /* entry in toplevel data's client_surfaces */
+    struct list           poll_entry;    /* entry in the drawable-publish poll list */
+    HWND                  toplevel;      /* toplevel window of client.hwnd */
+    struct macdrv_win_data *tracked_data; /* toplevel data it is linked in, or NULL */
+    unsigned int          desktop_layer_attached : 1; /* layer tree is in the virtual desktop CAContext */
+    unsigned int          desktop_layer_registered : 1; /* desktop layer was in the server list */
+    uint32_t              desktop_layer_context;      /* CAContext id it is attached to, or 0 */
+    CGRect                desktop_layer_frame;        /* last frame sent to the context */
+    double                desktop_layer_scale;        /* last contents scale sent */
+    HWND                  desktop_layer_hwnd;         /* toplevel window of the attachment */
+    RECT                  desktop_layer_rect;         /* registered visible rect */
+    unsigned int          desktop_layer_z;            /* registered z order */
+    unsigned int          desktop_layer_refresh;      /* last layer-tree generation */
+
+    /* Latest drawable exported by D3DMetal/DXMT (see WineMetalLayer).  The
+     * render thread stores these fields and raises the pending flag; the
+     * window owner thread consumes them in macdrv_client_surface_present(). */
+    uint32_t              drawable_surface_id;
+    unsigned int          drawable_surface_width;
+    unsigned int          drawable_surface_height;
+    unsigned int          drawable_surface_stride;
+    unsigned int          drawable_surface_format;
+    unsigned int          drawable_surface_pending;
+    /* Diagnostic pairing for VD_TRACE_SURFACE: the copy serial, a sparse-row
+     * checksum of the shared surface right after the copy and the top-left /
+     * centre pixels of that copy.  The publish trace prints them next to the
+     * server sequence, and the host prints the checksum it actually samples,
+     * so "copied old frame" and "surface overwritten before the host samples"
+     * can be told apart. */
+    unsigned int          drawable_copy_serial;
+    uint64_t              drawable_copy_hash;
+    uint32_t              drawable_copy_pixel_tl;
+    uint32_t              drawable_copy_pixel_center;
 };
 
 static inline struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client)
@@ -204,11 +307,84 @@ static inline struct macdrv_client_surface *impl_from_client_surface(struct clie
 }
 
 extern struct macdrv_client_surface *macdrv_client_surface_create(HWND hwnd);
+extern void macdrv_client_surface_presented(const macdrv_event *event);
+extern void macdrv_set_desktop_layer_surface(HWND hwnd, const struct vd_layer_surface_info *surface);
+extern void macdrv_set_desktop_layer_damage(HWND hwnd, const struct vd_layer_surface_info *surface);
+extern void macdrv_client_surface_set_drawable_surface(void *client_surface, uint32_t surface_id,
+                                                       unsigned int width, unsigned int height,
+                                                       unsigned int stride, unsigned int format,
+                                                       unsigned int copy_serial, uint64_t copy_hash,
+                                                       uint32_t copy_pixel_tl, uint32_t copy_pixel_center);
+extern void macdrv_client_surface_publish_drawable(void *client_surface);
 
 extern struct macdrv_win_data *get_win_data(HWND hwnd);
 extern void release_win_data(struct macdrv_win_data *data);
 extern void init_win_context(void);
 extern macdrv_window macdrv_get_cocoa_window(HWND hwnd, BOOL require_on_screen);
+extern BOOL macdrv_is_virtual_desktop(void);
+extern BOOL macdrv_is_virtual_desktop_child(HWND hwnd);
+extern BOOL macdrv_is_virtual_desktop_host(void);
+/* ratio of the desktop window content size to the guest resolution; 1.0 when
+ * not zoomed.  Used to scale relative mouse movement. */
+extern double macdrv_get_virtual_desktop_scale(void);
+/* guest (Win32 virtual screen) <-> Wine screen (top-left device pixel)
+ * conversion for the desktop window content.  Guest coordinates are clamped
+ * by the callers which need Win32 semantics. */
+extern BOOL macdrv_virtual_desktop_guest_to_screen(CGPoint guest, CGPoint *screen);
+extern BOOL macdrv_virtual_desktop_screen_to_guest(CGPoint screen, CGPoint *guest);
+extern BOOL macdrv_virtual_desktop_guest_rect_to_screen(const RECT *guest, CGRect *screen);
+extern BOOL macdrv_virtual_desktop_get_guest_rect(RECT *rect);
+extern BOOL macdrv_virtual_desktop_get_content_rect(CGRect *rect);
+/* clip forwarding between the process which calls ClipCursor and the
+ * desktop process which owns the Cocoa window */
+extern void macdrv_store_virtual_desktop_clip(const RECT *clip);
+extern BOOL macdrv_load_virtual_desktop_clip(RECT *clip, BOOL *valid);
+extern void macdrv_apply_virtual_desktop_clip(void);
+/* IME forwarding between the desktop process, which owns the Cocoa text
+ * input client, and the process which owns the focused child window */
+extern void macdrv_virtual_desktop_ime_apply(HWND hwnd);
+extern void macdrv_virtual_desktop_publish_caret(HWND hwnd, const RECT *rect);
+extern BOOL macdrv_virtual_desktop_ime_process_key(unsigned int keycode, unsigned int modifiers);
+extern BOOL macdrv_virtual_desktop_ime_release_key(unsigned int keycode);
+/* guest -> Wine screen conversion which only uses the desktop process' own
+ * mapping and never reads window properties (safe on the Cocoa main thread) */
+extern BOOL macdrv_virtual_desktop_host_rect_to_screen(const RECT *guest, CGRect *screen);
+/* Capture state carried with the published virtual desktop cursor.  HELD is
+ * published by the thread which owns the capture, RELEASED explicitly clears
+ * a previous capture, and NONE means the publisher is not capturing.  The
+ * desktop process gives the capture owner's state priority so that a
+ * background process cannot override the cursor visibility of a game which
+ * has the mouse captured. */
+enum
+{
+    VD_CURSOR_CAPTURE_NONE,
+    VD_CURSOR_CAPTURE_HELD,
+    VD_CURSOR_CAPTURE_RELEASED,
+};
+
+/* Cursor ids are one-based indexes into the cocoa cursor name table.  A
+ * custom cursor cannot be represented by an id: its bitmap is published
+ * separately through a named shared memory section, and this sentinel tells
+ * the desktop process which source to use. */
+#define VD_CURSOR_ID_CUSTOM 0xff
+
+extern void macdrv_lock_virtual_desktop_cursor_state(void);
+extern void macdrv_unlock_virtual_desktop_cursor_state(void);
+extern void macdrv_publish_virtual_desktop_cursor(unsigned int id, BOOL visible,
+                                                  unsigned int capture, unsigned int custom_generation);
+extern BOOL macdrv_load_virtual_desktop_cursor(unsigned int *id, BOOL *visible,
+                                               unsigned int *capture, unsigned int *custom_generation,
+                                               unsigned int *owner_pid);
+extern unsigned int macdrv_get_virtual_desktop_cursor_id(void);
+extern void macdrv_apply_virtual_desktop_cursor(void);
+extern void macdrv_reset_virtual_desktop_cursor(void);
+extern void macdrv_suspend_virtual_desktop_cursor(void);
+extern void macdrv_resume_virtual_desktop_cursor(void);
+extern void macdrv_ShowCursor(BOOL visible, HCURSOR cursor);
+extern BOOL macdrv_set_app_cursor_hidden(BOOL hidden);
+extern void macdrv_reset_app_cursor_hidden(void);
+extern void macdrv_set_virtual_desktop_cursor(CFStringRef name, const void *pixels,
+                                              int width, int height, int hot_x, int hot_y);
 extern RGNDATA *get_region_data(HRGN hrgn, HDC hdc_lptodp);
 extern void activate_on_following_focus(void);
 
@@ -218,6 +394,15 @@ extern void macdrv_window_close_requested(HWND hwnd);
 extern void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event);
 extern void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event);
 extern void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event);
+/* Re-read the virtual desktop layer registrations from the wineserver (at
+ * most once per second) so a lost notification cannot freeze the host. */
+extern void macdrv_maybe_resync_desktop_layers(void);
+extern void macdrv_note_virtual_desktop_focus(HWND hwnd);
+extern void macdrv_sample_virtual_desktop_focus(void);
+extern void macdrv_restore_virtual_desktop_focus(void);
+/* Restore the focus in the process which owns @focus; called from the
+ * WM_WINE_RESTORE_FOCUS driver message handler. */
+extern void macdrv_restore_virtual_desktop_focus_for(HWND focus, HWND root);
 extern void macdrv_app_activated(void);
 extern void macdrv_app_deactivated(void);
 extern void macdrv_app_quit_requested(const macdrv_event *event);

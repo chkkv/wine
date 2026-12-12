@@ -28,6 +28,8 @@
 #include "config.h"
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
+#include <pthread.h>
+#include <unistd.h>
 #define GetCurrentThread Mac_GetCurrentThread
 #define LoadResource Mac_LoadResource
 #include <CoreServices/CoreServices.h>
@@ -36,14 +38,1669 @@
 
 #include "macdrv.h"
 #include "wine/server.h"
+#include "vd_layer_host.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
+
+/* Window property set by explorer on the desktop window of a virtual desktop
+ * (see programs/explorer/desktop.c).  It is visible from every process. */
+static const WCHAR virtual_desktop_propW[] = {'_','_','w','i','n','e','_','v','i','r','t','u','a','l','_','d','e','s','k','t','o','p',0};
+static const WCHAR virtual_desktop_cursor_propW[] = {'_','_','w','i','n','e','_','v','d','_','c','u','r','s','o','r',0};
+static const WCHAR virtual_desktop_cursor_state_propW[] = {'_','_','w','i','n','e','_','v','d','_','c','u','r','s','o','r','_','s',0};
+/* Generation of the bitmap published in the custom cursor shared section.
+ * It is zero when the published cursor is a standard one. */
+static const WCHAR virtual_desktop_cursor_custom_propW[] = {'_','_','w','i','n','e','_','v','d','_','c','u','r','s','o','r','_','c','u','s','t','o','m',0};
+/* Process which published the current cursor state.  The desktop process
+ * uses it to detect a hidden state left behind by a process which died. */
+static const WCHAR virtual_desktop_cursor_owner_propW[] = {'_','_','w','i','n','e','_','v','d','_','c','u','r','s','o','r','_','o','w','n','e','r',0};
+
+/* Cross-process geometry of the virtual desktop window.  Only the desktop
+ * process owns the Cocoa window, but every process which calls the cursor
+ * driver functions needs to convert between guest coordinates and Mac screen
+ * coordinates.  The desktop process publishes the mapping as window
+ * properties of the desktop window (property values are scalars, so the
+ * values are split over several properties):
+ *
+ *   __wine_vd_x/__wine_vd_y  Wine screen coordinates of guest (0,0)
+ *   __wine_vd_scale          screen device pixels per guest pixel, in
+ *                            millionths (see VD_MAPPING_SCALE_ONE)
+ *   __wine_vd_w/__wine_vd_h  guest desktop size in device pixels
+ *
+ * and the clip rectangle forwarded from a non-desktop process:
+ *
+ *   __wine_vd_clip_l/t/r/b   guest clip rectangle
+ *   __wine_vd_clip_v         non-zero when the clip rectangle is valid
+ *   __wine_vd_clip_s         non-zero once a clip has been published
+ */
+enum
+{
+    VD_MAPPING_PROP_X,
+    VD_MAPPING_PROP_Y,
+    VD_MAPPING_PROP_SCALE,
+    VD_MAPPING_PROP_W,
+    VD_MAPPING_PROP_H,
+};
+
+static const WCHAR vd_mapping_propW[][18] =
+{
+    {'_','_','w','i','n','e','_','v','d','_','x',0},
+    {'_','_','w','i','n','e','_','v','d','_','y',0},
+    {'_','_','w','i','n','e','_','v','d','_','s','c','a','l','e',0},
+    {'_','_','w','i','n','e','_','v','d','_','w',0},
+    {'_','_','w','i','n','e','_','v','d','_','h',0},
+};
+
+enum
+{
+    VD_CLIP_PROP_LEFT,
+    VD_CLIP_PROP_TOP,
+    VD_CLIP_PROP_RIGHT,
+    VD_CLIP_PROP_BOTTOM,
+    VD_CLIP_PROP_VALID,
+    VD_CLIP_PROP_SET,
+};
+
+static const WCHAR vd_clip_propW[][18] =
+{
+    {'_','_','w','i','n','e','_','v','d','_','c','l','i','p','_','l',0},
+    {'_','_','w','i','n','e','_','v','d','_','c','l','i','p','_','t',0},
+    {'_','_','w','i','n','e','_','v','d','_','c','l','i','p','_','r',0},
+    {'_','_','w','i','n','e','_','v','d','_','c','l','i','p','_','b',0},
+    {'_','_','w','i','n','e','_','v','d','_','c','l','i','p','_','v',0},
+    {'_','_','w','i','n','e','_','v','d','_','c','l','i','p','_','s',0},
+};
+
+#define VD_MAPPING_SCALE_ONE 1000000.0
+
+
+static BOOL is_virtual_desktop_window(HWND desktop)
+{
+    return desktop && NtUserGetProp(desktop, virtual_desktop_propW) != 0;
+}
 
 
 static pthread_mutex_t win_data_mutex;
 static CFMutableDictionaryRef win_datas;
 
 static unsigned int activate_on_focus_time;
+
+/* Cross-process virtual desktop compositing: the desktop window hosts the
+ * CALayerHosts of the child layers registered in the wineserver.  The server
+ * posts WM_WINE_DESKTOP_LAYER_CHANGED when the registration list changes; see
+ * sync_desktop_layers(). */
+static HWND desktop_layer_hwnd;                 /* desktop window the layers are hosted in */
+static HWND virtual_desktop_hwnd;               /* desktop window of the virtual desktop, if any */
+static uint32_t *hosted_layer_contexts;         /* CAContext ids currently hosted */
+static unsigned int *hosted_layer_refreshes;    /* producer layer-tree generation per context */
+static unsigned int hosted_layer_count;
+
+/* The virtual desktop window has its Win32 origin at (0,0), independent of
+ * where the Cocoa window lives, and a fixed guest resolution.  Its Cocoa
+ * frame is therefore not derived from its Win32 rectangle: it is remembered
+ * here so that user moves and resizes (and the equal-aspect zoom) survive
+ * the many sync_window_position() calls the driver makes.  frame holds a
+ * content rectangle in Wine window coordinates, the same convention as
+ * macdrv_set_cocoa_window_frame(). */
+static CGRect virtual_desktop_frame;
+static BOOL virtual_desktop_frame_valid;
+static SIZE virtual_desktop_base_size;          /* guest resolution the frame was based on */
+static double virtual_desktop_scale = 1.0;      /* content device px / guest px */
+
+
+/* Re-apply the hosted layers after their container window changed visibility
+ * or stacking.  Only the virtual desktop window is of interest here. */
+static void desktop_layers_window_changed(HWND hwnd)
+{
+    if (desktop_layer_hwnd && hwnd == desktop_layer_hwnd)
+        macdrv_host_layer_update_all();
+}
+
+
+/***********************************************************************
+ *              is_virtual_desktop_child
+ *
+ * A window is rendered as a layer of the virtual desktop window (instead of
+ * getting a Cocoa window of its own) when it is a top-level window of a
+ * virtual desktop, i.e. it is a direct child of the desktop window.
+ */
+static BOOL is_virtual_desktop_child(HWND hwnd)
+{
+    HWND desktop;
+
+    if (!hwnd || !(desktop = NtUserGetDesktopWindow()) || hwnd == desktop)
+        return FALSE;
+    if (!is_virtual_desktop_window(desktop)) return FALSE;
+    return NtUserGetAncestor(hwnd, GA_PARENT) == desktop;
+}
+
+
+/***********************************************************************
+ *              macdrv_is_virtual_desktop / macdrv_is_virtual_desktop_child
+ *
+ * Internal helpers for the input code: a virtual desktop is detected by
+ * the property explorer sets on its desktop window, and a child is a
+ * top-level window of that desktop.
+ */
+BOOL macdrv_is_virtual_desktop(void)
+{
+    return is_virtual_desktop_window(NtUserGetDesktopWindow());
+}
+
+BOOL macdrv_is_virtual_desktop_child(HWND hwnd)
+{
+    return is_virtual_desktop_child(hwnd);
+}
+
+/* TRUE in the process which owns the Cocoa window of the virtual desktop. */
+BOOL macdrv_is_virtual_desktop_host(void)
+{
+    return virtual_desktop_hwnd != 0;
+}
+
+
+/***********************************************************************
+ *              virtual desktop coordinate mapping
+ *
+ * Guest coordinates are Win32 virtual-screen device pixels, with the guest
+ * desktop origin at (0,0).  virtual_desktop_frame is the content rectangle
+ * of the desktop window in Wine window coordinates: also device pixels,
+ * top-left based, but with the window's content origin at frame.origin.
+ * The content is uniformly scaled to fit the content view and centered, so
+ * with
+ *
+ *     s = min(frame.width / guest.width, frame.height / guest.height)
+ *
+ * a guest point maps to Wine screen coordinates as
+ *
+ *     screen = frame.origin + (frame.size - guest.size * s) / 2 + guest * s
+ *            = origin + guest * s
+ *
+ * and the inverse is guest = (screen - origin) / s.  Wine screen coordinates
+ * are top-left based device pixels, the space macdrv_clip_cursor(),
+ * macdrv_get_cursor_position() and macdrv_set_cursor_position() use.  s
+ * already contains the Retina contentsScale because both the frame and the
+ * guest rectangle are device pixels; no extra retina factor may be applied.
+ * The Cocoa bottom-left/top-left flip is likewise already handled by
+ * -flipRect: and -setFrameFromWine: at the driver boundary: it must not be
+ * repeated here or the y axis would be mirrored twice.
+ *
+ * The desktop process computes the mapping from its own state; other
+ * processes read the values published as window properties.  A window move
+ * or resize is visible to the other processes only after the desktop process
+ * processed the corresponding WINDOW_FRAME_CHANGED event, so a mapping may
+ * be one event stale during an interactive resize.
+ */
+static LONG round_vd_coord(double value)
+{
+    return value < 0.0 ? (LONG)(value - 0.5) : (LONG)(value + 0.5);
+}
+
+static void set_vd_prop(HWND hwnd, const WCHAR *name, LONG value)
+{
+    NtUserSetProp(hwnd, name, (HANDLE)(ULONG_PTR)(ULONG)value);
+}
+
+static LONG get_vd_prop(HWND hwnd, const WCHAR *name)
+{
+    return (LONG)(ULONG)(ULONG_PTR)NtUserGetProp(hwnd, name);
+}
+
+static BOOL compute_virtual_desktop_mapping(POINT *origin, double *scale, SIZE *guest)
+{
+    double s = virtual_desktop_scale;
+    double x, y;
+
+    if (!virtual_desktop_frame_valid) return FALSE;
+    if (virtual_desktop_base_size.cx < 1 || virtual_desktop_base_size.cy < 1) return FALSE;
+    if (virtual_desktop_frame.size.width < 1.0 || virtual_desktop_frame.size.height < 1.0)
+        return FALSE;
+    if (s < 0.001) return FALSE;
+
+    x = virtual_desktop_frame.origin.x +
+        (virtual_desktop_frame.size.width - virtual_desktop_base_size.cx * s) / 2.0;
+    y = virtual_desktop_frame.origin.y +
+        (virtual_desktop_frame.size.height - virtual_desktop_base_size.cy * s) / 2.0;
+
+    if (origin)
+    {
+        origin->x = round_vd_coord(x);
+        origin->y = round_vd_coord(y);
+    }
+    if (scale) *scale = s;
+    if (guest) *guest = virtual_desktop_base_size;
+    return TRUE;
+}
+
+static BOOL load_published_virtual_desktop_mapping(POINT *origin, double *scale, SIZE *guest)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    LONG scale_q, width, height;
+
+    if (!is_virtual_desktop_window(desktop)) return FALSE;
+
+    scale_q = get_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_SCALE]);
+    width = get_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_W]);
+    height = get_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_H]);
+    if (scale_q <= 0 || width < 1 || height < 1) return FALSE;
+
+    if (origin)
+    {
+        origin->x = get_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_X]);
+        origin->y = get_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_Y]);
+    }
+    if (scale) *scale = (double)scale_q / VD_MAPPING_SCALE_ONE;
+    if (guest)
+    {
+        guest->cx = width;
+        guest->cy = height;
+    }
+    return TRUE;
+}
+
+/* Mapping used by this process.  The desktop process has authoritative local
+ * state; a process which only hosts a layer of the virtual desktop reads the
+ * values published by the desktop process. */
+static BOOL get_virtual_desktop_mapping(POINT *origin, double *scale, SIZE *guest)
+{
+    if (compute_virtual_desktop_mapping(origin, scale, guest)) return TRUE;
+    return load_published_virtual_desktop_mapping(origin, scale, guest);
+}
+
+BOOL macdrv_get_virtual_desktop_guest_size(SIZE *guest)
+{
+    return get_virtual_desktop_mapping(NULL, NULL, guest);
+}
+
+/* Refresh the values read by the other processes.  Called whenever the
+ * window frame, the guest resolution or the content scale changes. */
+static void publish_virtual_desktop_mapping(void)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    POINT origin;
+    SIZE guest;
+    double scale;
+
+    if (!compute_virtual_desktop_mapping(&origin, &scale, &guest)) return;
+    if (!is_virtual_desktop_window(desktop)) return;
+
+    if (getenv("VD_LAYER_DEBUG"))
+        fprintf(stderr, "VDTRACE mapping origin=%ld,%ld scale=%.3f guest=%ldx%ld\n",
+                (long)origin.x, (long)origin.y, scale, (long)guest.cx, (long)guest.cy);
+
+    set_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_X], origin.x);
+    set_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_Y], origin.y);
+    set_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_SCALE],
+                (LONG)(scale * VD_MAPPING_SCALE_ONE + 0.5));
+    set_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_W], guest.cx);
+    set_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_H], guest.cy);
+
+    /* A clip rectangle is stored in guest coordinates, so an active clip has
+     * to be mapped again after the window moved or was resized.  Defer it to
+     * the message loop: this runs while the window data is locked, and
+     * applying a clip calls back into Cocoa.  This is a no-op when no clip
+     * was ever published. */
+    if (macdrv_is_virtual_desktop_host() &&
+        get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_SET]))
+        NtUserPostMessage(desktop, WM_MACDRV_CLIP_CHANGED, 0, 0);
+}
+
+BOOL macdrv_virtual_desktop_guest_to_screen(CGPoint guest, CGPoint *screen)
+{
+    POINT origin;
+    double scale;
+
+    if (!get_virtual_desktop_mapping(&origin, &scale, NULL)) return FALSE;
+    if (screen)
+    {
+        screen->x = origin.x + guest.x * scale;
+        screen->y = origin.y + guest.y * scale;
+    }
+    return TRUE;
+}
+
+BOOL macdrv_virtual_desktop_screen_to_guest(CGPoint screen, CGPoint *guest)
+{
+    POINT origin;
+    double scale;
+
+    if (!get_virtual_desktop_mapping(&origin, &scale, NULL)) return FALSE;
+    if (guest)
+    {
+        guest->x = (screen.x - origin.x) / scale;
+        guest->y = (screen.y - origin.y) / scale;
+    }
+    return TRUE;
+}
+
+BOOL macdrv_virtual_desktop_guest_rect_to_screen(const RECT *guest, CGRect *screen)
+{
+    POINT origin;
+    double scale;
+
+    if (!get_virtual_desktop_mapping(&origin, &scale, NULL)) return FALSE;
+    if (screen)
+    {
+        screen->origin.x = origin.x + guest->left * scale;
+        screen->origin.y = origin.y + guest->top * scale;
+        screen->size.width = (guest->right - guest->left) * scale;
+        screen->size.height = (guest->bottom - guest->top) * scale;
+    }
+    return TRUE;
+}
+
+/* Same conversion, but only using the desktop process' local mapping.  Safe to
+ * call from the Cocoa main thread, which must not read window properties (that
+ * would be a Wine call from a thread which cannot make one). */
+BOOL macdrv_virtual_desktop_host_rect_to_screen(const RECT *guest, CGRect *screen)
+{
+    POINT origin;
+    double scale;
+
+    if (!compute_virtual_desktop_mapping(&origin, &scale, NULL)) return FALSE;
+    if (screen)
+    {
+        screen->origin.x = origin.x + guest->left * scale;
+        screen->origin.y = origin.y + guest->top * scale;
+        screen->size.width = (guest->right - guest->left) * scale;
+        screen->size.height = (guest->bottom - guest->top) * scale;
+    }
+    return TRUE;
+}
+
+BOOL macdrv_virtual_desktop_get_guest_rect(RECT *rect)
+{
+    SIZE guest;
+
+    if (!get_virtual_desktop_mapping(NULL, NULL, &guest)) return FALSE;
+    if (rect) SetRect(rect, 0, 0, guest.cx, guest.cy);
+    return TRUE;
+}
+
+BOOL macdrv_virtual_desktop_get_content_rect(CGRect *rect)
+{
+    POINT origin;
+    SIZE guest;
+    double scale;
+
+    if (!get_virtual_desktop_mapping(&origin, &scale, &guest)) return FALSE;
+    if (rect)
+    {
+        rect->origin.x = origin.x;
+        rect->origin.y = origin.y;
+        rect->size.width = guest.cx * scale;
+        rect->size.height = guest.cy * scale;
+    }
+    return TRUE;
+}
+
+/* Clip rectangles are forwarded from the process which called ClipCursor to
+ * the desktop process, which owns the Cocoa window.  A NULL clip resets the
+ * clipping.  The rectangle is stored in guest coordinates so the desktop
+ * process maps it with fresh geometry. */
+void macdrv_store_virtual_desktop_clip(const RECT *clip)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+
+    if (!is_virtual_desktop_window(desktop)) return;
+
+    if (clip)
+    {
+        set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_LEFT], clip->left);
+        set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_TOP], clip->top);
+        set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_RIGHT], clip->right);
+        set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_BOTTOM], clip->bottom);
+        set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_VALID], 1);
+    }
+    else
+        set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_VALID], 0);
+
+    set_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_SET], 1);
+}
+
+BOOL macdrv_load_virtual_desktop_clip(RECT *clip, BOOL *valid)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+
+    if (!is_virtual_desktop_window(desktop)) return FALSE;
+    if (!get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_SET])) return FALSE;
+
+    if (clip)
+    {
+        clip->left = get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_LEFT]);
+        clip->top = get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_TOP]);
+        clip->right = get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_RIGHT]);
+        clip->bottom = get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_BOTTOM]);
+    }
+    if (valid) *valid = get_vd_prop(desktop, vd_clip_propW[VD_CLIP_PROP_VALID]) != 0;
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *              virtual desktop cursor propagation
+ *
+ * The cursor is owned by the Cocoa application, which is the desktop
+ * process for a virtual desktop, while the window which wants a cursor
+ * may live in another process.  The process which changes the cursor
+ * publishes its *desired* state as a property of the desktop window and
+ * the desktop process -- the only process which owns a Cocoa window --
+ * applies it to its application, where it is actually visible.
+ *
+ * A single packed property keeps the cursor id, the desired visibility and
+ * the capture state consistent, so that the desktop process can never read
+ * a mix of two processes' values.  The legacy __wine_vd_cursor property is
+ * kept in sync for debugging.
+ */
+#define VD_CURSOR_STATE_ID_MASK       0xff
+#define VD_CURSOR_STATE_VISIBLE       0x100
+#define VD_CURSOR_STATE_CAPTURE_SHIFT 9
+#define VD_CURSOR_STATE_CAPTURE_MASK  0x600
+#define VD_CURSOR_STATE_VALID         0x800
+
+static ULONG_PTR pack_virtual_desktop_cursor(unsigned int id, BOOL visible, unsigned int capture)
+{
+    ULONG_PTR state = VD_CURSOR_STATE_VALID | (id & VD_CURSOR_STATE_ID_MASK);
+
+    if (visible) state |= VD_CURSOR_STATE_VISIBLE;
+    state |= ((ULONG_PTR)capture << VD_CURSOR_STATE_CAPTURE_SHIFT) & VD_CURSOR_STATE_CAPTURE_MASK;
+    return state;
+}
+
+void macdrv_publish_virtual_desktop_cursor(unsigned int id, BOOL visible,
+                                           unsigned int capture, unsigned int custom_generation)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    ULONG_PTR state;
+
+    if (!is_virtual_desktop_window(desktop)) return;
+
+    macdrv_lock_virtual_desktop_cursor_state();
+
+    /* An internal size/move capture is released by the server without the
+     * driver's SetCapture(0) being called, so the next publisher reports
+     * NONE.  Turn that into an explicit RELEASED state: otherwise the
+     * desktop process keeps the capture anchor from the drag and pins the
+     * resize cursor (or hidden state) forever. */
+    {
+        ULONG_PTR prev = (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_state_propW);
+        unsigned int prev_capture = (prev & VD_CURSOR_STATE_CAPTURE_MASK) >> VD_CURSOR_STATE_CAPTURE_SHIFT;
+
+        if (capture == VD_CURSOR_CAPTURE_NONE && prev_capture == VD_CURSOR_CAPTURE_HELD)
+            capture = VD_CURSOR_CAPTURE_RELEASED;
+    }
+
+    state = pack_virtual_desktop_cursor(id, visible, capture);
+    if ((ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_state_propW) == state &&
+        (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_custom_propW) == custom_generation)
+    {
+        macdrv_unlock_virtual_desktop_cursor_state();
+        return;
+    }
+
+    NtUserSetProp(desktop, virtual_desktop_cursor_state_propW, (HANDLE)state);
+    NtUserSetProp(desktop, virtual_desktop_cursor_propW, (HANDLE)(ULONG_PTR)id);
+    NtUserSetProp(desktop, virtual_desktop_cursor_custom_propW, (HANDLE)(ULONG_PTR)custom_generation);
+    NtUserSetProp(desktop, virtual_desktop_cursor_owner_propW, (HANDLE)(ULONG_PTR)GetCurrentProcessId());
+    macdrv_unlock_virtual_desktop_cursor_state();
+
+    TRACE("publishing virtual desktop cursor id %u visible %u capture %u custom %u owner %u\n",
+          id, visible, capture, custom_generation, GetCurrentProcessId());
+    NtUserPostMessage(desktop, WM_MACDRV_CURSOR_CHANGED, 0, 0);
+}
+
+BOOL macdrv_load_virtual_desktop_cursor(unsigned int *id, BOOL *visible,
+                                        unsigned int *capture, unsigned int *custom_generation,
+                                        unsigned int *owner_pid)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    ULONG_PTR state;
+
+    if (!is_virtual_desktop_window(desktop)) return FALSE;
+
+    macdrv_lock_virtual_desktop_cursor_state();
+    state = (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_state_propW);
+    if (!(state & VD_CURSOR_STATE_VALID))
+    {
+        macdrv_unlock_virtual_desktop_cursor_state();
+        return FALSE;
+    }
+
+    if (id) *id = state & VD_CURSOR_STATE_ID_MASK;
+    if (visible) *visible = !!(state & VD_CURSOR_STATE_VISIBLE);
+    if (capture) *capture = (state & VD_CURSOR_STATE_CAPTURE_MASK) >> VD_CURSOR_STATE_CAPTURE_SHIFT;
+    if (custom_generation)
+        *custom_generation = (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_custom_propW);
+    if (owner_pid)
+        *owner_pid = (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_owner_propW);
+    macdrv_unlock_virtual_desktop_cursor_state();
+    return TRUE;
+}
+
+unsigned int macdrv_get_virtual_desktop_cursor_id(void)
+{
+    unsigned int id = 0;
+
+    macdrv_load_virtual_desktop_cursor(&id, NULL, NULL, NULL, NULL);
+    return id;
+}
+
+
+/***********************************************************************
+ *              get_desktop_layer_z_order
+ *
+ * Compute a comparable stacking order for a child of the desktop window:
+ * the number of sibling windows below it.  Larger values are closer to the
+ * viewer.
+ */
+static unsigned int get_desktop_layer_z_order(HWND hwnd)
+{
+    HWND win;
+    unsigned int z = 0;
+
+    for (win = NtUserGetWindowRelative(hwnd, GW_HWNDNEXT); win;
+         win = NtUserGetWindowRelative(win, GW_HWNDNEXT))
+        z++;
+    return z;
+}
+
+
+/* Drawable surfaces exported from D3DMetal/DXMT are published by a small
+ * Wine worker thread.  nextDrawable runs on a Metal presenter thread where
+ * calling into the wineserver is not safe, and the Cocoa main run loop may be
+ * busy while the application renders. */
+static struct list drawable_publish_list = LIST_INIT(drawable_publish_list);
+static pthread_mutex_t drawable_publish_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int drawable_publish_thread_started;
+/* TRUE once the worker below runs in this process.  A 32-bit (wow64) process
+ * cannot start it (the entry point would be truncated), so there the window
+ * owner thread publishes from macdrv_client_surface_present() instead.  Only
+ * one of the two paths may publish a frame; the atomic pending flag in
+ * macdrv_client_surface_publish_drawable() guarantees that. */
+static int drawable_publish_worker;
+
+static void CALLBACK drawable_publish_thread_proc(void *arg)
+{
+    for (;;)
+    {
+        struct macdrv_client_surface *iter, *surface = NULL;
+
+        usleep(4000);
+
+        pthread_mutex_lock(&drawable_publish_mutex);
+        LIST_FOR_EACH_ENTRY(iter, &drawable_publish_list, struct macdrv_client_surface, poll_entry)
+        {
+            if (__atomic_load_n(&iter->drawable_surface_pending, __ATOMIC_ACQUIRE))
+            {
+                surface = iter;
+                client_surface_add_ref(&surface->client);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&drawable_publish_mutex);
+
+        if (surface)
+        {
+            /* The pending flag is only raised after WineMetalLayer copied a
+             * complete presented drawable into the shared IOSurface, so this
+             * publish (which assigns the frame its sequence) can never expose
+             * a partially copied image. */
+            macdrv_client_surface_publish_drawable(surface);
+            client_surface_release(&surface->client);
+        }
+    }
+}
+
+static void drawable_publish_track(struct macdrv_client_surface *surface)
+{
+    int start_thread;
+
+    pthread_mutex_lock(&drawable_publish_mutex);
+    list_add_tail(&drawable_publish_list, &surface->poll_entry);
+    start_thread = !drawable_publish_thread_started;
+    if (start_thread) drawable_publish_thread_started = 1;
+    pthread_mutex_unlock(&drawable_publish_mutex);
+
+    /* The worker makes wineserver calls, so it has to be a Wine thread, but
+     * its entry point is code from this unix library.  A 32-bit (wow64)
+     * process would truncate that 64-bit pointer when the thread starts and
+     * fault on the truncated address, so leave the publishing to
+     * macdrv_client_surface_present() there, which runs on the window thread
+     * when the swap chain presents. */
+    if (start_thread && !NtCurrentTeb()->WowTebOffset)
+    {
+        HANDLE thread = NULL;
+
+        if (NtCreateThreadEx(&thread, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(),
+                             drawable_publish_thread_proc, NULL, 0, 0, 0, 0, NULL) < 0)
+        {
+            pthread_mutex_lock(&drawable_publish_mutex);
+            drawable_publish_thread_started = 0;
+            pthread_mutex_unlock(&drawable_publish_mutex);
+        }
+        else
+        {
+            NtClose(thread);
+            drawable_publish_worker = 1;
+        }
+    }
+}
+
+static void drawable_publish_untrack(struct macdrv_client_surface *surface)
+{
+    pthread_mutex_lock(&drawable_publish_mutex);
+    list_remove(&surface->poll_entry);
+    pthread_mutex_unlock(&drawable_publish_mutex);
+}
+
+/***********************************************************************
+ *              set_desktop_layer
+ *
+ * Register, update or (with DESKTOP_LAYER_FLAG_REMOVE and a zero context id)
+ * remove this window in the wineserver's virtual desktop layer list.
+ */
+static void set_desktop_layer(HWND hwnd, uint32_t context_id, const RECT *rect,
+                              unsigned int z_order, unsigned int flags, unsigned int refresh)
+{
+    if (getenv("VD_LAYER_DEBUG"))
+        fprintf(stderr, "VDTRACE layer hwnd=%p ctx=%u rect=%ld,%ld %ldx%ld\n",
+                (void *)hwnd, context_id, rect ? (long)rect->left : 0, rect ? (long)rect->top : 0,
+                rect ? (long)(rect->right - rect->left) : 0, rect ? (long)(rect->bottom - rect->top) : 0);
+
+    HWND desktop = NtUserGetDesktopWindow();
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (!desktop || !hwnd) return;
+
+    SERVER_START_REQ(set_desktop_layer)
+    {
+        req->desktop = wine_server_user_handle(desktop);
+        req->child = wine_server_user_handle(hwnd);
+        req->context_id = context_id;
+        req->rect.left = rect ? rect->left : 0;
+        req->rect.top = rect ? rect->top : 0;
+        req->rect.right = rect ? rect->right : 0;
+        req->rect.bottom = rect ? rect->bottom : 0;
+        req->z_order = z_order;
+        req->flags = flags;
+        req->refresh = refresh;
+        status = wine_server_call(req);
+    }
+    SERVER_END_REQ;
+
+    if (status) WARN("set_desktop_layer desktop %p child %p cid %u flags %#x refresh %u failed status %#x\n",
+                     desktop, hwnd, context_id, flags, refresh, (unsigned int)status);
+}
+
+
+/***********************************************************************
+ *              set_desktop_layer_surface
+ *
+ * Publish the IOSurface which currently backs the pixels of a registered
+ * virtual desktop layer.  The desktop host looks it up with
+ * IOSurfaceLookup() and composites it with Metal.
+ *
+ * The wineserver owns the host-visible frame sequence: it returns the new
+ * sequence in the reply, so both the producer trace and the host see exactly
+ * the same, strictly increasing number for every accepted frame.  The value
+ * in @surface->seq is the producer's own frame id and only matches damage
+ * requests.
+ */
+static unsigned int set_desktop_layer_surface(HWND hwnd, const struct vd_layer_surface_info *surface)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    unsigned int seq = 0;
+    NTSTATUS status;
+
+    if (!desktop || !hwnd || !surface) return 0;
+
+    SERVER_START_REQ(set_desktop_layer_surface)
+    {
+        req->desktop = wine_server_user_handle(desktop);
+        req->child = wine_server_user_handle(hwnd);
+        req->surface_id = surface->surface_id;
+        req->surface_width = surface->width;
+        req->surface_height = surface->height;
+        req->surface_stride = surface->stride;
+        req->surface_format = surface->format;
+        req->surface_x = surface->dest_x;
+        req->surface_y = surface->dest_y;
+        req->surface_dest_width = surface->dest_width;
+        req->surface_dest_height = surface->dest_height;
+        req->surface_opaque = surface->opaque;
+        req->surface_seq = surface->seq;
+        status = wine_server_call(req);
+        if (!status) seq = reply->surface_seq;
+    }
+    SERVER_END_REQ;
+
+    if (status) WARN("set_desktop_layer_surface desktop %p child %p id %u failed status %#x\n",
+                     desktop, hwnd, surface->surface_id, (unsigned int)status);
+    return seq;
+}
+
+
+/***********************************************************************
+ *              set_desktop_layer_base_surface
+ *
+ * Publish the full-window base surface which stays below a client drawable.
+ * It is a separate server slot: the client drawable keeps owning the layer
+ * content while the window owner can still republish the frame (title bar,
+ * border) after a geometry change.  A zero surface id clears the base.
+ */
+static unsigned int set_desktop_layer_base_surface(HWND hwnd,
+                                                   const struct vd_layer_surface_info *surface)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    unsigned int seq = 0;
+    NTSTATUS status;
+
+    if (!desktop || !hwnd || !surface) return 0;
+
+    SERVER_START_REQ(set_desktop_layer_base_surface)
+    {
+        req->desktop = wine_server_user_handle(desktop);
+        req->child = wine_server_user_handle(hwnd);
+        req->surface_id = surface->surface_id;
+        req->surface_width = surface->width;
+        req->surface_height = surface->height;
+        req->surface_stride = surface->stride;
+        req->surface_format = surface->format;
+        req->surface_dest_width = surface->dest_width;
+        req->surface_dest_height = surface->dest_height;
+        req->surface_opaque = surface->opaque;
+        req->surface_seq = surface->seq;
+        status = wine_server_call(req);
+        if (!status) seq = reply->surface_seq;
+    }
+    SERVER_END_REQ;
+
+    if (status) WARN("set_desktop_layer_base_surface desktop %p child %p id %u failed status %#x\n",
+                     desktop, hwnd, surface->surface_id, (unsigned int)status);
+    return seq;
+}
+
+
+/* Republish the cached full-window base if a window surface flush produced a
+ * newer frame than the one the host currently has.  Used while a D3D/DXMT
+ * client drawable owns the layer content (the GDI window surface flush must
+ * not replace the drawable, but it is the only source of the frame pixels). */
+static void publish_desktop_layer_base(struct macdrv_win_data *data)
+{
+    struct vd_layer_surface_info surface;
+    unsigned int seq;
+
+    if (!data->desktop_layer_registered) return;
+    if (!data->desktop_layer_base_surface_id) return;
+    if (!data->desktop_layer_base_client_seq) return;
+    if (data->desktop_layer_base_published_seq == data->desktop_layer_base_client_seq) return;
+
+    memset(&surface, 0, sizeof(surface));
+    surface.surface_id = data->desktop_layer_base_surface_id;
+    surface.width = data->desktop_layer_base_width;
+    surface.height = data->desktop_layer_base_height;
+    surface.stride = data->desktop_layer_base_stride;
+    surface.format = data->desktop_layer_base_format;
+    surface.dest_width = data->desktop_layer_base_dest_width;
+    surface.dest_height = data->desktop_layer_base_dest_height;
+    surface.opaque = data->desktop_layer_base_opaque;
+    surface.seq = data->desktop_layer_base_client_seq;
+
+    seq = set_desktop_layer_base_surface(data->hwnd, &surface);
+    if (!seq) return;
+
+    data->desktop_layer_base_published_seq = data->desktop_layer_base_client_seq;
+    if (getenv("VD_TRACE_SURFACE"))
+    {
+        static unsigned int base_publish_count;
+
+        ++base_publish_count;
+        if (base_publish_count < 40 || (base_publish_count % 120) == 0)
+            fprintf(stderr, "VDTRACE base publish #%u hwnd=%p surface=%u seq=%u "
+                    "tex=%ux%u content=%ux%u\n",
+                    base_publish_count, (void *)data->hwnd, surface.surface_id, seq,
+                    surface.width, surface.height,
+                    surface.dest_width, surface.dest_height);
+    }
+}
+
+
+/***********************************************************************
+ *              set_desktop_layer_damage
+ *
+ * Publish the damaged region of the IOSurface which was just registered for
+ * a layer.  The surface request is at the 64-byte protocol limit, so the
+ * damage travels in its own request; the server ignores it unless it belongs
+ * to the current surface sequence of the layer.
+ */
+static void set_desktop_layer_damage(HWND hwnd, const struct vd_layer_surface_info *surface)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    NTSTATUS status;
+
+    if (!desktop || !hwnd || !surface) return;
+
+    SERVER_START_REQ(set_desktop_layer_damage)
+    {
+        req->desktop = wine_server_user_handle(desktop);
+        req->child = wine_server_user_handle(hwnd);
+        req->surface_id = surface->surface_id;
+        req->surface_slot = surface->slot;
+        req->surface_seq = surface->damage_seq;
+        req->damage_x = surface->dirty_x;
+        req->damage_y = surface->dirty_y;
+        req->damage_width = surface->dirty_width;
+        req->damage_height = surface->dirty_height;
+        status = wine_server_call(req);
+    }
+    SERVER_END_REQ;
+
+    if (status) WARN("set_desktop_layer_damage desktop %p child %p id %u seq %u failed status %#x\n",
+                     desktop, hwnd, surface->surface_id, surface->damage_seq, (unsigned int)status);
+}
+
+/* Copy the latest drawable information of a client surface into the window
+ * data which is sent to the desktop host. */
+static void update_data_drawable_surface(struct macdrv_win_data *data,
+                                         struct macdrv_client_surface *surface)
+{
+    data->desktop_layer_surface_id = surface->drawable_surface_id;
+    data->desktop_layer_surface_width = surface->drawable_surface_width;
+    data->desktop_layer_surface_height = surface->drawable_surface_height;
+    data->desktop_layer_surface_stride = surface->drawable_surface_stride;
+    data->desktop_layer_surface_format = surface->drawable_surface_format;
+    data->desktop_layer_surface_x = 0;
+    data->desktop_layer_surface_y = 0;
+    data->desktop_layer_surface_dest_width = 0;
+    data->desktop_layer_surface_dest_height = 0;
+    data->desktop_layer_surface_opaque = 1;
+}
+
+/* Called from the D3DMetal/DXMT render thread right after a new drawable has
+ * been obtained.  Only records the surface; the drawable publish worker
+ * thread turns it into a wineserver request. */
+void macdrv_client_surface_set_drawable_surface(void *client_surface, uint32_t surface_id,
+                                                unsigned int width, unsigned int height,
+                                                unsigned int stride, unsigned int format,
+                                                unsigned int copy_serial, uint64_t copy_hash,
+                                                uint32_t copy_pixel_tl, uint32_t copy_pixel_center)
+{
+    struct macdrv_client_surface *surface = client_surface;
+
+    if (!surface || !surface_id) return;
+    surface->drawable_surface_id = surface_id;
+    surface->drawable_surface_width = width;
+    surface->drawable_surface_height = height;
+    surface->drawable_surface_stride = stride;
+    surface->drawable_surface_format = format;
+    surface->drawable_copy_serial = copy_serial;
+    surface->drawable_copy_hash = copy_hash;
+    surface->drawable_copy_pixel_tl = copy_pixel_tl;
+    surface->drawable_copy_pixel_center = copy_pixel_center;
+    __atomic_store_n(&surface->drawable_surface_pending, 1, __ATOMIC_RELEASE);
+}
+
+/* Fill the layer surface description for a drawable of a client surface.
+ * Every field has to be set here: the descriptor is sent to the wineserver and
+ * a partially initialised one makes the host draw the client at a garbage
+ * position.  The frame id is local to the producer and is only used by the
+ * damage request; the host-visible sequence is assigned by the server when the
+ * request is accepted (see set_desktop_layer_surface()). */
+static void fill_drawable_surface_info(struct macdrv_win_data *data,
+                                        struct macdrv_client_surface *surface,
+                                        struct vd_layer_surface_info *info)
+{
+    memset(info, 0, sizeof(*info));
+    info->surface_id = surface->drawable_surface_id;
+    info->width = surface->drawable_surface_width;
+    info->height = surface->drawable_surface_height;
+    info->stride = surface->drawable_surface_stride;
+    info->format = surface->drawable_surface_format;
+    info->dest_x = data->rects.client.left - data->rects.visible.left;
+    info->dest_y = data->rects.client.top - data->rects.visible.top;
+    info->dest_width = data->rects.client.right - data->rects.client.left;
+    info->dest_height = data->rects.client.bottom - data->rects.client.top;
+    if (info->dest_width < 1 || info->dest_height < 1)
+    {
+        /* The window geometry may not have reached this process yet (the
+         * swap chain is created very early).  Use the drawable size and let
+         * the host place it at the top-left of the layer. */
+        info->dest_width = surface->drawable_surface_width;
+        info->dest_height = surface->drawable_surface_height;
+    }
+    if (getenv("VD_TRACE_SURFACE") &&
+        (info->dest_width != surface->drawable_surface_width ||
+         info->dest_height != surface->drawable_surface_height))
+    {
+        /* Diagnostic only: a client drawable whose size does not match the
+         * destination rectangle.  The host draws the drawable 1:1 from its
+         * top-left corner, so a larger drawable is cropped instead of scaled.
+         * This prints the producer-side half of that condition. */
+        static unsigned int mismatch_count;
+
+        mismatch_count++;
+        if (mismatch_count < 40 || (mismatch_count % 60) == 0)
+            fprintf(stderr, "VDTRACE drawable mismatch #%u hwnd=%p drawable=%ux%u dest=%d,%d %ux%u\n",
+                    mismatch_count, (void *)data->hwnd,
+                    surface->drawable_surface_width, surface->drawable_surface_height,
+                    info->dest_x, info->dest_y, info->dest_width, info->dest_height);
+    }
+    info->opaque = 1;
+    info->seq = ++data->desktop_layer_surface_client_seq;
+}
+
+/* Publish the frame which WineMetalLayer's presented handler copied into the
+ * client drawable's shared IOSurface.  The copy runs from the drawable's
+ * addPresentedHandler block (i.e. after the application rendered and presented
+ * the frame) and completes (waitUntilCompleted) before
+ * macdrv_client_surface_set_drawable_surface() raises the pending flag, so a
+ * sequence is only ever assigned to a complete image of that same frame.
+ *
+ * Runs on the drawable publish worker thread, or on the window owner thread
+ * for a 32-bit (wow64) process where the worker cannot be started.  The
+ * pending flag is claimed atomically, so a frame is published exactly once. */
+void macdrv_client_surface_publish_drawable(void *client_surface)
+{
+    struct macdrv_client_surface *surface = client_surface;
+    struct macdrv_win_data *data;
+    struct vd_layer_surface_info info;
+    unsigned int seq = 0;
+    int registered = 0;
+    unsigned int copy_serial = 0;
+    unsigned long long copy_hash = 0;
+    uint32_t copy_pixel_tl = 0, copy_pixel_center = 0;
+    uint32_t context_id = 0;
+    HWND toplevel;
+
+    if (!surface) return;
+    if (!__atomic_exchange_n(&surface->drawable_surface_pending, 0, __ATOMIC_ACQUIRE)) return;
+    if (!surface->drawable_surface_id) return;
+
+    toplevel = surface->toplevel;
+    if (!toplevel || !(data = get_win_data(toplevel))) return;
+
+    update_data_drawable_surface(data, surface);
+    data->desktop_layer_surface_client = TRUE;
+    /* The client drawable now covers the layer content, so the host needs the
+     * window surface as the base behind it.  The cached frame comes from the
+     * window surface flush which painted the current title bar/border. */
+    publish_desktop_layer_base(data);
+
+    fill_drawable_surface_info(data, surface, &info);
+    data->desktop_layer_surface_opaque = 1;
+    data->desktop_layer_surface_x = info.dest_x;
+    data->desktop_layer_surface_y = info.dest_y;
+    data->desktop_layer_surface_dest_width = info.dest_width;
+    data->desktop_layer_surface_dest_height = info.dest_height;
+    data->desktop_layer_surface_client_seq = info.seq;
+    registered = data->desktop_layer_registered;
+    if (registered)
+        seq = set_desktop_layer_surface(toplevel, &info);
+    if (seq) data->desktop_layer_surface_seq = seq;
+
+    {
+        /* Snapshot the diagnostic pairing fields while the window data is
+         * still held: the render thread may already be storing the next
+         * copy. */
+        copy_serial = surface->drawable_copy_serial;
+        copy_hash = surface->drawable_copy_hash;
+        copy_pixel_tl = surface->drawable_copy_pixel_tl;
+        copy_pixel_center = surface->drawable_copy_pixel_center;
+        context_id = data->desktop_layer_context;
+    }
+
+    release_win_data(data);
+
+    if (seq && getenv("VD_TRACE_SURFACE"))
+    {
+        static unsigned int publish_count;
+
+        ++publish_count;
+        fprintf(stderr, "VDTRACE surface publish #%u ctx=%u hwnd=%p surface=%u client_seq=%u seq=%u "
+                "copy=%u hash=%016llx px_tl=%08x px_c=%08x dest=%d,%d %ux%u\n",
+                publish_count, context_id, (void *)toplevel, info.surface_id, info.seq, seq,
+                copy_serial, (unsigned long long)copy_hash, copy_pixel_tl, copy_pixel_center,
+                info.dest_x, info.dest_y, info.dest_width, info.dest_height);
+        if ((publish_count % 120) == 0)
+            fprintf(stderr, "VDTRACE surface publish-summary #%u seq=%u\n", publish_count, seq);
+    }
+    else if (!seq && getenv("VD_TRACE_SURFACE"))
+    {
+        static unsigned int skip_count;
+
+        if ((++skip_count % 120) == 1)
+            fprintf(stderr, "VDTRACE surface skip #%u surface=%u registered=%d\n",
+                    skip_count, info.surface_id, registered);
+    }
+}
+
+
+/***********************************************************************
+ *              desktop_layer_is_hostable
+ *
+ * Only real, visible top-level windows are composited through a layer.
+ * Zero-sized, 1x1 and hidden helper windows (IME, systray, tool windows
+ * created by the shell) would otherwise get a CAContext and a CALayerHost
+ * each, which wastes resources and shows stray content in the desktop.
+ */
+static BOOL desktop_layer_is_hostable(HWND hwnd, const RECT *visible, BOOL showing)
+{
+    LONG style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+
+    if (!showing && (!(style & WS_VISIBLE) || (style & WS_MINIMIZE))) return FALSE;
+    if (visible->right - visible->left <= 1) return FALSE;
+    if (visible->bottom - visible->top <= 1) return FALSE;
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *              update_client_surface_registration
+ *
+ * Keep the per-surface attachment snapshot (used by the main-thread
+ * detachment/notification paths, which must not take the window data mutex)
+ * in sync with the server registration.
+ */
+static void update_client_surface_registration(struct macdrv_win_data *data, BOOL registered)
+{
+    struct macdrv_client_surface *surface;
+
+    LIST_FOR_EACH_ENTRY(surface, &data->client_surfaces, struct macdrv_client_surface, entry)
+    {
+        surface->desktop_layer_registered = registered;
+        if (registered)
+        {
+            surface->desktop_layer_rect = data->rects.visible;
+            surface->desktop_layer_z = get_desktop_layer_z_order(data->hwnd);
+        }
+    }
+}
+
+
+/***********************************************************************
+ *              sync_desktop_layer
+ *
+ * Push the current geometry and visibility of a virtual desktop child to the
+ * wineserver, where the host process picks it up.
+ */
+static void sync_desktop_layer(struct macdrv_win_data *data)
+{
+    unsigned int flags = 0;
+    RECT rect;
+
+    if (!data->desktop_layer_context) return;
+
+    rect = data->rects.visible;
+    if (!desktop_layer_is_hostable(data->hwnd, &rect, FALSE))
+    {
+        /* Keep the context for a window which is merely hidden, but make
+         * sure it is not registered as a layer while it cannot be seen. */
+        if (data->desktop_layer_registered)
+        {
+            TRACE("unregistering layer context %u of hidden window %p\n",
+                  data->desktop_layer_context, data->hwnd);
+            set_desktop_layer(data->hwnd, 0, NULL, 0, DESKTOP_LAYER_FLAG_REMOVE, 0);
+            data->desktop_layer_registered = FALSE;
+            update_client_surface_registration(data, FALSE);
+        }
+        return;
+    }
+
+    flags |= DESKTOP_LAYER_FLAG_VISIBLE;
+
+    TRACE("layer context %u child %p desktop %p rect %s z %u flags %#x refresh %u\n",
+          data->desktop_layer_context, data->hwnd, NtUserGetDesktopWindow(), wine_dbgstr_rect(&rect),
+          get_desktop_layer_z_order(data->hwnd), flags, data->desktop_layer_refresh);
+
+    if (getenv("VD_TRACE_SURFACE"))
+        fprintf(stderr, "VDTRACE layer sync hwnd=%p visible=%d,%d %ux%u client=%d,%d %ux%u "
+                "surface=%u published_dest=%d,%d %ux%u\n",
+                (void *)data->hwnd,
+                rect.left, rect.top, (unsigned int)(rect.right - rect.left),
+                (unsigned int)(rect.bottom - rect.top),
+                data->rects.client.left, data->rects.client.top,
+                (unsigned int)(data->rects.client.right - data->rects.client.left),
+                (unsigned int)(data->rects.client.bottom - data->rects.client.top),
+                data->desktop_layer_surface_id,
+                data->desktop_layer_surface_x, data->desktop_layer_surface_y,
+                data->desktop_layer_surface_dest_width, data->desktop_layer_surface_dest_height);
+
+    set_desktop_layer(data->hwnd, data->desktop_layer_context, &rect,
+                      get_desktop_layer_z_order(data->hwnd), flags, data->desktop_layer_refresh);
+    data->desktop_layer_registered = TRUE;
+    update_client_surface_registration(data, TRUE);
+    if (data->desktop_layer_surface_id)
+    {
+        struct vd_layer_surface_info surface;
+
+        memset(&surface, 0, sizeof(surface));
+        surface.surface_id = data->desktop_layer_surface_id;
+        surface.width = data->desktop_layer_surface_width;
+        surface.height = data->desktop_layer_surface_height;
+        surface.stride = data->desktop_layer_surface_stride;
+        surface.format = data->desktop_layer_surface_format;
+        surface.dest_x = data->desktop_layer_surface_x;
+        surface.dest_y = data->desktop_layer_surface_y;
+        surface.dest_width = data->desktop_layer_surface_dest_width;
+        surface.dest_height = data->desktop_layer_surface_dest_height;
+        surface.opaque = data->desktop_layer_surface_opaque;
+        surface.seq = data->desktop_layer_surface_client_seq;
+        /* A fresh registration has no valid damage: the host must treat the
+         * whole surface as changed.  The server assigns this publish a new
+         * host sequence, so the host commits the frame even when the pixels
+         * are the same as before the layer was re-registered. */
+        data->desktop_layer_surface_seq = set_desktop_layer_surface(data->hwnd, &surface);
+    }
+}
+
+
+/***********************************************************************
+ *              macdrv_set_desktop_layer_surface
+ *
+ * Called by the window surface flush path after a frame has been written into
+ * the layer's shared IOSurface.  Updates the registration so that the desktop
+ * host picks up the new surface id.
+ */
+void macdrv_set_desktop_layer_surface(HWND hwnd, const struct vd_layer_surface_info *surface)
+{
+    struct macdrv_win_data *data;
+
+    if (!surface || !surface->surface_id) return;
+    if (!(data = get_win_data(hwnd))) return;
+
+    /* The window surface flush is the only source of the full-window frame
+     * (title bar, border, GDI-painted parts).  Cache it first: when a
+     * D3D/DXMT drawable owns the layer content this is the base the host
+     * draws behind the client drawable, and it must follow a geometry change
+     * even though the flush itself may not replace the drawable. */
+    data->desktop_layer_base_surface_id = surface->surface_id;
+    data->desktop_layer_base_width = surface->width;
+    data->desktop_layer_base_height = surface->height;
+    data->desktop_layer_base_stride = surface->stride;
+    data->desktop_layer_base_format = surface->format;
+    data->desktop_layer_base_dest_width = surface->dest_width;
+    data->desktop_layer_base_dest_height = surface->dest_height;
+    data->desktop_layer_base_opaque = surface->opaque;
+    /* The window surface itself is recreated on a resize and restarts its own
+     * frame counter, so the base needs a per-window counter: otherwise a new
+     * surface with the same frame id as the last published base would be
+     * considered a duplicate and the new title bar would never be sent. */
+    data->desktop_layer_base_client_seq++;
+
+    /* The D3D/DXMT drawable is a later, complete image of the window; do not
+     * let a GDI surface flush overwrite it with the empty client area. */
+    if (data->desktop_layer_surface_client)
+    {
+        /* The client drawable stays the layer content; only republish the
+         * frame so the host can redraw the title bar at the new geometry. */
+        publish_desktop_layer_base(data);
+        release_win_data(data);
+        return;
+    }
+
+    if (data->desktop_layer_surface_id == surface->surface_id &&
+        data->desktop_layer_surface_width == surface->width &&
+        data->desktop_layer_surface_height == surface->height &&
+        data->desktop_layer_surface_stride == surface->stride &&
+        data->desktop_layer_surface_format == surface->format &&
+        data->desktop_layer_surface_x == surface->dest_x &&
+        data->desktop_layer_surface_y == surface->dest_y &&
+        data->desktop_layer_surface_dest_width == surface->dest_width &&
+        data->desktop_layer_surface_dest_height == surface->dest_height &&
+        data->desktop_layer_surface_opaque == surface->opaque &&
+        data->desktop_layer_surface_client_seq == surface->seq)
+    {
+        release_win_data(data);
+        return;
+    }
+
+    data->desktop_layer_surface_id = surface->surface_id;
+    data->desktop_layer_surface_width = surface->width;
+    data->desktop_layer_surface_height = surface->height;
+    data->desktop_layer_surface_stride = surface->stride;
+    data->desktop_layer_surface_format = surface->format;
+    data->desktop_layer_surface_x = surface->dest_x;
+    data->desktop_layer_surface_y = surface->dest_y;
+    data->desktop_layer_surface_dest_width = surface->dest_width;
+    data->desktop_layer_surface_dest_height = surface->dest_height;
+    data->desktop_layer_surface_opaque = surface->opaque;
+    data->desktop_layer_surface_client_seq = surface->seq;
+
+    if (data->desktop_layer_registered)
+    {
+        unsigned int seq = set_desktop_layer_surface(hwnd, surface);
+
+        if (seq) data->desktop_layer_surface_seq = seq;
+    }
+
+    release_win_data(data);
+}
+
+/***********************************************************************
+ *              macdrv_set_desktop_layer_damage
+ *
+ * Called by the window surface flush path right after
+ * macdrv_set_desktop_layer_surface() when only a rectangle of the surface was
+ * uploaded.  The server stores the damage next to the layer registration and
+ * the desktop host applies it to its texture.  The request is skipped when the
+ * frame is not the registered surface (the D3D/DXMT drawable replaced it) or
+ * the layer is currently not hosted; the host then treats the whole surface as
+ * changed, which is always correct.
+ */
+void macdrv_set_desktop_layer_damage(HWND hwnd, const struct vd_layer_surface_info *surface)
+{
+    struct macdrv_win_data *data;
+
+    if (!surface || !surface->surface_id || !surface->damage_seq) return;
+    if (!surface->dirty_width || !surface->dirty_height) return;
+    if (!(data = get_win_data(hwnd))) return;
+
+    if (data->desktop_layer_surface_client ||
+        !data->desktop_layer_registered ||
+        data->desktop_layer_surface_id != surface->surface_id ||
+        data->desktop_layer_surface_client_seq != surface->seq)
+    {
+        release_win_data(data);
+        return;
+    }
+
+    set_desktop_layer_damage(hwnd, surface);
+    release_win_data(data);
+}
+
+/***********************************************************************
+ *              client_surface_toplevel
+ *
+ * Return the toplevel window of a client surface, or 0 if the window is gone.
+ */
+static HWND client_surface_toplevel(struct macdrv_client_surface *surface)
+{
+    if (!surface->client.hwnd) return 0;
+    return NtUserGetAncestor(surface->client.hwnd, GA_ROOT);
+}
+
+
+/***********************************************************************
+ *              track_client_surface
+ *
+ * Link a newly created client surface into the per-toplevel surface list so
+ * that the virtual desktop layer code can attach it (and its Metal layer)
+ * without depending on the D3DMetal shim.
+ */
+static void track_client_surface(struct macdrv_client_surface *surface)
+{
+    HWND toplevel = client_surface_toplevel(surface);
+    struct macdrv_win_data *data;
+
+    if (!toplevel || !(data = get_win_data(toplevel))) return;
+    if (!surface->tracked_data)
+    {
+        list_add_tail(&data->client_surfaces, &surface->entry);
+        surface->tracked_data = data;
+    }
+    release_win_data(data);
+}
+
+
+/***********************************************************************
+ *              untrack_client_surface
+ *
+ * Unlink a client surface from its toplevel.  Called from the surface's
+ * detach callback and when the toplevel window is destroyed.
+ */
+static void untrack_client_surface(struct macdrv_client_surface *surface)
+{
+    if (!surface->tracked_data) return;
+    list_remove(&surface->entry);
+    surface->tracked_data = NULL;
+}
+
+
+/***********************************************************************
+ *              client_surface_layer_frame
+ *
+ * Compute the client surface's frame inside the CAContext root layer.  The
+ * context root uses points (its bounds are the window size divided by the
+ * contents scale) and a bottom-left origin, while Win32 rectangles are in
+ * device pixels with a top-left origin.
+ */
+static BOOL client_surface_layer_frame(struct macdrv_client_surface *surface,
+                                       struct macdrv_win_data *data,
+                                       CGRect *frame, double *scale, BOOL *visible)
+{
+    HWND hwnd = surface->client.hwnd, toplevel;
+    RECT rect;
+    int context_height, width, height;
+
+    if (!surface->cocoa_view || !data->desktop_layer_context) return FALSE;
+
+    toplevel = client_surface_toplevel(surface);
+    if (toplevel != data->hwnd) return FALSE;
+
+    NtUserGetClientRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
+    NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&rect, 2, NtUserGetWinMonitorDpi(toplevel, MDT_RAW_DPI));
+    OffsetRect(&rect, data->rects.client.left - data->rects.visible.left,
+                     data->rects.client.top - data->rects.visible.top);
+
+    width = rect.right - rect.left;
+    height = rect.bottom - rect.top;
+    context_height = data->rects.visible.bottom - data->rects.visible.top;
+    if (width < 1 || height < 1 || context_height < 1) return FALSE;
+
+    *scale = retina_on ? 2.0 : 1.0;
+    frame->origin.x = rect.left / *scale;
+    frame->origin.y = (context_height - rect.bottom) / *scale;
+    frame->size.width = width / *scale;
+    frame->size.height = height / *scale;
+
+    /* A hidden child HWND must not contribute pixels, but a top-level
+     * virtual desktop child is implicitly visible: its whole context is
+     * unregistered by sync_desktop_layer() while the window is hidden or
+     * minimized. */
+    *visible = !!(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE);
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *              attach_client_surface_to_desktop_layer
+ *
+ * Attach the layer tree of a client surface (the off-screen view which owns
+ * the Metal swap chain layer, or the GL/Vulkan drawable) to the CAContext of
+ * its virtual desktop child.  Child HWND swap chains are mapped through
+ * MapWindowPoints() to their position in the toplevel client area.
+ */
+static void attach_client_surface_to_desktop_layer(struct macdrv_client_surface *surface,
+                                                   struct macdrv_win_data *data, BOOL tree_changed)
+{
+    CGRect frame;
+    double scale;
+    BOOL visible, changed;
+
+    if (!surface->cocoa_view || !data->desktop_layer_context) return;
+
+    if (!client_surface_layer_frame(surface, data, &frame, &scale, &visible)) return;
+
+    changed = !surface->desktop_layer_attached ||
+              surface->desktop_layer_context != data->desktop_layer_context ||
+              !CGRectEqualToRect(surface->desktop_layer_frame, frame) ||
+              surface->desktop_layer_scale != scale;
+
+    if (changed || tree_changed)
+        TRACE("attaching client surface %p of window %p to layer context %u frame %s scale %.2f%s\n",
+              surface, surface->client.hwnd, data->desktop_layer_context,
+              wine_dbgstr_cgrect(frame), scale, changed ? "" : " (tree changed)");
+
+    if (!macdrv_attach_client_surface_layer(surface->cocoa_view, data->desktop_layer_context,
+                                            frame, scale, visible))
+        return;
+
+    surface->desktop_layer_attached = TRUE;
+    surface->desktop_layer_context = data->desktop_layer_context;
+    surface->desktop_layer_frame = frame;
+    surface->desktop_layer_scale = scale;
+    surface->desktop_layer_hwnd = data->hwnd;
+    surface->desktop_layer_rect = data->rects.visible;
+    surface->desktop_layer_z = get_desktop_layer_z_order(data->hwnd);
+    surface->desktop_layer_registered = data->desktop_layer_registered;
+    if (surface->drawable_surface_id)
+    {
+        update_data_drawable_surface(data, surface);
+        data->desktop_layer_surface_client = TRUE;
+    }
+
+    if (changed || tree_changed)
+    {
+        /* The layer tree (or its geometry) of the hosted context changed.
+         * Bump the generation and let the desktop process re-mount the
+         * CALayerHost; this is the deterministic replacement for the old
+         * "touch the view layer" workaround. */
+        data->desktop_layer_refresh++;
+        surface->desktop_layer_refresh = data->desktop_layer_refresh;
+        if (data->desktop_layer_registered)
+            sync_desktop_layer(data);
+    }
+}
+
+
+/* Attach every client surface which was created while the window was not
+ * hostable yet (or before the layer context existed). */
+static void attach_client_surfaces_to_desktop_layer(struct macdrv_win_data *data)
+{
+    struct macdrv_client_surface *surface;
+
+    LIST_FOR_EACH_ENTRY(surface, &data->client_surfaces, struct macdrv_client_surface, entry)
+        attach_client_surface_to_desktop_layer(surface, data, FALSE);
+}
+
+static void detach_client_surfaces_from_desktop_layer(struct macdrv_win_data *data)
+{
+    struct macdrv_client_surface *surface;
+
+    /* No host refresh is needed here: the caller destroys the context. */
+    LIST_FOR_EACH_ENTRY(surface, &data->client_surfaces, struct macdrv_client_surface, entry)
+    {
+        if (!surface->desktop_layer_attached || !surface->cocoa_view) continue;
+        macdrv_detach_client_surface_layer(surface->cocoa_view);
+        surface->desktop_layer_attached = FALSE;
+        surface->desktop_layer_context = 0;
+        surface->desktop_layer_registered = FALSE;
+    }
+}
+
+
+/***********************************************************************
+ *              macdrv_client_surface_layer_changed
+ *
+ * Called from the window owner thread after a client surface view gained a
+ * sublayer which the context root has to expose (the Metal layer created
+ * lazily by D3DMetal/DXMT/Vulkan).  Re-attach the view and notify the
+ * desktop host deterministically so it re-mounts the CALayerHost and
+ * re-reads the whole layer tree.
+ *
+ * This must not be called from the Cocoa main thread: it sends a wineserver
+ * request.  macdrv_view_create_metal_view() calls it after its main-thread
+ * block has returned.
+ */
+void macdrv_client_surface_layer_changed(macdrv_view view)
+{
+    struct macdrv_client_surface *surface = macdrv_get_view_client_surface(view);
+    HWND toplevel;
+    struct macdrv_win_data *data;
+
+    if (!surface) return;
+
+    toplevel = client_surface_toplevel(surface);
+    if (!toplevel || !(data = get_win_data(toplevel))) return;
+    if (data->desktop_layer_context)
+        attach_client_surface_to_desktop_layer(surface, data, TRUE);
+    release_win_data(data);
+}
+
+
+/***********************************************************************
+ *              create_desktop_layer
+ *
+ * Create the CAContext for a virtual desktop child.  Returns TRUE if the
+ * window is a virtual desktop child which must not get a Cocoa window.
+ * The context itself is only created once the window is visible and big
+ * enough to be composited.
+ */
+static BOOL create_desktop_layer(struct macdrv_win_data *data, const RECT *visible, BOOL showing)
+{
+    if (data->desktop_layer_context) return TRUE;
+    if (!is_virtual_desktop_child(data->hwnd)) return FALSE;
+    if (!desktop_layer_is_hostable(data->hwnd, visible, showing)) return TRUE;
+
+    if (!(data->desktop_layer_context = macdrv_create_virtual_desktop_layer(retina_on ? 2.0 : 1.0)))
+    {
+        ERR("failed to create layer context for window %p\n", data->hwnd);
+        return FALSE;
+    }
+
+    TRACE("window %p hosted as layer context %u\n", data->hwnd, data->desktop_layer_context);
+    /* Client surfaces created while the window was hidden cannot be
+     * attached yet; do it now that the context exists. */
+    attach_client_surfaces_to_desktop_layer(data);
+    /* The window may already have been painted into a surface which was
+     * created before the context existed.  Schedule a repaint so that the
+     * content is flushed to the new layer. */
+    NtUserInvalidateRect(data->hwnd, NULL, FALSE);
+    sync_desktop_layer(data);
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *              destroy_desktop_layer
+ *
+ * Unregister and destroy the CAContext of a virtual desktop child.
+ */
+static void destroy_desktop_layer(struct macdrv_win_data *data)
+{
+    if (!data->desktop_layer_context) return;
+
+    TRACE("removing layer context %u of window %p\n", data->desktop_layer_context, data->hwnd);
+
+    detach_client_surfaces_from_desktop_layer(data);
+
+    if (data->desktop_layer_registered)
+        set_desktop_layer(data->hwnd, 0, NULL, 0, DESKTOP_LAYER_FLAG_REMOVE, 0);
+    update_client_surface_registration(data, FALSE);
+    macdrv_destroy_virtual_desktop_layer(data->desktop_layer_context);
+    data->desktop_layer_context = 0;
+    data->desktop_layer_registered = FALSE;
+    data->desktop_layer_surface_id = 0;
+    data->desktop_layer_surface_width = 0;
+    data->desktop_layer_surface_height = 0;
+    data->desktop_layer_surface_stride = 0;
+    data->desktop_layer_surface_format = 0;
+    data->desktop_layer_surface_x = 0;
+    data->desktop_layer_surface_y = 0;
+    data->desktop_layer_surface_dest_width = 0;
+    data->desktop_layer_surface_dest_height = 0;
+    data->desktop_layer_surface_opaque = 1;
+    data->desktop_layer_surface_seq = 0;
+    data->desktop_layer_surface_client_seq = 0;
+    data->desktop_layer_surface_client = FALSE;
+    data->desktop_layer_base_surface_id = 0;
+    data->desktop_layer_base_width = 0;
+    data->desktop_layer_base_height = 0;
+    data->desktop_layer_base_stride = 0;
+    data->desktop_layer_base_format = 0;
+    data->desktop_layer_base_dest_width = 0;
+    data->desktop_layer_base_dest_height = 0;
+    data->desktop_layer_base_opaque = 1;
+    data->desktop_layer_base_client_seq = 0;
+    data->desktop_layer_base_published_seq = 0;
+}
+
+
+/***********************************************************************
+ *              get_virtual_desktop_frame
+ *
+ * The virtual desktop window has its Win32 origin at (0,0) but must be
+ * placed on the secondary screen.  Return its Cocoa frame (in Wine window
+ * coordinates) centered in the screen's visible area.
+ */
+static CGRect get_virtual_desktop_frame(const RECT *visible)
+{
+    CGRect frame = cgrect_from_rect(*visible);
+    CGRect screen = macdrv_get_virtual_desktop_screen_rect();
+
+    if (!CGRectIsNull(screen) && !CGRectIsEmpty(screen))
+    {
+        frame.origin.x = screen.origin.x + (screen.size.width - frame.size.width) / 2;
+        frame.origin.y = screen.origin.y + (screen.size.height - frame.size.height) / 2;
+    }
+
+    return frame;
+}
+
+
+/***********************************************************************
+ *              update_virtual_desktop_geometry
+ *
+ * Remember the guest resolution the remembered frame corresponds to and
+ * derive the content scale factor used by the layer host and the input
+ * code.  A change of guest resolution (a desktop resize) discards the
+ * remembered frame so the window is re-centered at the new size.
+ */
+static void update_virtual_desktop_geometry(struct macdrv_win_data *data,
+                                            const struct window_rects *rects)
+{
+    SIZE size = { rects->visible.right - rects->visible.left,
+                  rects->visible.bottom - rects->visible.top };
+
+    if (size.cx < 1 || size.cy < 1) return;
+
+    if (size.cx != virtual_desktop_base_size.cx || size.cy != virtual_desktop_base_size.cy)
+    {
+        virtual_desktop_base_size = size;
+        virtual_desktop_frame = get_virtual_desktop_frame(&rects->visible);
+        virtual_desktop_frame_valid = TRUE;
+        /* Keep the Cocoa side in sync so an interactive resize or the green
+         * button uses the new aspect ratio. */
+        if (data->cocoa_window)
+            macdrv_set_cocoa_window_virtual_desktop_size(data->cocoa_window,
+                                                         CGSizeMake(size.cx, size.cy));
+    }
+
+    if (virtual_desktop_frame_valid && virtual_desktop_frame.size.width > 0.0 &&
+        virtual_desktop_frame.size.height > 0.0 && size.cx > 0 && size.cy > 0)
+    {
+        double sx = virtual_desktop_frame.size.width / size.cx;
+        double sy = virtual_desktop_frame.size.height / size.cy;
+
+        /* The layer host fits the guest content uniformly and centers it;
+         * the smaller ratio is the scale it actually uses. */
+        virtual_desktop_scale = min(sx, sy);
+    }
+    else
+        virtual_desktop_scale = 1.0;
+    if (virtual_desktop_scale < 0.001) virtual_desktop_scale = 0.001;
+
+    macdrv_host_layer_set_desktop_size(CGSizeMake(size.cx, size.cy));
+    publish_virtual_desktop_mapping();
+}
+
+
+/***********************************************************************
+ *              virtual_desktop_set_frame
+ *
+ * Record a user-provided (moved/resized/zoomed) frame.  The frame is a
+ * content rectangle in Wine window coordinates, as delivered by the
+ * WINDOW_FRAME_CHANGED event.
+ */
+static void virtual_desktop_set_frame(const CGRect *frame)
+{
+    if (CGRectIsEmpty(*frame)) return;
+    if (frame->size.width < 1.0 || frame->size.height < 1.0) return;
+
+    virtual_desktop_frame = *frame;
+    virtual_desktop_frame_valid = TRUE;
+    if (virtual_desktop_base_size.cx > 0 && virtual_desktop_base_size.cy > 0)
+    {
+        double sx = frame->size.width / virtual_desktop_base_size.cx;
+        double sy = frame->size.height / virtual_desktop_base_size.cy;
+
+        virtual_desktop_scale = min(sx, sy);
+    }
+    if (virtual_desktop_scale < 0.001) virtual_desktop_scale = 0.001;
+    publish_virtual_desktop_mapping();
+}
+
+
+double macdrv_get_virtual_desktop_scale(void)
+{
+    POINT origin;
+    SIZE guest;
+    double scale;
+
+    /* A process which does not own the desktop window reads the scale
+     * published by the desktop process. */
+    if (get_virtual_desktop_mapping(&origin, &scale, &guest)) return scale;
+    return virtual_desktop_scale;
+}
 
 
 /* per-monitor DPI aware NtUserSetWindowPos call */
@@ -93,6 +1750,11 @@ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win
     struct macdrv_window_features wf = {0};
 
     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
+    if (data->hwnd && data->hwnd == virtual_desktop_hwnd)
+    {
+        wf.title_bar = wf.close_button = wf.minimize_button = wf.resizable = wf.shadow = TRUE;
+        return wf;
+    }
     if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
 
     return get_window_features_for_style(style, ex_style, data->shaped);
@@ -177,6 +1839,7 @@ static struct macdrv_win_data *alloc_win_data(HWND hwnd)
     if ((data = calloc(1, sizeof(*data))))
     {
         data->hwnd = hwnd;
+        list_init(&data->client_surfaces);
         pthread_mutex_lock(&win_data_mutex);
         if (!win_datas)
             win_datas = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
@@ -451,7 +2114,7 @@ static void sync_window_min_max_info(HWND hwnd)
  */
 static void create_cocoa_window(struct macdrv_win_data *data)
 {
-    struct macdrv_thread_data *thread_data = macdrv_init_thread_data();
+    struct macdrv_thread_data *thread_data;
     WCHAR text[1024];
     struct macdrv_window_features wf;
     CGRect frame;
@@ -460,6 +2123,18 @@ static void create_cocoa_window(struct macdrv_win_data *data)
     COLORREF key;
     BYTE alpha;
     DWORD layered_flags;
+
+    thread_data = macdrv_init_thread_data();
+
+    /* Windows of a virtual desktop are rendered as layers inside the desktop
+     * window instead of getting a Cocoa window of their own.  This includes
+     * hidden/zero-sized helper windows: they must not get a Cocoa window
+     * either, even though they are not composited until they become visible. */
+    if (is_virtual_desktop_child(data->hwnd))
+    {
+        create_desktop_layer(data, &data->rects.visible, FALSE);
+        return;
+    }
 
     if ((win_rgn = NtGdiCreateRectRgn(0, 0, 0, 0)) &&
         NtUserGetWindowRgnEx(data->hwnd, win_rgn, 0) == ERROR)
@@ -655,6 +2330,7 @@ static void show_window(struct macdrv_win_data *data)
         activate = activate_on_focus_time && (NtGetTickCount() - activate_on_focus_time < 2000);
     macdrv_order_cocoa_window(data->cocoa_window, prev_window, next_window, activate);
     data->on_screen = TRUE;
+    desktop_layers_window_changed(data->hwnd);
 
     info.cbSize = sizeof(info);
     if (NtUserGetGUIThreadInfo(NtUserGetWindowThread(data->hwnd, NULL), &info) && info.hwndFocus &&
@@ -675,6 +2351,7 @@ static void hide_window(struct macdrv_win_data *data)
     if (data->cocoa_window)
         macdrv_hide_cocoa_window(data->cocoa_window);
     data->on_screen = FALSE;
+    desktop_layers_window_changed(data->hwnd);
 }
 
 
@@ -756,7 +2433,26 @@ static void sync_window_position(struct macdrv_win_data *data, UINT swp_flags, c
 
     if (data->cocoa_window)
     {
-        if (data->minimized) return;
+        /* data->minimized is only updated after the Cocoa state has been
+         * applied.  On the transition itself, do not collapse the Cocoa
+         * window to the Win32 minimized rectangle before AppKit runs its
+         * miniaturize animation: that would animate from a tiny frame. */
+        if (data->minimized || (NtUserGetWindowLongW(data->hwnd, GWL_STYLE) & WS_MINIMIZE))
+            return;
+
+        /* The virtual desktop window has its Win32 origin at (0,0) but lives
+         * on the Mac screen the user put it on.  Its Cocoa frame is
+         * user-controlled (moved, resized, zoomed) and must not be reset to
+         * the guest rectangle, or the resize would be undone. */
+        if (virtual_desktop_hwnd && data->hwnd == virtual_desktop_hwnd)
+        {
+            if (!virtual_desktop_frame_valid)
+            {
+                virtual_desktop_frame = get_virtual_desktop_frame(&data->rects.visible);
+                virtual_desktop_frame_valid = TRUE;
+            }
+            frame = virtual_desktop_frame;
+        }
 
         constrain_window_frame(&frame.origin, &frame.size);
         if (frame.size.width < 1 || frame.size.height < 1)
@@ -1075,6 +2771,7 @@ static void macdrv_client_surface_destroy(struct client_surface *client)
     struct macdrv_client_surface *surface = impl_from_client_surface(client);
 
     TRACE("%s\n", debugstr_client_surface(client));
+    drawable_publish_untrack(surface);
 
     if (surface->metal_view) macdrv_view_release_metal_view(surface->metal_view);
     if (surface->metal_device) macdrv_release_metal_device(surface->metal_device);
@@ -1083,13 +2780,48 @@ static void macdrv_client_surface_destroy(struct client_surface *client)
 static void macdrv_client_surface_detach(struct client_surface *client)
 {
     struct macdrv_client_surface *surface = impl_from_client_surface(client);
+    struct macdrv_win_data *data;
 
     TRACE("%s\n", debugstr_client_surface(client));
 
+    if (surface->desktop_layer_attached && surface->cocoa_view)
+    {
+        macdrv_detach_client_surface_layer(surface->cocoa_view);
+        surface->desktop_layer_attached = FALSE;
+
+        /* If the window survives the surface, the host must re-read the
+         * context without this layer.  During window teardown the context is
+         * destroyed right after this, so the notification is harmless.  Use
+         * the attachment snapshot: this may run on the main thread while the
+         * window owner waits for it. */
+        surface->desktop_layer_refresh++;
+        if (surface->desktop_layer_registered && surface->desktop_layer_hwnd)
+            set_desktop_layer(surface->desktop_layer_hwnd, surface->desktop_layer_context,
+                              &surface->desktop_layer_rect, surface->desktop_layer_z,
+                              DESKTOP_LAYER_FLAG_VISIBLE, surface->desktop_layer_refresh);
+        surface->desktop_layer_context = 0;
+        surface->desktop_layer_registered = FALSE;
+    }
+
+    untrack_client_surface(surface);
+
+    if (surface->toplevel)
+    {
+        if ((data = get_win_data(surface->toplevel)))
+        {
+            if (data->desktop_layer_surface_id == surface->drawable_surface_id)
+            {
+                data->desktop_layer_surface_client = FALSE;
+                data->desktop_layer_surface_id = 0;
+                data->desktop_layer_surface_dest_width = 0;
+                data->desktop_layer_surface_dest_height = 0;
+            }
+            release_win_data(data);
+        }
+    }
+
     if (surface->cocoa_view)
     {
-        struct macdrv_win_data *data;
-
         if ((data = get_win_data(client->hwnd)))
         {
             if (data->client_view == surface->cocoa_view)
@@ -1098,6 +2830,7 @@ static void macdrv_client_surface_detach(struct client_surface *client)
         }
 
         macdrv_dispose_view(surface->cocoa_view);
+        surface->cocoa_view = NULL;
     }
 }
 
@@ -1117,13 +2850,16 @@ static void macdrv_client_surface_update(struct client_surface *client)
     OffsetRect(&rect, data->rects.client.left - data->rects.visible.left, data->rects.client.top - data->rects.visible.top);
     macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(rect));
     macdrv_set_view_superview(surface->cocoa_view, toplevel == hwnd ? NULL : data->client_view, data->cocoa_window, NULL, NULL);
+    if (data->desktop_layer_context)
+        attach_client_surface_to_desktop_layer(surface, data, FALSE);
     release_win_data(data);
 }
 
 static void macdrv_client_surface_present(struct client_surface *client, HDC hdc)
 {
     struct macdrv_client_surface *surface = impl_from_client_surface(client);
-    struct macdrv_win_data *data;
+    struct macdrv_win_data *data, *toplevel_data;
+    HWND toplevel = client_surface_toplevel(surface);
 
     TRACE("%s\n", debugstr_client_surface(client));
 
@@ -1135,6 +2871,23 @@ static void macdrv_client_surface_present(struct client_surface *client, HDC hdc
         data->client_view = surface->cocoa_view;
     }
     release_win_data(data);
+
+    /* The desktop layer context belongs to the toplevel window, which is not
+     * necessarily the HWND the swap chain was created for. */
+    if (toplevel && (toplevel_data = get_win_data(toplevel)))
+    {
+        if (toplevel_data->desktop_layer_context && !surface->desktop_layer_attached)
+            attach_client_surface_to_desktop_layer(surface, toplevel_data, FALSE);
+        release_win_data(toplevel_data);
+    }
+
+    /* The drawable publish worker is the authoritative publisher: it claims
+     * the frame after WineMetalLayer completed the copy.  Only a process in
+     * which that worker could not be started (32-bit wow64) publishes here;
+     * both paths use the same atomic claim, so a frame never gets two
+     * sequences. */
+    if (!drawable_publish_worker)
+        macdrv_client_surface_publish_drawable(surface);
 }
 
 static const struct client_surface_funcs macdrv_client_surface_funcs =
@@ -1154,17 +2907,107 @@ struct macdrv_client_surface *macdrv_client_surface_create(HWND hwnd)
     NtUserGetClientRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
     NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&rect, 2, NtUserGetWinMonitorDpi(toplevel, MDT_RAW_DPI));
 
-    surface = client_surface_create(sizeof(*surface), &macdrv_client_surface_funcs, hwnd);
+    if (!(surface = client_surface_create(sizeof(*surface), &macdrv_client_surface_funcs, hwnd)))
+        return NULL;
+
+    list_init(&surface->entry);
+    list_init(&surface->poll_entry);
+    surface->toplevel = toplevel;
     surface->cocoa_view = macdrv_create_view(cgrect_from_rect(rect));
     macdrv_set_view_hidden(surface->cocoa_view, TRUE);
+    macdrv_set_view_client_surface(surface->cocoa_view, surface);
 
-    if (surface)
+    track_client_surface(surface);
+    drawable_publish_track(surface);
+    macdrv_client_surface_update(&surface->client);
+    macdrv_client_surface_present(&surface->client, 0);
+
+    /* A virtual desktop child has no Cocoa window.  Make sure its layer
+     * context exists now (when the window is already hostable) and attach
+     * the client surface to it. */
+    if (is_virtual_desktop_child(toplevel))
     {
-        macdrv_client_surface_update(&surface->client);
-        macdrv_client_surface_present(&surface->client, 0);
+        struct macdrv_win_data *data;
+
+        if ((data = get_win_data(toplevel)))
+        {
+            if (!data->desktop_layer_context &&
+                desktop_layer_is_hostable(data->hwnd, &data->rects.visible, FALSE))
+                create_desktop_layer(data, &data->rects.visible, FALSE);
+            attach_client_surface_to_desktop_layer(surface, data, FALSE);
+            release_win_data(data);
+        }
     }
 
     return surface;
+}
+
+static void create_virtual_desktop_window(HWND hwnd, const struct window_rects *rects)
+{
+    if (getenv("VD_LAYER_DEBUG"))
+        fprintf(stderr, "VDTRACE desktop-create hwnd=%p window=%ld,%ld %ldx%ld visible=%ld,%ld %ldx%ld client=%ld,%ld %ldx%ld\n",
+                (void *)hwnd,
+                (long)rects->window.left, (long)rects->window.top,
+                (long)(rects->window.right - rects->window.left),
+                (long)(rects->window.bottom - rects->window.top),
+                (long)rects->visible.left, (long)rects->visible.top,
+                (long)(rects->visible.right - rects->visible.left),
+                (long)(rects->visible.bottom - rects->visible.top),
+                (long)rects->client.left, (long)rects->client.top,
+                (long)(rects->client.right - rects->client.left),
+                (long)(rects->client.bottom - rects->client.top));
+    struct macdrv_win_data *data;
+    DWORD owner_pid = 0;
+
+    NtUserGetWindowThread( hwnd, &owner_pid );
+    if (owner_pid != (DWORD)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess) return;
+
+    virtual_desktop_hwnd = hwnd;
+
+    data = get_win_data(hwnd);
+    if (!data)
+    {
+        if (!(data = alloc_win_data(hwnd))) return;
+        data->rects = *rects;
+        create_cocoa_window(data);
+        if (data->cocoa_window)
+        {
+            CGRect frame = get_virtual_desktop_frame(&rects->visible);
+            macdrv_set_cocoa_window_virtual_desktop(data->cocoa_window);
+            {
+                struct macdrv_window_features wf = {.title_bar = 1, .close_button = 1,
+                                                    .minimize_button = 1, .maximize_button = 1,
+                                                    .resizable = 1, .shadow = 1};
+                macdrv_set_cocoa_window_features(data->cocoa_window, &wf);
+            }
+            virtual_desktop_frame = frame;
+            virtual_desktop_frame_valid = TRUE;
+            update_virtual_desktop_geometry(data, rects);
+            macdrv_set_cocoa_window_frame(data->cocoa_window, &frame);
+            macdrv_order_cocoa_window(data->cocoa_window, NULL, NULL, TRUE);
+            desktop_layer_hwnd = hwnd;
+            macdrv_host_layer_set_window(data->cocoa_window);
+        }
+    }
+    else
+    {
+        data->rects = *rects;
+        /* The minimized window has a tiny Win32 rectangle.  Feeding that to
+         * update_virtual_desktop_geometry() would forget the user's desktop
+         * frame and base size, so the window would jump back to its default
+         * position after deminiaturizing. */
+        if (!(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_MINIMIZE))
+        {
+            update_virtual_desktop_geometry(data, rects);
+            sync_window_position(data, FALSE, FALSE);
+        }
+        if (data->cocoa_window && desktop_layer_hwnd != hwnd)
+        {
+            desktop_layer_hwnd = hwnd;
+            macdrv_host_layer_set_window(data->cocoa_window);
+        }
+    }
+    release_win_data(data);
 }
 
 /**********************************************************************
@@ -1205,6 +3048,16 @@ void macdrv_SetDesktopWindow(HWND hwnd)
             wine_server_call(req);
         }
         SERVER_END_REQ;
+    }
+
+    /* A virtual desktop is a desktop window smaller than the Mac screen.
+     * Give it a real Cocoa window (with win data and surface) so it is visible. */
+    if (width && height && is_virtual_desktop_window(hwnd))
+    {
+        RECT rect = {0, 0, width, height};
+        struct window_rects rects = {.window = rect, .visible = rect, .client = rect};
+
+        create_virtual_desktop_window(hwnd, &rects);
     }
 
     pthread_once(&app_icon_once, set_app_icon);
@@ -1249,6 +3102,31 @@ void macdrv_DestroyWindow(HWND hwnd)
     if (data->drag_event) NtSetEvent(data->drag_event, NULL);
 
     destroy_cocoa_window(data);
+    destroy_desktop_layer(data);
+
+    if (hwnd == virtual_desktop_hwnd)
+    {
+        macdrv_reset_virtual_desktop_cursor();
+        virtual_desktop_hwnd = 0;
+        if (desktop_layer_hwnd == hwnd)
+        {
+            desktop_layer_hwnd = 0;
+            macdrv_host_layer_set_window(NULL);
+        }
+    }
+
+    /* The surfaces may outlive the window data (D3DMetal releases its
+     * references from the CFArray below); unlink them first so that a late
+     * detach does not touch freed memory. */
+    while (!list_empty(&data->client_surfaces))
+    {
+        struct macdrv_client_surface *surface = LIST_ENTRY(list_head(&data->client_surfaces),
+                                                          struct macdrv_client_surface, entry);
+        list_remove(&surface->entry);
+        surface->tracked_data = NULL;
+    }
+
+    if (data->d3dmetal_client_surfaces) CFRelease(data->d3dmetal_client_surfaces);
 
     CFDictionaryRemoveValue(win_datas, hwnd);
     release_win_data(data);
@@ -1318,8 +3196,9 @@ void macdrv_SetParent(HWND hwnd, HWND parent, HWND old_parent)
     {
         if (old_parent == NtUserGetDesktopWindow())
         {
-            /* destroy the old Mac window */
+            /* destroy the old Mac window or virtual desktop layer */
             destroy_cocoa_window(data);
+            destroy_desktop_layer(data);
         }
     }
     else  /* new top level window */
@@ -1419,6 +3298,11 @@ UINT macdrv_ShowWindow(HWND hwnd, INT cmd, RECT *rect, UINT swp)
           hwnd, data ? data->cocoa_window : NULL, cmd, wine_dbgstr_rect(rect), swp);
 
     if (!data || !data->cocoa_window) goto done;
+
+    /* The virtual desktop window's Cocoa frame has nothing to do with its
+     * Win32 rectangle; never resize the guest desktop from it. */
+    if (virtual_desktop_hwnd && hwnd == virtual_desktop_hwnd) goto done;
+
     if (NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_MINIMIZE)
     {
         if (rect->left != -32000 || rect->top != -32000)
@@ -1510,6 +3394,261 @@ void macdrv_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags)
 
 
 /**********************************************************************
+ *              fetch_desktop_layers
+ *
+ * Ask the wineserver for the layers registered on the desktop window.  When
+ * @since_seq still matches the current registration sequence the server skips
+ * the list and only reports the totals, so the caller has to check whether it
+ * got the whole list.
+ */
+static BOOL fetch_desktop_layers(HWND hwnd, unsigned int since_seq, struct desktop_layer *layers,
+                                 unsigned int capacity, unsigned int *total,
+                                 unsigned int *seq, unsigned int *count)
+{
+    NTSTATUS status;
+
+    *total = *seq = *count = 0;
+
+    SERVER_START_REQ(get_desktop_layers)
+    {
+        req->desktop = wine_server_user_handle(hwnd);
+        req->since_seq = since_seq;
+        req->offset = 0;
+        req->count = capacity;
+        if (capacity) wine_server_set_reply(req, layers, capacity * sizeof(*layers));
+        status = wine_server_call(req);
+        if (!status)
+        {
+            *total = reply->total;
+            *seq = reply->seq;
+            *count = wine_server_reply_size(reply) / sizeof(*layers);
+        }
+    }
+    SERVER_END_REQ;
+
+    if (status) WARN("get_desktop_layers failed status %#x\n", (unsigned int)status);
+    return !status;
+}
+
+
+/**********************************************************************
+ *              sync_desktop_layers
+ *
+ * Mirror the layer registrations of the desktop window into vd_layer_host:
+ * new context ids are added, known ones updated, and anything the server no
+ * longer reports is removed.
+ */
+static void sync_desktop_layers(HWND hwnd, unsigned int since_seq)
+{
+    struct desktop_layer local[32];
+    struct desktop_layer *layers = local;
+    unsigned int total, seq, count, i, j;
+    uint32_t *contexts = NULL;
+    unsigned int *refreshes = NULL;
+    unsigned int context_count = 0;
+
+    if (!fetch_desktop_layers(hwnd, since_seq, local, ARRAY_SIZE(local), &total, &seq, &count))
+        return;
+
+    /* Either the list did not fit into the stack buffer, or the server
+     * skipped it because the sequence wparam was still current. */
+    if (total > count)
+    {
+        if (!total) layers = NULL;
+        else
+        {
+            if (!(layers = calloc(total, sizeof(*layers)))) return;
+            if (!fetch_desktop_layers(hwnd, 0, layers, total, &total, &seq, &count))
+            {
+                free(layers);
+                return;
+            }
+        }
+    }
+
+    if (total && (!(contexts = calloc(total, sizeof(*contexts))) ||
+                  !(refreshes = calloc(total, sizeof(*refreshes)))))
+    {
+        free(contexts);
+        if (layers != local) free(layers);
+        return;
+    }
+
+    for (i = 0; i < count; i++)
+    {
+        const struct desktop_layer *layer = &layers[i];
+        CGRect rect = { { layer->rect.left, layer->rect.top },
+                        { layer->rect.right - layer->rect.left,
+                          layer->rect.bottom - layer->rect.top } };
+        struct vd_layer_surface_info surface = {0};
+        struct vd_layer_surface_info base = {0};
+        BOOL visible = !!(layer->flags & DESKTOP_LAYER_FLAG_VISIBLE);
+        BOOL known = FALSE;
+
+        base.surface_id = layer->base_surface_id;
+        base.width = layer->base_surface_width;
+        base.height = layer->base_surface_height;
+        base.stride = layer->base_surface_stride;
+        base.format = layer->base_surface_format;
+        base.dest_width = layer->base_surface_dest_width;
+        base.dest_height = layer->base_surface_dest_height;
+        base.opaque = layer->base_surface_opaque;
+        base.seq = layer->base_surface_seq;
+        surface.surface_id = layer->surface_id;
+        surface.width = layer->surface_width;
+        surface.height = layer->surface_height;
+        surface.stride = layer->surface_stride;
+        surface.format = layer->surface_format;
+        surface.dest_x = layer->surface_x;
+        surface.dest_y = layer->surface_y;
+        surface.dest_width = layer->surface_dest_width;
+        surface.dest_height = layer->surface_dest_height;
+        surface.opaque = layer->surface_opaque;
+        surface.seq = layer->surface_seq;
+        surface.slot = layer->surface_slot;
+        surface.damage_seq = layer->surface_damage_seq;
+        surface.dirty_x = layer->surface_damage_x;
+        surface.dirty_y = layer->surface_damage_y;
+        surface.dirty_width = layer->surface_damage_width;
+        surface.dirty_height = layer->surface_damage_height;
+
+        if ((layer->flags & DESKTOP_LAYER_FLAG_REMOVE) || !layer->context_id) continue;
+
+        for (j = 0; j < hosted_layer_count; j++)
+        {
+            if (hosted_layer_contexts[j] == layer->context_id)
+            {
+                known = TRUE;
+                break;
+            }
+        }
+
+        TRACE("layer context %u rect %d,%d-%d,%d z %u visible %u refresh %u (%s)\n",
+              layer->context_id, layer->rect.left, layer->rect.top, layer->rect.right,
+              layer->rect.bottom, layer->z_order, visible, layer->refresh,
+              known ? "update" : "add");
+
+        if (known)
+        {
+            /* The producer changed the layer tree (for example it added the
+             * Metal layer of a swap chain).  Re-mount the CALayerHost so the
+             * window server re-reads the whole context tree. */
+            if (hosted_layer_refreshes[j] != layer->refresh)
+            {
+                TRACE("re-mounting layer context %u (refresh %u -> %u)\n",
+                      layer->context_id, hosted_layer_refreshes[j], layer->refresh);
+                macdrv_host_layer_refresh(layer->context_id);
+                hosted_layer_refreshes[j] = layer->refresh;
+            }
+            refreshes[context_count] = layer->refresh;
+            macdrv_host_layer_update(layer->context_id, rect, layer->z_order, visible,
+                                     &surface, &base);
+        }
+        else
+        {
+            macdrv_host_layer_add(layer->context_id, rect, layer->z_order, &surface, &base);
+            refreshes[context_count] = layer->refresh;
+            if (!visible)
+                macdrv_host_layer_update(layer->context_id, rect, layer->z_order, FALSE,
+                                         &surface, &base);
+        }
+        contexts[context_count++] = layer->context_id;
+    }
+
+    /* Drop the layers which disappeared from the server list. */
+    for (j = 0; j < hosted_layer_count; )
+    {
+        BOOL still_hosted = FALSE;
+
+        for (i = 0; i < context_count; i++)
+        {
+            if (contexts[i] == hosted_layer_contexts[j])
+            {
+                still_hosted = TRUE;
+                break;
+            }
+        }
+
+        if (still_hosted) j++;
+        else
+        {
+            TRACE("removing layer context %u\n", hosted_layer_contexts[j]);
+            macdrv_host_layer_remove(hosted_layer_contexts[j]);
+            memmove(&hosted_layer_contexts[j], &hosted_layer_contexts[j + 1],
+                    (hosted_layer_count - j - 1) * sizeof(*hosted_layer_contexts));
+            memmove(&hosted_layer_refreshes[j], &hosted_layer_refreshes[j + 1],
+                    (hosted_layer_count - j - 1) * sizeof(*hosted_layer_refreshes));
+            hosted_layer_count--;
+        }
+    }
+
+    free(hosted_layer_contexts);
+    free(hosted_layer_refreshes);
+    hosted_layer_contexts = contexts;
+    hosted_layer_refreshes = refreshes;
+    hosted_layer_count = context_count;
+
+    TRACE("hosting %u layer(s), server total %u seq %u\n", context_count, total, seq);
+    /* The per-layer add/update/remove requests above already marked the host
+     * state dirty (and the z-order was established on insert).  Do not call
+     * macdrv_host_layer_update_all() here: it would force a frame for every
+     * server notification, and a partial frame produces two notifications. */
+
+    if (layers != local) free(layers);
+}
+
+
+/**********************************************************************
+ *              macdrv_maybe_resync_desktop_layers
+ *
+ * Consistency net for the layer notification path.  The server posts
+ * WM_WINE_DESKTOP_LAYER_CHANGED for every change, but if one of those
+ * messages is ever lost or coalesced away the host would keep compositing
+ * the last surface sequence it saw (the "frozen / old frame" symptom).
+ * Re-read the registry at most once per second from the Win32 message
+ * thread; this is one cheap wineserver request per second while a virtual
+ * desktop exists.
+ */
+void macdrv_maybe_resync_desktop_layers(void)
+{
+    static DWORD last_resync;
+    DWORD now;
+
+    if (!desktop_layer_hwnd) return;
+    /* Only the thread which owns the desktop window processes its messages
+     * (and therefore its layer notifications). */
+    if (NtUserGetWindowThread(desktop_layer_hwnd, NULL) != GetCurrentThreadId()) return;
+
+    now = NtGetTickCount();
+    if (last_resync && now - last_resync < 1000) return;
+    last_resync = now;
+
+    if (getenv("VD_TRACE_SURFACE"))
+        fprintf(stderr, "VDTRACE surface resync desktop=%p\n", (void *)desktop_layer_hwnd);
+    sync_desktop_layers(desktop_layer_hwnd, 0);
+
+    /* Also remember the current foreground window: a game which was last
+     * activated with the mouse must be known to the keyboard fallback even
+     * when no key has been pressed since it got the focus. */
+    macdrv_sample_virtual_desktop_focus();
+}
+
+
+/**********************************************************************
+ *              macdrv_add_remote_layer
+ *
+ * Host the layer context @context_id owned by another process in @window.
+ * Kept as the convenience entry point the layer API was originally declared
+ * with: bind the host to the window, then add the layer.
+ */
+void macdrv_add_remote_layer(void *window, uint32_t context_id, CGRect frame)
+{
+    macdrv_host_layer_set_window(window);
+    macdrv_host_layer_add(context_id, frame, 0, NULL, NULL);
+}
+
+
+/**********************************************************************
  *              WindowMessage   (MACDRV.@)
  */
 LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1531,6 +3670,32 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         activate_on_following_focus();
         TRACE("WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS time %u\n", activate_on_focus_time);
         return 0;
+    case WM_MACDRV_CURSOR_CHANGED:
+        macdrv_apply_virtual_desktop_cursor();
+        return 0;
+    case WM_MACDRV_CLIP_CHANGED:
+        /* Another process called ClipCursor; apply the guest rectangle it
+         * published with the current window geometry. */
+        macdrv_apply_virtual_desktop_clip();
+        return 0;
+    case WM_MACDRV_VD_IME_UPDATE:
+        /* The desktop process published composition or committed text for
+         * this window; hand it to this process' IME update machinery. */
+        macdrv_virtual_desktop_ime_apply(hwnd);
+        return 0;
+    case WM_WINE_DESKTOP_LAYER_CHANGED:
+        /* wparam is the layer registration sequence at the time the server
+         * posted the message. */
+        if (hwnd == desktop_layer_hwnd)
+            sync_desktop_layers(hwnd, (unsigned int)wp);
+        return 0;
+    case WM_WINE_RESTORE_FOCUS:
+        /* Posted by the virtual desktop host after a menu action made its
+         * Cocoa window the key window.  win32u dispatches this on the thread
+         * which owns wparam, so SetFocus is allowed here; the desktop process
+         * itself cannot change the focus of another process' window. */
+        macdrv_restore_virtual_desktop_focus_for((HWND)(ULONG_PTR)wp, (HWND)(ULONG_PTR)lp);
+        return 0;
     }
 
     FIXME("unrecognized window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (unsigned long)wp, lp);
@@ -1543,15 +3708,41 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
  */
 BOOL macdrv_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects)
 {
-    struct macdrv_win_data *data = get_win_data(hwnd);
+    struct macdrv_win_data *data;
     BOOL ret = FALSE;
 
     TRACE("hwnd %p, swp_flags %04x, shaped %u, rects %s\n", hwnd, swp_flags, shaped, debugstr_window_rects(rects));
 
+    if (hwnd == NtUserGetDesktopWindow())
+    {
+        /* Create the Cocoa window of a virtual desktop when its size first
+         * becomes known; at desktop window creation time the server still
+         * reports a zero-sized window. */
+        if (is_virtual_desktop_window(hwnd) && !IsRectEmpty(&rects->window))
+            create_virtual_desktop_window(hwnd, rects);
+
+        if (!(data = get_win_data(hwnd))) return FALSE;
+        ret = !!data->cocoa_window;
+        release_win_data(data);
+        return ret;
+    }
+
+    data = get_win_data(hwnd);
     if (!data && !(data = macdrv_create_win_data(hwnd, rects))) return FALSE; /* use default surface */
     data->shaped = shaped;
 
-    ret = !!data->cocoa_window; /* use default surface if we don't have a window */
+    /* A virtual desktop child may start hidden or with a zero-sized window
+     * (many shell helpers do), and becomes visible later.  Create its layer
+     * context as soon as it is worth compositing, so that the surface which
+     * is about to be created uses it. */
+    if (!data->cocoa_window && !data->desktop_layer_context &&
+        is_virtual_desktop_child(hwnd) &&
+        desktop_layer_is_hostable(hwnd, &rects->visible, !!(swp_flags & SWP_SHOWWINDOW)))
+        create_desktop_layer(data, &rects->visible, !!(swp_flags & SWP_SHOWWINDOW));
+
+    /* Layer-hosted virtual desktop children also need a real window surface
+     * even though they have no Cocoa window. */
+    ret = !!(data->cocoa_window || data->desktop_layer_context);
     release_win_data(data);
 
     return ret;
@@ -1592,18 +3783,69 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
     struct macdrv_win_data *data;
     unsigned int new_style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
     struct window_rects old_rects;
+    BOOL was_on_screen;
 
     if (!(data = get_win_data(hwnd))) return;
 
     thread_data = macdrv_thread_data();
 
     old_rects = data->rects;
+    was_on_screen = data->on_screen;
     data->rects = *new_rects;
 
     TRACE("win %p/%p new_rects %s style %08x flags %08x surface %p\n", hwnd, data->cocoa_window,
           debugstr_window_rects(new_rects), new_style, swp_flags, surface);
 
+    if (!data->cocoa_window && !data->desktop_layer_context &&
+        is_virtual_desktop_child(hwnd) &&
+        desktop_layer_is_hostable(hwnd, &new_rects->visible, FALSE))
+        create_desktop_layer(data, &new_rects->visible, FALSE);
+
+    if (data->desktop_layer_context)
+    {
+        data->on_screen = (new_style & WS_VISIBLE) && !(new_style & WS_MINIMIZE);
+        sync_desktop_layer(data);
+    }
+
+    /* A window whose client area is a D3D/DXMT drawable does not repaint its
+     * non-client area through the ordinary window surface path after a
+     * geometry change: the drawable owns the layer content, so the host keeps
+     * drawing the frame from the previous window surface (the fullscreen one
+     * after a fullscreen -> windowed switch).  Repaint the frame explicitly at
+     * the new size; the resulting surface flush republishes it as the base.
+     * WM_NCPAINT is posted instead of calling RedrawWindow() here because this
+     * runs inside the window position update, where a synchronous paint would
+     * re-enter the window manager. */
+    if (data->desktop_layer_context && data->desktop_layer_surface_client &&
+        (new_rects->visible.right - new_rects->visible.left !=
+             old_rects.visible.right - old_rects.visible.left ||
+         new_rects->visible.bottom - new_rects->visible.top !=
+             old_rects.visible.bottom - old_rects.visible.top ||
+         (!was_on_screen && data->on_screen) ||
+         (swp_flags & (SWP_FRAMECHANGED | SWP_STATECHANGED))))
+    {
+        if (getenv("VD_TRACE_SURFACE"))
+            fprintf(stderr, "VDTRACE base repaint hwnd=%p visible=%d,%d %ux%u -> %d,%d %ux%u "
+                    "flags=%#x\n", (void *)hwnd,
+                    old_rects.visible.left, old_rects.visible.top,
+                    (unsigned int)(old_rects.visible.right - old_rects.visible.left),
+                    (unsigned int)(old_rects.visible.bottom - old_rects.visible.top),
+                    new_rects->visible.left, new_rects->visible.top,
+                    (unsigned int)(new_rects->visible.right - new_rects->visible.left),
+                    (unsigned int)(new_rects->visible.bottom - new_rects->visible.top),
+                    (unsigned int)swp_flags);
+        NtUserPostMessage(hwnd, WM_NCPAINT, 1, 0);
+    }
+
     if (!data->cocoa_window) goto done;
+
+    if (virtual_desktop_hwnd && hwnd == virtual_desktop_hwnd)
+    {
+        /* The desktop layer bounds changed (possibly only its scale when it
+         * moved between Retina and non-Retina screens): re-place the hosted
+         * child layers relative to the new bounds. */
+        macdrv_host_layer_update_all();
+    }
 
     if (data->on_screen)
     {
@@ -1693,6 +3935,35 @@ void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event)
     BOOL being_dragged;
 
     if (!hwnd) return;
+    if (virtual_desktop_hwnd && hwnd == virtual_desktop_hwnd)
+    {
+        /* The desktop window is deliberately placed on another screen than
+         * the one its Win32 coordinates point at.  Its guest resolution is
+         * fixed; a user move/resize/zoom only changes the Cocoa frame and
+         * the content scale, never the Win32 window. */
+        struct macdrv_win_data *data;
+
+        /* A frame event generated by our own macdrv_set_cocoa_window_frame()
+         * (skip_size_move_loop) echoes a frame we already know about; do not
+         * let an AppKit-adjusted echo overwrite the remembered user frame. */
+        if (event->window_frame_changed.skip_size_move_loop)
+        {
+            macdrv_host_layer_update_all();
+            return;
+        }
+
+        if ((data = get_win_data(hwnd)))
+        {
+            /* Ignore frame changes while minimized/animating: AppKit can
+             * report the Dock frame here, and storing it would make the
+             * window jump to that frame after deminiaturizing. */
+            if (!data->minimized)
+                virtual_desktop_set_frame(&event->window_frame_changed.frame);
+            release_win_data(data);
+        }
+        macdrv_host_layer_update_all();
+        return;
+    }
     if (!(data = get_win_data(hwnd))) return;
     if (!data->on_screen || data->minimized)
     {
@@ -1753,6 +4024,10 @@ void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event)
 
     if (!hwnd) return;
 
+    /* Remember the focused virtual desktop child (possibly in this process)
+     * so the desktop process can restore it after a Cocoa menu action. */
+    macdrv_note_virtual_desktop_focus(hwnd);
+
     TRACE("win %p/%p serial %lu enabled %d visible %d style %08x focus %p active %p fg %p\n",
           hwnd, event->window, event->window_got_focus.serial, NtUserIsWindowEnabled(hwnd),
           NtUserIsWindowVisible(hwnd), style, get_focus(), get_active_window(), NtUserGetForegroundWindow());
@@ -1797,6 +4072,7 @@ void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event)
 void macdrv_app_activated(void)
 {
     TRACE("\n");
+    macdrv_resume_virtual_desktop_cursor();
     macdrv_UpdateClipboard();
 }
 
@@ -1808,6 +4084,7 @@ void macdrv_app_activated(void)
  */
 void macdrv_app_deactivated(void)
 {
+    macdrv_suspend_virtual_desktop_cursor();
     NtUserClipCursor(NULL);
 
     if (get_active_window() == NtUserGetForegroundWindow())
@@ -1849,6 +4126,8 @@ void macdrv_window_did_minimize(HWND hwnd)
 {
     TRACE("win %p\n", hwnd);
 
+    desktop_layers_window_changed(hwnd);
+
     /* If all our windows are minimized, disable cursor clipping. */
     if (!macdrv_is_any_wine_window_visible())
         NtUserClipCursor(NULL);
@@ -1866,6 +4145,8 @@ void macdrv_window_did_unminimize(HWND hwnd)
     unsigned int style;
 
     TRACE("win %p\n", hwnd);
+
+    desktop_layers_window_changed(hwnd);
 
     if (!(data = get_win_data(hwnd))) return;
     if (!data->minimized) goto done;

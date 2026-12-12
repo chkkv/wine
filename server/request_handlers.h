@@ -152,6 +152,11 @@ DECL_HANDLER(set_named_pipe_info);
 DECL_HANDLER(create_window);
 DECL_HANDLER(destroy_window);
 DECL_HANDLER(get_desktop_window);
+DECL_HANDLER(set_desktop_layer);
+DECL_HANDLER(set_desktop_layer_surface);
+DECL_HANDLER(set_desktop_layer_damage);
+DECL_HANDLER(set_desktop_layer_base_surface);
+DECL_HANDLER(get_desktop_layers);
 DECL_HANDLER(set_window_owner);
 DECL_HANDLER(get_window_info);
 DECL_HANDLER(init_window_info);
@@ -462,6 +467,11 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_create_window,
     (req_handler)req_destroy_window,
     (req_handler)req_get_desktop_window,
+    (req_handler)req_set_desktop_layer,
+    (req_handler)req_set_desktop_layer_surface,
+    (req_handler)req_set_desktop_layer_damage,
+    (req_handler)req_set_desktop_layer_base_surface,
+    (req_handler)req_get_desktop_layers,
     (req_handler)req_set_window_owner,
     (req_handler)req_get_window_info,
     (req_handler)req_init_window_info,
@@ -1496,6 +1506,62 @@ C_ASSERT( sizeof(struct get_desktop_window_request) == 16 );
 C_ASSERT( offsetof(struct get_desktop_window_reply, top_window) == 8 );
 C_ASSERT( offsetof(struct get_desktop_window_reply, msg_window) == 12 );
 C_ASSERT( sizeof(struct get_desktop_window_reply) == 16 );
+C_ASSERT( offsetof(struct set_desktop_layer_request, desktop) == 12 );
+C_ASSERT( offsetof(struct set_desktop_layer_request, child) == 16 );
+C_ASSERT( offsetof(struct set_desktop_layer_request, context_id) == 20 );
+C_ASSERT( offsetof(struct set_desktop_layer_request, rect) == 24 );
+C_ASSERT( offsetof(struct set_desktop_layer_request, z_order) == 40 );
+C_ASSERT( offsetof(struct set_desktop_layer_request, flags) == 44 );
+C_ASSERT( offsetof(struct set_desktop_layer_request, refresh) == 48 );
+C_ASSERT( sizeof(struct set_desktop_layer_request) == 56 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, desktop) == 12 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, child) == 16 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_id) == 20 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_width) == 24 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_height) == 28 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_stride) == 32 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_format) == 36 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_x) == 40 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_y) == 44 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_dest_width) == 48 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_dest_height) == 52 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_opaque) == 56 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_request, surface_seq) == 60 );
+C_ASSERT( sizeof(struct set_desktop_layer_surface_request) == 64 );
+C_ASSERT( offsetof(struct set_desktop_layer_surface_reply, surface_seq) == 8 );
+C_ASSERT( sizeof(struct set_desktop_layer_surface_reply) == 16 );
+C_ASSERT( offsetof(struct set_desktop_layer_damage_request, desktop) == 12 );
+C_ASSERT( offsetof(struct set_desktop_layer_damage_request, child) == 16 );
+C_ASSERT( offsetof(struct set_desktop_layer_damage_request, surface_id) == 20 );
+C_ASSERT( offsetof(struct set_desktop_layer_damage_request, surface_slot) == 24 );
+C_ASSERT( offsetof(struct set_desktop_layer_damage_request, surface_seq) == 28 );
+C_ASSERT( offsetof(struct set_desktop_layer_damage_request, damage_x) == 32 );
+C_ASSERT( offsetof(struct set_desktop_layer_damage_request, damage_y) == 36 );
+C_ASSERT( offsetof(struct set_desktop_layer_damage_request, damage_width) == 40 );
+C_ASSERT( offsetof(struct set_desktop_layer_damage_request, damage_height) == 44 );
+C_ASSERT( sizeof(struct set_desktop_layer_damage_request) == 48 );
+C_ASSERT( offsetof(struct set_desktop_layer_base_surface_request, desktop) == 12 );
+C_ASSERT( offsetof(struct set_desktop_layer_base_surface_request, child) == 16 );
+C_ASSERT( offsetof(struct set_desktop_layer_base_surface_request, surface_id) == 20 );
+C_ASSERT( offsetof(struct set_desktop_layer_base_surface_request, surface_width) == 24 );
+C_ASSERT( offsetof(struct set_desktop_layer_base_surface_request, surface_height) == 28 );
+C_ASSERT( offsetof(struct set_desktop_layer_base_surface_request, surface_stride) == 32 );
+C_ASSERT( offsetof(struct set_desktop_layer_base_surface_request, surface_format) == 36 );
+C_ASSERT( offsetof(struct set_desktop_layer_base_surface_request, surface_dest_width) == 40 );
+C_ASSERT( offsetof(struct set_desktop_layer_base_surface_request, surface_dest_height) == 44 );
+C_ASSERT( offsetof(struct set_desktop_layer_base_surface_request, surface_opaque) == 48 );
+C_ASSERT( offsetof(struct set_desktop_layer_base_surface_request, surface_seq) == 52 );
+C_ASSERT( sizeof(struct set_desktop_layer_base_surface_request) == 56 );
+C_ASSERT( offsetof(struct set_desktop_layer_base_surface_reply, surface_seq) == 8 );
+C_ASSERT( sizeof(struct set_desktop_layer_base_surface_reply) == 16 );
+C_ASSERT( offsetof(struct get_desktop_layers_request, desktop) == 12 );
+C_ASSERT( offsetof(struct get_desktop_layers_request, since_seq) == 16 );
+C_ASSERT( offsetof(struct get_desktop_layers_request, offset) == 20 );
+C_ASSERT( offsetof(struct get_desktop_layers_request, count) == 24 );
+C_ASSERT( sizeof(struct get_desktop_layers_request) == 32 );
+C_ASSERT( offsetof(struct get_desktop_layers_reply, seq) == 8 );
+C_ASSERT( offsetof(struct get_desktop_layers_reply, total) == 12 );
+C_ASSERT( sizeof(struct get_desktop_layers_reply) == 16 );
 C_ASSERT( offsetof(struct set_window_owner_request, handle) == 12 );
 C_ASSERT( offsetof(struct set_window_owner_request, owner) == 16 );
 C_ASSERT( sizeof(struct set_window_owner_request) == 24 );
@@ -1677,9 +1743,11 @@ C_ASSERT( offsetof(struct enum_winstation_reply, count) == 8 );
 C_ASSERT( offsetof(struct enum_winstation_reply, total) == 12 );
 C_ASSERT( sizeof(struct enum_winstation_reply) == 16 );
 C_ASSERT( offsetof(struct create_desktop_request, flags) == 12 );
-C_ASSERT( offsetof(struct create_desktop_request, access) == 16 );
-C_ASSERT( offsetof(struct create_desktop_request, attributes) == 20 );
-C_ASSERT( sizeof(struct create_desktop_request) == 24 );
+C_ASSERT( offsetof(struct create_desktop_request, width) == 16 );
+C_ASSERT( offsetof(struct create_desktop_request, height) == 20 );
+C_ASSERT( offsetof(struct create_desktop_request, access) == 24 );
+C_ASSERT( offsetof(struct create_desktop_request, attributes) == 28 );
+C_ASSERT( sizeof(struct create_desktop_request) == 32 );
 C_ASSERT( offsetof(struct create_desktop_reply, handle) == 8 );
 C_ASSERT( sizeof(struct create_desktop_reply) == 16 );
 C_ASSERT( offsetof(struct open_desktop_request, winsta) == 12 );
@@ -2316,7 +2384,8 @@ C_ASSERT( offsetof(struct get_inproc_sync_fd_request, handle) == 12 );
 C_ASSERT( sizeof(struct get_inproc_sync_fd_request) == 16 );
 C_ASSERT( offsetof(struct get_inproc_sync_fd_reply, type) == 8 );
 C_ASSERT( offsetof(struct get_inproc_sync_fd_reply, access) == 12 );
-C_ASSERT( sizeof(struct get_inproc_sync_fd_reply) == 16 );
+C_ASSERT( offsetof(struct get_inproc_sync_fd_reply, shm_idx) == 16 );
+C_ASSERT( sizeof(struct get_inproc_sync_fd_reply) == 24 );
 C_ASSERT( sizeof(struct get_inproc_alert_fd_request) == 16 );
 C_ASSERT( offsetof(struct get_inproc_alert_fd_reply, handle) == 8 );
 C_ASSERT( sizeof(struct get_inproc_alert_fd_reply) == 16 );

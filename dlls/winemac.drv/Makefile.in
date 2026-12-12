@@ -1,7 +1,7 @@
 MODULE    = winemac.drv
 UNIXLIB   = winemac.so
 IMPORTS   = uuid rpcrt4 user32 gdi32 win32u
-DELAYIMPORTS = ole32 shell32 imm32
+DELAYIMPORTS = advapi32 ole32 shell32 imm32
 UNIX_LIBS    = \
 	-lwin32u \
 	-framework AppKit \
@@ -9,7 +9,10 @@ UNIX_LIBS    = \
 	-framework CoreVideo \
 	-framework Foundation \
 	-framework IOKit \
+	-framework IOSurface \
 	-framework Metal \
+	-weak_framework MetalFX \
+	-framework CoreText \
 	-framework OpenGL \
 	-framework QuartzCore \
 	-framework Security \
@@ -27,6 +30,8 @@ SOURCES = \
 	cocoa_opengl.m \
 	cocoa_status_item.m \
 	cocoa_window.m \
+	d3dmetal.c \
+	d3dmetal_objc.m \
 	display.c \
 	dllmain.c \
 	event.c \
@@ -38,6 +43,10 @@ SOURCES = \
 	opengl.c \
 	surface.c \
 	systray.c \
+	vd_layer_host.c \
+	vd_layer_producer.c \
+	vd_metal_host.m \
+	vd_ime.c \
 	vulkan.c \
 	window.c \
 	winemac.rc

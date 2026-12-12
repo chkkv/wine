@@ -2523,6 +2523,11 @@ static NTSTATUS pulse_midi_get_driver(void *args)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS pulse_wait_default_device_change(void *args)
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     pulse_process_attach,
@@ -2562,6 +2567,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     pulse_not_implemented,
     pulse_not_implemented,
     pulse_not_implemented,
+    pulse_wait_default_device_change,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
@@ -3059,6 +3065,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     pulse_not_implemented,
     pulse_not_implemented,
     pulse_not_implemented,
+    pulse_wait_default_device_change,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == funcs_count);

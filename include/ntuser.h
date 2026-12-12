@@ -656,6 +656,22 @@ enum wine_internal_message
     WM_WINE_LAST_DRIVER_MSG = 0x80001fff
 };
 
+/* Virtual desktop layer notification, delivered to the desktop window thread as a
+ * driver message (it is intercepted by win32u and dispatched to the USER driver,
+ * never to the application window procedure).  wparam carries the layer change
+ * sequence; the driver queries get_desktop_layers to retrieve the layers. */
+#define WM_WINE_DESKTOP_LAYER_CHANGED (WM_WINE_FIRST_DRIVER_MSG + 0x100)
+/* Cross-process focus restore for the virtual desktop.  A process which owns
+ * the Cocoa window (and therefore the menu bar) posts this driver message to
+ * the last focused child of a virtual desktop.  win32u dispatches it to the
+ * USER driver on the thread which owns the child, which is the only thread
+ * that can set the child's keyboard focus (SetFocus is rejected for a window
+ * owned by another thread).  wparam is the focus window, lparam its top-level
+ * root. */
+#define WM_WINE_RESTORE_FOCUS         (WM_WINE_FIRST_DRIVER_MSG + 0x101)
+#define DESKTOP_LAYER_FLAG_VISIBLE    0x01  /* layer is visible */
+#define DESKTOP_LAYER_FLAG_REMOVE     0x02  /* layer registration is being removed */
+
 /* internal IME message */
 #define WM_IME_INTERNAL 0x287
 #define IME_INTERNAL_ACTIVATE   0x17

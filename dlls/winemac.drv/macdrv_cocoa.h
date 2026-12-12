@@ -67,6 +67,7 @@
 #include <stdbool.h>
 
 #include "macdrv_res.h"
+#include "vd_layer_surface.h"
 
 
 /* Must match the values of Cocoa's NSDragOperation enum. */
@@ -208,6 +209,16 @@ extern bool macdrv_using_input_method(void);
 extern void macdrv_set_mouse_capture_window(macdrv_window window);
 extern void macdrv_set_cocoa_retina_mode(bool new_mode);
 
+/* virtual desktop IME: the Cocoa window of the desktop process is the only
+ * native text input client, so the Win32 thread forwards each key through the
+ * native input method and the resulting text to the focused child window's
+ * process.  The Cocoa main thread must not make Wine calls; it only stores the
+ * latest text update, which the Win32 thread publishes afterwards. */
+extern void macdrv_virtual_desktop_ime_store(CFStringRef text, int complete,
+                                             int cursor_begin, int cursor_end);
+extern int macdrv_virtual_desktop_ime_caret(CGRect *rect);
+extern void macdrv_reset_virtual_desktop_ime(void);
+
 
 /* cursor */
 extern void macdrv_set_cursor(CFStringRef name, CFArrayRef frames);
@@ -266,12 +277,30 @@ extern void macdrv_free_adapters(struct macdrv_adapter* adapters);
 extern int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** monitors, int* count);
 extern void macdrv_free_monitors(struct macdrv_monitor* monitors, int monitor_count);
 
+/* Virtual desktop (see docs/virtual-desktop-compositor.md).  The screen
+ * rectangle is in Wine window coordinates; index 0 is the primary screen and
+ * index 1 (when present) is used for the virtual desktop window. */
+extern CGRect macdrv_get_virtual_desktop_screen_rect(void);
+
+/* Main-thread wrappers around the CAContext layer producer. */
+extern uint32_t macdrv_create_virtual_desktop_layer(double contents_scale);
+extern int macdrv_update_virtual_desktop_layer_pixels(uint32_t context_id, const void *pixels,
+                                                      size_t stride, unsigned int width,
+                                                      unsigned int height, int opaque,
+                                                      const struct vd_layer_damage *damage,
+                                                      int full_frame,
+                                                      struct vd_layer_surface_info *surface);
+extern void macdrv_update_virtual_desktop_layer(uint32_t context_id, CGImageRef image, CGRect bounds);
+extern void macdrv_update_virtual_desktop_layer_scale(double contents_scale);
+extern void macdrv_destroy_virtual_desktop_layer(uint32_t context_id);
+
 
 /* event */
 enum {
     APP_ACTIVATED,
     APP_DEACTIVATED,
     APP_QUIT_REQUESTED,
+    CLIENT_SURFACE_PRESENTED, /* GPTK */
     DISPLAYS_CHANGED,
     HOTKEY_PRESS,
     IM_SET_TEXT,
@@ -302,6 +331,7 @@ enum {
     WINDOW_MINIMIZE_REQUESTED,
     WINDOW_RESIZE_ENDED,
     WINDOW_RESTORE_REQUESTED,
+    RESTORE_FOCUS,
     NUM_EVENT_TYPES
 };
 
@@ -323,6 +353,9 @@ typedef struct macdrv_event {
         struct {
             int reason;
         }                                           app_quit_requested;
+        struct {
+            void           *client_surface;
+        }                                           client_surface_presented;
         struct {
             bool activating;
         }                                           displays_changed;
@@ -355,6 +388,7 @@ typedef struct macdrv_event {
             bool            pressed;
             int             x;
             int             y;
+            CGEventFlags    modifiers;
             unsigned long   time_ms;
         }                                           mouse_button;
         struct {
@@ -457,6 +491,11 @@ extern int macdrv_copy_event_from_queue(macdrv_event_queue queue,
         macdrv_event_mask mask, macdrv_event **event);
 extern void macdrv_release_event(macdrv_event *event);
 
+/* Restore the Win32 keyboard focus to the last virtual desktop child after a
+ * Cocoa menu action.  The action posts RESTORE_FOCUS; this runs on the Win32
+ * thread and never calls wineserver from the Cocoa main thread. */
+extern void *macdrv_virtual_desktop_focus_target(void);
+
 extern macdrv_query* macdrv_create_query(void);
 extern macdrv_query* macdrv_retain_query(macdrv_query *query);
 extern void macdrv_release_query(macdrv_query *query);
@@ -507,6 +546,11 @@ extern void macdrv_hide_cocoa_window(macdrv_window w);
 extern void macdrv_set_cocoa_window_frame(macdrv_window w, const CGRect* new_frame);
 extern void macdrv_get_cocoa_window_frame(macdrv_window w, CGRect* out_frame);
 extern void macdrv_set_cocoa_parent_window(macdrv_window w, macdrv_window parent);
+extern void macdrv_set_cocoa_window_virtual_desktop(macdrv_window w);
+/* Guest resolution of the virtual desktop, in Win32 device pixels.  Keeps
+ * the window's content aspect ratio equal to it and makes the green button
+ * perform an equal-aspect zoom instead of entering a separate full screen. */
+extern void macdrv_set_cocoa_window_virtual_desktop_size(macdrv_window w, CGSize size);
 extern void macdrv_window_set_color_image(macdrv_window w, CGImageRef image, CGRect rect, CGRect dirty);
 extern void macdrv_window_set_shape_image(macdrv_window w, CGImageRef image);
 extern void macdrv_set_window_shape(macdrv_window w, const CGRect *rects, int count);
@@ -520,6 +564,12 @@ extern void macdrv_dispose_view(macdrv_view v);
 extern void macdrv_set_view_frame(macdrv_view v, CGRect rect);
 extern void macdrv_set_view_superview(macdrv_view v, macdrv_view s, macdrv_window w, macdrv_view p, macdrv_view n);
 extern void macdrv_set_view_hidden(macdrv_view v, bool hidden);
+extern int macdrv_attach_client_surface_layer(macdrv_view v, uint32_t context_id, CGRect frame,
+                                             double scale, int visible);
+extern void macdrv_detach_client_surface_layer(macdrv_view v);
+extern void macdrv_client_surface_layer_changed(macdrv_view v);
+extern void macdrv_set_view_client_surface(macdrv_view v, void *client_surface);
+extern void *macdrv_get_view_client_surface(macdrv_view v);
 extern void macdrv_add_view_opengl_context(macdrv_view v, macdrv_opengl_context c);
 extern void macdrv_remove_view_opengl_context(macdrv_view v, macdrv_opengl_context c);
 extern macdrv_metal_device macdrv_create_metal_device(void);
@@ -527,6 +577,14 @@ extern void macdrv_release_metal_device(macdrv_metal_device d);
 extern macdrv_metal_view macdrv_view_create_metal_view(macdrv_view v, macdrv_metal_device d);
 extern macdrv_metal_layer macdrv_view_get_metal_layer(macdrv_metal_view v);
 extern void macdrv_view_release_metal_view(macdrv_metal_view v);
+extern void *macdrv_get_view_d3dmetal_client_surface(macdrv_view v);
+extern void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface);
+extern void macdrv_client_surface_set_drawable_surface(void *client_surface, uint32_t surface_id,
+                                                       unsigned int width, unsigned int height,
+                                                       unsigned int stride, unsigned int format,
+                                                       unsigned int copy_serial, uint64_t copy_hash,
+                                                       uint32_t copy_pixel_tl, uint32_t copy_pixel_center);
+extern void macdrv_client_surface_publish_drawable(void *client_surface);
 extern bool macdrv_get_view_backing_size(macdrv_view v, int backing_size[2]);
 extern void macdrv_set_view_backing_size(macdrv_view v, const int backing_size[2]);
 extern uint32_t macdrv_window_background_color(void);
@@ -572,5 +630,7 @@ extern void macdrv_set_status_item_tooltip(macdrv_status_item s, CFStringRef cft
 extern pthread_mutex_t ime_composition_rect_mutex;
 extern CGRect ime_composition_rect;
 extern void macdrv_clear_ime_text(void);
+
+extern void macdrv_add_remote_layer(void *window, uint32_t context_id, CGRect frame);
 
 #endif  /* __WINE_MACDRV_COCOA_H */

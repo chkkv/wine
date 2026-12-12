@@ -124,6 +124,7 @@ enum {
     - (NSPoint) flippedMouseLocation:(NSPoint)point;
 
     - (WineWindow*) frontWineWindow;
+    - (void) setCursorObject:(NSCursor*)newCursor;
     - (void) adjustWindowLevels;
     - (void) updateFullscreenWindows;
 
@@ -144,6 +145,9 @@ enum {
 
 
 void OnMainThreadAsync(dispatch_block_t block);
+
+/* Rounded rectangle path used for macOS-style icons and window previews. */
+CGPathRef macdrv_create_rounded_rect_path(CGRect rect, CGFloat radius);
 
 void LogError(const char* func, NSString* format, ...);
 void LogErrorv(const char* func, NSString* format, va_list args);

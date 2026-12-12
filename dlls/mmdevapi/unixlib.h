@@ -350,5 +350,6 @@ enum unix_funcs
     midi_in_message,
     midi_notify_wait,
     aux_message,
+    wait_default_device_change,
     funcs_count
 };

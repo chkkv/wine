@@ -2618,6 +2618,15 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
                 is_current_thread_window( next ))
                 msg->hwnd = window_from_point( next, msg->pt, &hittest, TRUE );
         }
+        /* A virtual desktop window is a real, visible window which covers the
+         * whole desktop and receives clicks on areas without any child.  The
+         * hit test above only looks for children, so keep the desktop window
+         * itself as the target in that case. */
+        if (!msg->hwnd && orig == get_desktop_window() && is_window_visible( orig ))
+        {
+            msg->hwnd = orig;
+            hittest = HTCLIENT;
+        }
     }
 
     if (!msg->hwnd || !is_current_thread_window( msg->hwnd ))
@@ -2800,9 +2809,14 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
          */
         send_parent_notify( msg->hwnd, msg->message, 0, msg->pt );
 
-        /* Activate the window if needed */
+        /* Activate the window if needed.  The per-thread active window is
+         * not enough for a virtual desktop: the window under the cursor may
+         * belong to a process which is not the foreground thread (e.g. the
+         * desktop window itself), so also compare with the real foreground
+         * window. */
 
-        if (msg->hwnd != info.hwndActive)
+        if (msg->hwnd != info.hwndActive ||
+            NtUserGetForegroundWindow() != NtUserGetAncestor( msg->hwnd, GA_ROOT ))
         {
             HWND hwndTop = NtUserGetAncestor( msg->hwnd, GA_ROOT );
 

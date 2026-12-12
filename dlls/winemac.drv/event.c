@@ -45,6 +45,7 @@ static const char *dbgstr_event(int type)
         "APP_ACTIVATED",
         "APP_DEACTIVATED",
         "APP_QUIT_REQUESTED",
+        "CLIENT_SURFACE_PRESENTED",
         "DISPLAYS_CHANGED",
         "HOTKEY_PRESS",
         "IM_SET_TEXT",
@@ -75,6 +76,7 @@ static const char *dbgstr_event(int type)
         "WINDOW_MINIMIZE_REQUESTED",
         "WINDOW_RESIZE_ENDED",
         "WINDOW_RESTORE_REQUESTED",
+        "RESTORE_FOCUS",
     };
     C_ASSERT(ARRAYSIZE(event_names) == NUM_EVENT_TYPES);
 
@@ -119,6 +121,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
         event_mask |= event_mask_for_type(APP_ACTIVATED);
         event_mask |= event_mask_for_type(APP_DEACTIVATED);
         event_mask |= event_mask_for_type(APP_QUIT_REQUESTED);
+        event_mask |= event_mask_for_type(CLIENT_SURFACE_PRESENTED);
         event_mask |= event_mask_for_type(DISPLAYS_CHANGED);
         event_mask |= event_mask_for_type(IM_SET_TEXT);
         event_mask |= event_mask_for_type(LOST_PASTEBOARD_OWNERSHIP);
@@ -128,6 +131,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
         event_mask |= event_mask_for_type(WINDOW_FRAME_CHANGED);
         event_mask |= event_mask_for_type(WINDOW_GOT_FOCUS);
         event_mask |= event_mask_for_type(WINDOW_LOST_FOCUS);
+        event_mask |= event_mask_for_type(RESTORE_FOCUS);
     }
 
     if (mask & QS_SENDMESSAGE)
@@ -298,6 +302,11 @@ BOOL macdrv_SetIMECompositionRect(HWND hwnd, RECT rect)
     pthread_mutex_lock(&ime_composition_rect_mutex);
     ime_composition_rect = cgrect_from_rect(rect);
     pthread_mutex_unlock(&ime_composition_rect_mutex);
+    /* The focused child lives in another process in a virtual desktop; it
+     * publishes its caret so the desktop process can place the candidate
+     * window over it. */
+    if (macdrv_is_virtual_desktop())
+        macdrv_virtual_desktop_publish_caret(hwnd, &rect);
     return TRUE;
 }
 
@@ -393,6 +402,9 @@ void macdrv_handle_event(const macdrv_event *event)
     case APP_QUIT_REQUESTED:
         macdrv_app_quit_requested(event);
         break;
+    case CLIENT_SURFACE_PRESENTED:
+        macdrv_client_surface_presented(event);
+        break;
     case DISPLAYS_CHANGED:
         macdrv_displays_changed(event);
         break;
@@ -477,6 +489,9 @@ void macdrv_handle_event(const macdrv_event *event)
     case WINDOW_RESTORE_REQUESTED:
         macdrv_window_restore_requested(hwnd, event);
         break;
+    case RESTORE_FOCUS:
+        macdrv_restore_virtual_desktop_focus();
+        break;
     default:
         TRACE("    ignoring\n");
         break;
@@ -519,6 +534,13 @@ BOOL macdrv_ProcessEvents(DWORD mask)
         macdrv_handle_event(event);
         macdrv_release_event(event);
     }
+
+    /* Consistency net for the desktop layer registry: if a
+     * WM_WINE_DESKTOP_LAYER_CHANGED notification were lost, the host would
+     * keep compositing the last surface sequence it saw.  Re-read the server
+     * state once per second from this (Win32) thread.  Skip it while a driver
+     * event is being handled (nested message processing). */
+    if (!data->current_event) macdrv_maybe_resync_desktop_layers();
 
     if (count) TRACE("processed %d events\n", count);
     return mask == QS_ALLINPUT && !check_fd_events(macdrv_get_event_queue_fd(data->queue), POLLIN);

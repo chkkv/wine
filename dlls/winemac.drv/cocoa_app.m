@@ -22,6 +22,12 @@
 #import "cocoa_cursorclipping.h"
 #import "cocoa_event.h"
 #import "cocoa_window.h"
+#include "macdrv_cocoa.h"
+#include "vd_layer_host.h"
+
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <strings.h>
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
@@ -73,6 +79,264 @@ static NSString* WineLocalizedString(unsigned int stringID)
 }
 
 
+/* Windows icons come in two flavours that don't match macOS: square images
+ * without the transparent margin used by native icons, and logos drawn on a
+ * transparent background.  The former are clipped to a rounded rectangle,
+ * the latter are placed on a rounded card.  Icons that already are rounded
+ * cards are left untouched. */
+
+#define ICON_CONTENT_SCALE   0.805
+#define ICON_CORNER_RADIUS   0.225
+#define ICON_ARTWORK_SCALE   0.75
+#define ICON_MIN_CANVAS      256
+
+enum icon_style
+{
+    ICON_STYLE_CARD,      /* already a rounded card with native padding */
+    ICON_STYLE_OVERSIZED, /* rounded card that fills the whole canvas */
+    ICON_STYLE_OPAQUE,    /* opaque square, clip to a rounded rectangle */
+    ICON_STYLE_ARTWORK,   /* logo on a transparent background, add a card */
+};
+
+struct icon_analysis
+{
+    enum icon_style style;
+    CGFloat red, green, blue, luminance;
+};
+
+static BOOL use_rounded_icons(void)
+{
+    static int rounded = -1;
+
+    if (rounded == -1)
+    {
+        const char *style = getenv("WINE_MAC_ICON_STYLE");
+
+        rounded = !style || !*style ||
+                  (strcasecmp(style, "native") && strcasecmp(style, "off") &&
+                   strcasecmp(style, "none"));
+    }
+    return rounded;
+}
+
+typedef CGPathRef (*continuous_rounded_rect_func)(CGRect rect, CGFloat corner_width,
+                                                  CGFloat corner_height,
+                                                  const CGAffineTransform *transform);
+
+CGPathRef macdrv_create_rounded_rect_path(CGRect rect, CGFloat radius)
+{
+    static continuous_rounded_rect_func continuous_rounded_rect;
+    static dispatch_once_t once;
+
+    /* CGPathCreateWithContinuousRoundedRect() only exists on macOS 13 and
+     * later, but it produces the squircle shape used by native icons.  Look
+     * it up at runtime and fall back to a plain rounded rectangle. */
+    dispatch_once(&once, ^{
+        void *handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+                              RTLD_LAZY | RTLD_LOCAL);
+        if (handle)
+            continuous_rounded_rect = (continuous_rounded_rect_func)dlsym(handle,
+                                                    "CGPathCreateWithContinuousRoundedRect");
+    });
+
+    if (continuous_rounded_rect)
+        return continuous_rounded_rect(rect, radius, radius, NULL);
+    return CGPathCreateWithRoundedRect(rect, radius, radius, NULL);
+}
+
+/* Classify an icon by looking at its alpha channel and average colour. */
+static BOOL analyze_icon(CGImageRef image, struct icon_analysis *analysis)
+{
+    size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    size_t sample_width, sample_height, stride, x, y;
+    size_t opaque = 0, edge_total, edge_opaque = 0;
+    size_t min_x, min_y, max_x = 0, max_y = 0;
+    unsigned long long rsum = 0, gsum = 0, bsum = 0, asum = 0;
+    BOOL corner_opaque[4];
+    CGColorSpaceRef color_space;
+    CGContextRef context;
+    unsigned char *data, *pixel;
+    CGFloat coverage;
+
+    if (width < 4 || height < 4) return NO;
+
+    sample_width = MIN(width, (size_t)128);
+    sample_height = MIN(height, (size_t)128);
+    stride = sample_width * 4;
+    min_x = sample_width;
+    min_y = sample_height;
+
+    if (!(data = calloc(sample_height, stride))) return NO;
+    if (!(color_space = CGColorSpaceCreateDeviceRGB())) { free(data); return NO; }
+
+    context = CGBitmapContextCreate(data, sample_width, sample_height, 8, stride, color_space,
+                                    kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(color_space);
+    if (!context)
+    {
+        free(data);
+        return NO;
+    }
+
+    CGContextSetInterpolationQuality(context, kCGInterpolationNone);
+    CGContextDrawImage(context, CGRectMake(0, 0, sample_width, sample_height), image);
+    CGContextRelease(context);
+
+    for (y = 0; y < sample_height; y++)
+    {
+        for (x = 0; x < sample_width; x++)
+        {
+            pixel = data + (y * sample_width + x) * 4;
+            if (pixel[3] < 16) continue;
+
+            opaque++;
+            if (x < min_x) min_x = x;
+            if (x > max_x) max_x = x;
+            if (y < min_y) min_y = y;
+            if (y > max_y) max_y = y;
+            /* pixel[] is premultiplied alpha, so summing it and dividing
+             * by the total alpha gives the alpha-weighted average colour. */
+            rsum += pixel[0];
+            gsum += pixel[1];
+            bsum += pixel[2];
+            asum += pixel[3];
+
+            if (y == 0 || y == sample_height - 1 || x == 0 || x == sample_width - 1)
+                edge_opaque++;
+        }
+    }
+
+    corner_opaque[0] = data[3] >= 16;
+    corner_opaque[1] = data[(sample_width - 1) * 4 + 3] >= 16;
+    corner_opaque[2] = data[(sample_height - 1) * stride + 3] >= 16;
+    corner_opaque[3] = data[(sample_height - 1) * stride + (sample_width - 1) * 4 + 3] >= 16;
+
+    free(data);
+
+    if (!opaque || !asum) return NO;
+
+    analysis->red = (CGFloat)rsum / asum;
+    analysis->green = (CGFloat)gsum / asum;
+    analysis->blue = (CGFloat)bsum / asum;
+    analysis->luminance = 0.2126 * analysis->red + 0.7152 * analysis->green +
+                          0.0722 * analysis->blue;
+
+    edge_total = 2 * sample_width + 2 * sample_height;
+    coverage = (CGFloat)edge_opaque / (CGFloat)edge_total;
+
+    if (corner_opaque[0] && corner_opaque[1] && corner_opaque[2] && corner_opaque[3])
+        analysis->style = ICON_STYLE_OPAQUE;
+    else if (coverage > 0.6 &&
+             max_x - min_x + 1 > sample_width * 0.9 &&
+             max_y - min_y + 1 > sample_height * 0.9)
+    {
+        /* Native icons leave about 10% transparent padding around the card.
+         * Windows icons often fill the canvas completely, which makes them
+         * look oversized next to native apps. */
+        if (max_x - min_x + 1 > sample_width * 0.94 ||
+            max_y - min_y + 1 > sample_height * 0.94)
+            analysis->style = ICON_STYLE_OVERSIZED;
+        else
+            analysis->style = ICON_STYLE_CARD;
+    }
+    else
+        analysis->style = ICON_STYLE_ARTWORK;
+
+    return YES;
+}
+
+static CGImageRef create_styled_icon_image(CGImageRef image,
+                                           const struct icon_analysis *analysis)
+{
+    size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    size_t canvas;
+    CGFloat inset, radius, scale;
+    CGRect content, dest;
+    CGColorSpaceRef color_space;
+    CGContextRef context;
+    CGPathRef path;
+    CGImageRef result;
+
+    if (!width || !height) return CGImageRetain(image);
+
+    /* Render small icons at a canonical size so the rounded corners stay
+     * crisp when the Dock scales them up. */
+    canvas = MAX(MAX(width, height), (size_t)ICON_MIN_CANVAS);
+
+    inset = (CGFloat)canvas * (1.0 - ICON_CONTENT_SCALE) / 2.0;
+    content = CGRectMake(inset, inset, (CGFloat)canvas - 2.0 * inset,
+                         (CGFloat)canvas - 2.0 * inset);
+    radius = CGRectGetWidth(content) * ICON_CORNER_RADIUS;
+
+    color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!color_space) color_space = CGColorSpaceCreateDeviceRGB();
+    if (!color_space) return CGImageRetain(image);
+
+    context = CGBitmapContextCreate(NULL, canvas, canvas, 8, 0, color_space,
+                                    kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(color_space);
+    if (!context) return CGImageRetain(image);
+
+    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+    CGContextSetShouldAntialias(context, true);
+
+    if (analysis->style == ICON_STYLE_ARTWORK)
+    {
+        /* Logos with a transparent background get a light card, or a dark one
+         * when the artwork itself is nearly white. */
+        if (analysis->luminance > 0.82)
+            CGContextSetRGBFillColor(context, 0.13, 0.13, 0.14, 1.0);
+        else
+            CGContextSetRGBFillColor(context,
+                                     analysis->red * 0.12 + 0.88,
+                                     analysis->green * 0.12 + 0.88,
+                                     analysis->blue * 0.12 + 0.88, 1.0);
+
+        path = macdrv_create_rounded_rect_path(content, radius);
+        if (path)
+        {
+            CGContextAddPath(context, path);
+            CGContextFillPath(context);
+            CGPathRelease(path);
+        }
+
+        scale = MIN(CGRectGetWidth(content), CGRectGetHeight(content)) * ICON_ARTWORK_SCALE;
+        scale = MIN(scale / (CGFloat)width, scale / (CGFloat)height);
+        dest = CGRectMake(CGRectGetMidX(content) - (CGFloat)width * scale / 2.0,
+                          CGRectGetMidY(content) - (CGFloat)height * scale / 2.0,
+                          (CGFloat)width * scale, (CGFloat)height * scale);
+    }
+    else
+    {
+        /* Opaque squares need clipping, oversized cards already have their
+         * own rounded alpha shape; both are scaled into the content box. */
+        if (analysis->style == ICON_STYLE_OPAQUE)
+        {
+            path = macdrv_create_rounded_rect_path(content, radius);
+            if (path)
+            {
+                CGContextAddPath(context, path);
+                CGContextClip(context);
+                CGPathRelease(path);
+            }
+        }
+
+        scale = MIN(CGRectGetWidth(content) / (CGFloat)width,
+                    CGRectGetHeight(content) / (CGFloat)height);
+        dest = CGRectMake(CGRectGetMidX(content) - (CGFloat)width * scale / 2.0,
+                          CGRectGetMidY(content) - (CGFloat)height * scale / 2.0,
+                          (CGFloat)width * scale, (CGFloat)height * scale);
+    }
+
+    CGContextDrawImage(context, dest, image);
+
+    result = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+
+    return result ? result : CGImageRetain(image);
+}
+
+
 @implementation WineApplication
 
 @synthesize wineController;
@@ -107,6 +371,14 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) setupObservations;
     - (void) applicationDidBecomeActive:(NSNotification *)notification;
+    - (void) toggleMetalFX:(NSMenuItem*)menuItem;
+    - (void) toggleHUD:(NSMenuItem*)menuItem;
+    - (void) storeVirtualDesktopPreference:(NSString*)key value:(BOOL)value;
+    - (void) postVirtualDesktopFocusRestore;
+    - (void) restoreVirtualDesktopKeyWindow;
+    - (void) logFocusState:(const char*)when;
+    - (void) menuDidEndTracking:(NSNotification*)note;
+    - (BOOL) validateMenuItem:(NSMenuItem*)menuItem;
 
     static void PerformRequest(void *info);
 
@@ -114,6 +386,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
 
 @implementation WineApplicationController
+
 
     @synthesize keyboardType, lastFlagsChanged;
     @synthesize applicationIcon;
@@ -226,6 +499,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         {
             NSMenu* mainMenu;
             NSMenu* submenu;
+            NSMenu* windowMenu;
             NSString* bundleName;
             NSString* title;
             NSMenuItem* item;
@@ -297,12 +571,245 @@ static NSString* WineLocalizedString(unsigned int stringID)
             [item setTitle:WineLocalizedString(STRING_MENU_WINDOW)];
             [item setSubmenu:submenu];
             [mainMenu addItem:item];
+            windowMenu = submenu;
+
+            /* Display menu: optional MetalFX upscaling and the compositor HUD.
+             * Both are only meaningful in the process which hosts the virtual
+             * desktop; validateMenuItem: greys them out in every other process
+             * and in the legacy compositor. */
+            submenu = [[[NSMenu alloc] initWithTitle:@"显示"] autorelease];
+            item = [submenu addItemWithTitle:@"MetalFX 空间超分"
+                                      action:@selector(toggleMetalFX:)
+                               keyEquivalent:@""];
+            [item setTarget:self];
+            [item setState:macdrv_host_layer_metalfx_enabled() ? NSControlStateValueOn :
+                                                                  NSControlStateValueOff];
+            item = [submenu addItemWithTitle:@"Metal HUD（仅桌面窗口）"
+                                      action:@selector(toggleHUD:)
+                               keyEquivalent:@""];
+            [item setTarget:self];
+            [item setState:macdrv_host_layer_hud_enabled() ? NSControlStateValueOn :
+                                                              NSControlStateValueOff];
+            item = [[[NSMenuItem alloc] init] autorelease];
+            [item setTitle:@"显示"];
+            [item setSubmenu:submenu];
+            [mainMenu addItem:item];
 
             [NSApp setMainMenu:mainMenu];
-            [NSApp setWindowsMenu:submenu];
+            [NSApp setWindowsMenu:windowMenu];
 
             [NSApp setApplicationIconImage:self.applicationIcon];
         }
+    }
+
+    /* NSUserDefaults suite shared with vd_metal_host.m.  The choice belongs to
+     * the user, not to a Wine prefix, and the Cocoa menu can persist it
+     * without a wineserver round trip. */
+    /* A menu click can make the desktop window the Cocoa key window and the
+     * server foreground follows it, so the hosted child loses the keyboard.
+     *
+     * This only posts to the event queues of *this* process (eventQueues is a
+     * per-process list), so the Win32 thread which handles RESTORE_FOCUS
+     * forwards the request to the process which owns the remembered child
+     * with WM_WINE_RESTORE_FOCUS.  That process then runs SetFocus on its own
+     * thread, which is the only place where the server accepts a focus change
+     * for that window.
+     *
+     * No wineserver call is made from this Cocoa main-thread path. */
+    /* A key event reaches Wine through the key window's -keyDown:/-keyUp:
+     * methods.  If the menu interaction left no Wine window as the key window,
+     * AppKit has no responder for the key and plays the system alert sound;
+     * no Win32-side focus fix can help in that state.  The virtual desktop
+     * window is the only Cocoa window of the host, so make it key again. */
+    - (void) logFocusState:(const char*)when
+    {
+        NSWindow* key;
+        NSWindow* main;
+        const char* key_class;
+        const char* main_class;
+
+        if (!getenv("VD_TRACE_FOCUS")) return;
+
+        key = [NSApp keyWindow];
+        main = [NSApp mainWindow];
+        key_class = key ? [[key className] UTF8String] : "nil";
+        main_class = main ? [[main className] UTF8String] : "nil";
+        fprintf(stderr, "VDTRACE focus state %s active=%d key=%p(%s) main=%p(%s) "
+                "keyVisible=%d keyCanKey=%d\n",
+                when, [NSApp isActive] ? 1 : 0,
+                key, key_class, main, main_class,
+                key ? [key isVisible] : 0, key ? [key canBecomeKeyWindow] : 0);
+        fflush(stderr);
+    }
+
+    - (void) restoreVirtualDesktopKeyWindow
+    {
+        [self logFocusState:"before-restore-key"];
+
+        for (NSWindow* window in [NSApp windows])
+        {
+            if (![window isKindOfClass:[WineWindow class]]) continue;
+            if (![(WineWindow*)window virtualDesktop]) continue;
+            if (![window isVisible] || [window isMiniaturized]) continue;
+            if (getenv("VD_TRACE_FOCUS"))
+                fprintf(stderr, "VDTRACE focus menu candidate window=%p visible=%d mini=%d key=%d "
+                        "canKey=%d excluded=%d disabled=%d noForeground=%d style=%lx\n",
+                        window, [window isVisible] ? 1 : 0, [window isMiniaturized] ? 1 : 0,
+                        [window isKeyWindow] ? 1 : 0, [window canBecomeKeyWindow] ? 1 : 0,
+                        [window isExcludedFromWindowsMenu] ? 1 : 0,
+                        [(WineWindow*)window disabled] ? 1 : 0,
+                        [(WineWindow*)window noForeground] ? 1 : 0,
+                        (unsigned long)[window styleMask]);
+            if (![window isVisible])
+            {
+                if (getenv("VD_TRACE_FOCUS"))
+                    fprintf(stderr, "VDTRACE focus menu order-front window=%p\n", window);
+                [window orderFront:nil];
+            }
+            if (![window isKeyWindow])
+            {
+                if (getenv("VD_TRACE_FOCUS"))
+                    fprintf(stderr, "VDTRACE focus menu make-key window=%p\n", window);
+                [(WineWindow*)window makeKeyWindowForVirtualDesktop];
+                if (![window isKeyWindow])
+                    [window makeKeyWindow];
+            }
+            break;
+        }
+        [self logFocusState:"after-restore-key"];
+    }
+
+    - (void) postVirtualDesktopFocusRestore
+    {
+        macdrv_event* event;
+
+        [self logFocusState:"post-restore-enter"];
+
+        /* Re-arm Cocoa key delivery first: without a key window the KEY_PRESS
+         * events never reach macdrv_send_keyboard_input() at all. */
+        [self restoreVirtualDesktopKeyWindow];
+
+        event = macdrv_create_event(RESTORE_FOCUS, nil);
+        if (!event) return;
+        [eventQueuesLock lock];
+        for (WineEventQueue* queue in eventQueues)
+            [queue postEvent:event];
+        [eventQueuesLock unlock];
+        macdrv_release_event(event);
+        [self logFocusState:"post-restore-exit"];
+
+        /* The menu item action runs inside AppKit's menu tracking loop.
+         * NSApp has no key window then, and the virtual desktop window is a
+         * desktop window (no_foreground = 1), so an ordinary -makeKeyWindow
+         * is rejected.  Retry from the main queue after the tracking loop has
+         * unwound; makeKeyWindowForVirtualDesktop bypasses the foreground
+         * check. */
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self restoreVirtualDesktopKeyWindow];
+            [self logFocusState:"post-restore-async"];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            [self restoreVirtualDesktopKeyWindow];
+            [self logFocusState:"post-restore-100ms"];
+        });
+    }
+
+    - (void) storeVirtualDesktopPreference:(NSString*)key value:(BOOL)value
+    {
+        NSUserDefaults* prefs = [[[NSUserDefaults alloc] initWithSuiteName:@"org.winehq.wine.virtualdesktop"] autorelease];
+
+        [prefs setBool:value forKey:key];
+        [prefs synchronize];
+    }
+
+    - (void) toggleMetalFX:(NSMenuItem*)menuItem
+    {
+        BOOL enable = !macdrv_host_layer_metalfx_enabled();
+        BOOL changed = macdrv_host_layer_set_metalfx(enable);
+
+        if (changed)
+        {
+            [self storeVirtualDesktopPreference:@"MetalFXSpatial" value:enable];
+            [menuItem setState:enable ? NSControlStateValueOn : NSControlStateValueOff];
+        }
+        else
+            NSBeep();
+
+        /* Even a rejected toggle must not leave the game without keyboard
+         * focus: the menu click already moved it to the desktop window. */
+        if (getenv("VD_TRACE_FOCUS"))
+            fprintf(stderr, "VDTRACE focus menu before target=%p\n",
+                    macdrv_virtual_desktop_focus_target());
+        [self logFocusState:"menu-before"];
+        [self postVirtualDesktopFocusRestore];
+        if (getenv("VD_TRACE_FOCUS"))
+            fprintf(stderr, "VDTRACE focus menu after target=%p\n",
+                    macdrv_virtual_desktop_focus_target());
+        [self logFocusState:"menu-after"];
+        if (getenv("VD_TRACE_FOCUS"))
+        {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                [self logFocusState:"menu-after-50ms"];
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                [self logFocusState:"menu-after-500ms"];
+            });
+        }
+    }
+
+    - (void) toggleHUD:(NSMenuItem*)menuItem
+    {
+        BOOL enable = !macdrv_host_layer_hud_enabled();
+
+        macdrv_host_layer_set_hud(enable);
+        [self storeVirtualDesktopPreference:@"MetalHUD" value:enable];
+        [menuItem setState:enable ? NSControlStateValueOn : NSControlStateValueOff];
+
+        if (getenv("VD_TRACE_FOCUS"))
+            fprintf(stderr, "VDTRACE focus menu before target=%p\n",
+                    macdrv_virtual_desktop_focus_target());
+        [self logFocusState:"menu-before"];
+        [self postVirtualDesktopFocusRestore];
+        if (getenv("VD_TRACE_FOCUS"))
+            fprintf(stderr, "VDTRACE focus menu after target=%p\n",
+                    macdrv_virtual_desktop_focus_target());
+        [self logFocusState:"menu-after"];
+        if (getenv("VD_TRACE_FOCUS"))
+        {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                [self logFocusState:"menu-after-50ms"];
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                [self logFocusState:"menu-after-500ms"];
+            });
+        }
+    }
+
+    - (BOOL) validateMenuItem:(NSMenuItem*)menuItem
+    {
+        SEL action = [menuItem action];
+
+        if (action == @selector(toggleMetalFX:))
+        {
+            BOOL available = macdrv_host_layer_metal_available() &&
+                             macdrv_host_layer_metalfx_supported();
+
+            [menuItem setState:macdrv_host_layer_metalfx_enabled() ? NSControlStateValueOn :
+                                                                     NSControlStateValueOff];
+            return available;
+        }
+        if (action == @selector(toggleHUD:))
+        {
+            [menuItem setState:macdrv_host_layer_hud_enabled() ? NSControlStateValueOn :
+                                                                  NSControlStateValueOff];
+            return macdrv_host_layer_metal_available();
+        }
+        return YES;
     }
 
     - (BOOL) waitUntilQueryDone:(bool*)done timeout:(NSDate*)timeout processEvents:(BOOL)processEvents
@@ -548,6 +1055,29 @@ static NSString* WineLocalizedString(unsigned int stringID)
            Quartz screen coordinates using this same technique). */
         point.y = [self primaryScreenHeight] - point.y;
         return point;
+    }
+
+    - (CGPoint) winePointFromScreenPoint:(CGPoint)point inWindow:(WineWindow*)window
+    {
+        /* A virtual desktop window hosts the windows of other processes as
+           layers.  Its Cocoa frame is placed on one of the Mac screens while
+           its Win32 rectangle stays at the desktop origin, so global screen
+           coordinates must be translated to the desktop's client space before
+           they can be used for Win32 hit-testing.  The content may be scaled
+           to fit a user-resized window, so invert that scale as well. */
+        if (window.virtualDesktop)
+        {
+            NSPoint screenPoint = NSMakePoint(point.x, [self primaryScreenHeight] - point.y);
+            NSPoint windowPoint = [window convertPointFromScreen:screenPoint];
+            NSPoint viewPoint = [[window contentView] convertPoint:windowPoint fromView:nil];
+            CGPoint desktopPoint = NSPointToCGPoint(viewPoint);
+
+            if (macdrv_virtual_desktop_view_to_win(window, &desktopPoint))
+                return desktopPoint;
+
+            point = desktopPoint;
+        }
+        return cgpoint_win_from_mac(point);
     }
 
     - (void) flipRect:(NSRect*)rect
@@ -990,6 +1520,22 @@ static NSString* WineLocalizedString(unsigned int stringID)
         }
     }
 
+    /* Set an NSCursor without touching the hide count.  Used by the virtual
+     * desktop cursor code, which hides/unhides explicitly: an unconditional
+     * unhide here would show the cursor behind a game's ShowCursor(FALSE). */
+    - (void) setCursorObject:(NSCursor*)newCursor
+    {
+        if (newCursor == cursor)
+            return;
+
+        [cursor release];
+        cursor = [newCursor retain];
+        cursorIsCurrent = FALSE;
+
+        if (!clientWantsCursorHidden)
+            [self updateCursor:TRUE];
+    }
+
     - (void) setCursor
     {
         NSDictionary* frame = cursorFrames[cursorFrame];
@@ -1060,34 +1606,58 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         if ([images count])
         {
-            NSSize bestSize = NSZeroSize;
+            CGImageRef best = NULL;
+            size_t best_area = 0;
+            BOOL rounded = use_rounded_icons();
             id image;
 
-            nsimage = [[[NSImage alloc] initWithSize:NSZeroSize] autorelease];
-
+            /* Windows executables carry the same icon at many sizes.  Keep
+             * only the largest one: scaling it down preserves detail, while
+             * adding every size (especially upscaled small ones) lets Cocoa
+             * pick a blurry representation for the Dock. */
             for (image in images)
             {
                 CGImageRef cgimage = (CGImageRef)image;
-                NSBitmapImageRep* imageRep = [[NSBitmapImageRep alloc] initWithCGImage:cgimage];
+                size_t area = CGImageGetWidth(cgimage) * CGImageGetHeight(cgimage);
+
+                if (area > best_area)
+                {
+                    best = cgimage;
+                    best_area = area;
+                }
+            }
+
+            if (best)
+            {
+                CGImageRef rounded_image = NULL;
+                NSBitmapImageRep* imageRep;
+                struct icon_analysis analysis;
+
+                if (rounded && analyze_icon(best, &analysis) &&
+                    analysis.style != ICON_STYLE_CARD)
+                {
+                    rounded_image = create_styled_icon_image(best, &analysis);
+                    if (rounded_image) best = rounded_image;
+                }
+
+                imageRep = [[NSBitmapImageRep alloc] initWithCGImage:best];
                 if (imageRep)
                 {
                     NSSize size = [imageRep size];
 
+                    nsimage = [[[NSImage alloc] initWithSize:size] autorelease];
                     [nsimage addRepresentation:imageRep];
                     [imageRep release];
-
-                    if (MIN(size.width, size.height) > MIN(bestSize.width, bestSize.height))
-                        bestSize = size;
                 }
-            }
 
-            if ([[nsimage representations] count] && bestSize.width && bestSize.height)
-                [nsimage setSize:bestSize];
-            else
-                nsimage = nil;
+                if (rounded_image) CGImageRelease(rounded_image);
+            }
         }
 
         self.applicationIcon = nsimage;
+        /* The icon may arrive after the application was transformed to a
+         * foreground app, in which case nothing else refreshes the Dock. */
+        [NSApp setApplicationIconImage:nsimage];
     }
 
     - (void) handleCommandTab
@@ -1426,7 +1996,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             {
                 if (self.clippingCursor)
                     [clipCursorHandler clipCursorLocation:&point];
-                point = cgpoint_win_from_mac(point);
+                point = [self winePointFromScreenPoint:point inWindow:targetWindow];
 
                 event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, targetWindow);
                 event->mouse_moved.x = floor(point.x);
@@ -1571,13 +2141,14 @@ static NSString* WineLocalizedString(unsigned int stringID)
             {
                 macdrv_event* event;
 
-                pt = cgpoint_win_from_mac(pt);
+                pt = [self winePointFromScreenPoint:pt inWindow:window];
 
                 event = macdrv_create_event(MOUSE_BUTTON, window);
                 event->mouse_button.button = [theEvent buttonNumber];
                 event->mouse_button.pressed = pressed;
                 event->mouse_button.x = floor(pt.x);
                 event->mouse_button.y = floor(pt.y);
+                event->mouse_button.modifiers = [theEvent modifierFlags];
                 event->mouse_button.time_ms = [self ticksForEventTime:[theEvent timestamp]];
 
                 [window.queue postEvent:event];
@@ -1654,7 +2225,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 double x, y;
                 BOOL continuous = FALSE;
 
-                pt = cgpoint_win_from_mac(pt);
+                pt = [self winePointFromScreenPoint:pt inWindow:window];
 
                 event = macdrv_create_event(MOUSE_SCROLL, window);
                 event->mouse_scroll.x = floor(pt.x);
@@ -1920,6 +2491,15 @@ static NSString* WineLocalizedString(unsigned int stringID)
                    name:NSMenuDidBeginTrackingNotification
                  object:nil];
 
+        /* The menu action runs while AppKit is tracking the menu; the desktop
+         * window is not key then and -makeKeyAndOrderFront: is ignored.  This
+         * notification is the first point after the tracking loop has ended
+         * at which Cocoa will accept the window as key again. */
+        [nc addObserver:self
+               selector:@selector(menuDidEndTracking:)
+                   name:NSMenuDidEndTrackingNotification
+                 object:nil];
+
         [dnc        addObserver:self
                        selector:@selector(releaseMouseCapture)
                            name:@"com.apple.HIToolbox.beginMenuTrackingNotification"
@@ -1940,6 +2520,17 @@ static NSString* WineLocalizedString(unsigned int stringID)
                       object:nil
           suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
         }
+    }
+
+    - (void) menuDidEndTracking:(NSNotification *)note
+    {
+        if (getenv("VD_TRACE_FOCUS"))
+        {
+            fprintf(stderr, "VDTRACE focus menu-end-tracking menu=%p\n", [note object]);
+            fflush(stderr);
+        }
+        [self restoreVirtualDesktopKeyWindow];
+        [self logFocusState:"menu-end-tracking"];
     }
 
     - (void) otherWineAppWillActivate:(NSNotification *)note
@@ -2498,6 +3089,156 @@ void macdrv_set_cursor(CFStringRef name, CFArrayRef frames)
     }
 }
 
+static CGImageRef create_cgimage_from_bgra(const void *pixels, int width, int height)
+{
+    CFDataRef data;
+    CGDataProviderRef provider;
+    CGColorSpaceRef colorspace;
+    CGImageRef cgimage;
+
+    data = CFDataCreate(NULL, pixels, (CFIndex)width * height * 4);
+    if (!data) return NULL;
+    provider = CGDataProviderCreateWithCFData(data);
+    CFRelease(data);
+    if (!provider) return NULL;
+    colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!colorspace)
+    {
+        CGDataProviderRelease(provider);
+        return NULL;
+    }
+    cgimage = CGImageCreate(width, height, 8, 32, width * 4, colorspace,
+                            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+                            provider, NULL, FALSE, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(colorspace);
+    CGDataProviderRelease(provider);
+    return cgimage;
+}
+
+/***********************************************************************
+ *              macdrv_set_virtual_desktop_cursor
+ *
+ * Apply the cursor published by a virtual desktop process.  If name is
+ * non-NULL it selects an NSCursor class method (standard cursor fast path);
+ * otherwise pixels is a premultiplied BGRA bitmap with the given hot spot.
+ * The hide count is managed separately by macdrv_set_app_cursor_hidden(),
+ * so this function must not unhide.
+ */
+void macdrv_set_virtual_desktop_cursor(CFStringRef name, const void *pixels,
+                                       int width, int height, int hot_x, int hot_y)
+{
+    OnMainThread(^{
+        WineApplicationController* controller = [WineApplicationController sharedController];
+        NSCursor* newCursor = nil;
+
+        if (name)
+        {
+            SEL sel = NSSelectorFromString((NSString*)name);
+            if (sel) newCursor = [NSCursor performSelector:sel];
+        }
+        else if (pixels && width > 0 && height > 0)
+        {
+            CGImageRef cgimage = create_cgimage_from_bgra(pixels, width, height);
+            if (cgimage)
+            {
+                /* Scale the cursor with the display DPI: one Windows pixel is
+                 * one point, so a 32x32 cursor is 32pt on a 2x display and
+                 * matches the size it has under Windows at 200% scaling. */
+                NSImage* image = [[NSImage alloc] initWithCGImage:cgimage
+                                    size:NSSizeFromCGSize(CGSizeMake(width, height))];
+                if (image)
+                {
+                    NSPoint hotSpot = NSPointFromCGPoint(CGPointMake(hot_x, hot_y));
+                    newCursor = [[[NSCursor alloc] initWithImage:image hotSpot:hotSpot] autorelease];
+                    [image release];
+                }
+                CGImageRelease(cgimage);
+            }
+        }
+
+        if (newCursor)
+            [controller setCursorObject:newCursor];
+    });
+}
+
+/***********************************************************************
+ *              macdrv_reset_app_cursor_hidden
+ *
+ * Unconditionally release the application-wide NSCursor hide count.  The
+ * controller only calls -[NSCursor unhide] if it actually hid the cursor,
+ * so repeated calls are safe and a hide can never outlive the virtual
+ * desktop state which requested it.
+ */
+void macdrv_reset_app_cursor_hidden(void)
+{
+    OnMainThread(^{
+        [[WineApplicationController sharedController] unhideCursor];
+    });
+}
+
+/***********************************************************************
+ *              macdrv_set_app_cursor_hidden
+ *
+ * Hide or show the cursor through the Cocoa controller, on the main
+ * thread.  NSCursor's hide count is per application and AppKit restores
+ * the cursor automatically when the application exits, which is what a
+ * virtual desktop game needs: a crashed desktop process must not leave
+ * the system cursor hidden.
+ *
+ * The WindowServer only honors the request for an application which AppKit
+ * considers active.  The process which owns the virtual desktop window can
+ * be inactive while another Wine process (the explicit "explorer /desktop"
+ * instance) has the frontmost window, even though both show the same
+ * desktop.  In that case activate the Wine application first; if the
+ * frontmost application is unrelated, leave the cursor alone
+ * (macdrv_suspend_virtual_desktop_cursor() re-applies the state when the
+ * desktop becomes active again).
+ */
+BOOL macdrv_set_app_cursor_hidden(BOOL hidden)
+{
+    __block BOOL applied = TRUE;
+
+    OnMainThread(^{
+        WineApplicationController *controller = [WineApplicationController sharedController];
+
+        if (hidden)
+        {
+            if (![NSApp isActive])
+            {
+                NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+                NSRunningApplication *current = [NSRunningApplication currentApplication];
+                BOOL same_app = front && ![front bundleIdentifier] &&
+                                [[front localizedName] isEqualToString:[current localizedName]];
+
+                if (same_app)
+                {
+                    [controller tryToActivateIgnoringOtherApps:YES];
+
+                    if (![NSApp isActive])
+                    {
+                        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.5];
+                        while (![NSApp isActive] && [deadline timeIntervalSinceNow] > 0)
+                            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+                    }
+                }
+
+                if (![NSApp isActive])
+                {
+                    applied = FALSE;
+                    return;
+                }
+            }
+
+            [controller hideCursor];
+        }
+        else
+            [controller unhideCursor];
+    });
+
+    return applied;
+}
+
 /***********************************************************************
  *              macdrv_get_cursor_position
  *
@@ -2699,6 +3440,11 @@ void macdrv_set_cocoa_retina_mode(bool new_mode)
     OnMainThread(^{
         [[WineApplicationController sharedController] setRetinaMode:new_mode];
     });
+
+    /* Any CAContext layers owned by this process must follow the new
+     * device-pixel scale too, otherwise hosted windows stay blurry (or are
+     * drawn at the wrong size) after the display mode changes. */
+    macdrv_update_virtual_desktop_layer_scale(new_mode ? 2.0 : 1.0);
 }
 
 bool macdrv_is_any_wine_window_visible(void)

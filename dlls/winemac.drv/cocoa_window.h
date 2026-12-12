@@ -34,6 +34,10 @@
     BOOL resizable;
     BOOL maximized;
     BOOL fullscreen;
+    BOOL virtualDesktop;
+    NSRect virtualDesktopZoomedFrame;
+    NSSize virtualDesktopSize;
+    NSRect virtualDesktopRestoreFrame;
     BOOL pendingMinimize;
     BOOL pendingOrderOut;
     BOOL savedVisibleState;
@@ -92,6 +96,7 @@
 @property (readonly, nonatomic) BOOL preventsAppActivation;
 @property (readonly, nonatomic) BOOL floating;
 @property (readonly, getter=isFullscreen, nonatomic) BOOL fullscreen;
+@property (nonatomic) BOOL virtualDesktop;
 @property (readonly, getter=isFakingClose, nonatomic) BOOL fakingClose;
 @property (readonly, nonatomic) NSRect wine_fractionalFrame;
 
@@ -103,8 +108,15 @@
     - (NSInteger) minimumLevelForActive:(BOOL)active;
     - (void) updateFullscreen;
 
+    - (void) setVirtualDesktopSize:(NSSize)size;
+    - (void) virtualDesktopToggleZoom;
+
     - (void) postKeyEvent:(NSEvent *)theEvent;
     - (void) postBroughtForwardEvent;
+    /* Make the virtual desktop host window key even though it is a desktop
+     * window (no_foreground = 1) and AppKit's normal canBecomeKeyWindow check
+     * therefore rejects it after a menu interaction. */
+    - (void) makeKeyWindowForVirtualDesktop;
 
     - (WineWindow*) ancestorWineWindow;
 

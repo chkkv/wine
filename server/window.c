@@ -95,6 +95,43 @@ struct window
     int              nb_extra_bytes;  /* number of extra bytes */
     char            *extra_bytes;     /* extra bytes storage */
     window_shm_t    *shared;          /* window in session shared memory */
+    struct list      layers;          /* list of registered layers (desktop windows only) */
+    struct list      layer_entry;     /* entry in the desktop window layer list */
+    struct window   *layer_desktop;   /* desktop window this window is a layer of */
+    unsigned int     layer_context_id;/* layer context id */
+    struct rectangle layer_rect;      /* layer rectangle in desktop client coordinates */
+    unsigned int     layer_z_order;   /* layer z-order */
+    unsigned int     layer_flags;     /* DESKTOP_LAYER_FLAG_* */
+    unsigned int     layer_refresh;   /* producer layer tree generation */
+    unsigned int     layer_surface_id;     /* IOSurfaceID of the layer content */
+    unsigned int     layer_surface_width;  /* IOSurface width in device pixels */
+    unsigned int     layer_surface_height; /* IOSurface height in device pixels */
+    unsigned int     layer_surface_stride; /* IOSurface bytes per row */
+    unsigned int     layer_surface_format; /* IOSurface pixel format */
+    int              layer_surface_x;      /* destination x inside the layer */
+    int              layer_surface_y;      /* destination y inside the layer */
+    unsigned int     layer_surface_dest_width;  /* destination width inside the layer */
+    unsigned int     layer_surface_dest_height; /* destination height inside the layer */
+    unsigned int     layer_surface_opaque;      /* alpha channel is meaningful when zero */
+    unsigned int     layer_surface_seq;         /* host-visible frame sequence, server assigned, never 0 */
+    unsigned int     layer_surface_client_seq;  /* producer frame id, only used for damage matching */
+    unsigned int     layer_surface_slot;        /* producer ring slot of the last damage */
+    unsigned int     layer_surface_damage_seq;  /* host sequence the damage belongs to, 0 if unknown */
+    int              layer_surface_damage_x;    /* damaged left edge inside the surface */
+    int              layer_surface_damage_y;    /* damaged top edge inside the surface */
+    unsigned int     layer_surface_damage_width;  /* damaged width, 0 means "whole surface" */
+    unsigned int     layer_surface_damage_height; /* damaged height, 0 means "whole surface" */
+    unsigned int     layer_base_surface_id;       /* IOSurfaceID of the full-window base */
+    unsigned int     layer_base_surface_width;    /* base IOSurface width in device pixels */
+    unsigned int     layer_base_surface_height;   /* base IOSurface height in device pixels */
+    unsigned int     layer_base_surface_stride;   /* base IOSurface bytes per row */
+    unsigned int     layer_base_surface_format;   /* base IOSurface pixel format */
+    unsigned int     layer_base_surface_dest_width;  /* base content width inside the layer */
+    unsigned int     layer_base_surface_dest_height; /* base content height inside the layer */
+    unsigned int     layer_base_surface_opaque;   /* alpha channel is meaningful when zero */
+    unsigned int     layer_base_surface_seq;      /* host-visible base sequence, server assigned */
+    unsigned int     layer_base_client_seq;       /* producer frame id of the base */
+    unsigned int     layer_seq;       /* layer change sequence (desktop windows only) */
 };
 
 static void window_dump( struct object *obj, int verbose );
@@ -681,6 +718,37 @@ static struct window *create_window( struct window *parent, struct window *owner
     win->extra_bytes    = NULL;
     win->shared         = NULL;
     win->window_rect = win->visible_rect = win->surface_rect = win->client_rect = empty_rect;
+    win->layer_desktop = NULL;
+    win->layer_context_id = 0;
+    win->layer_rect = empty_rect;
+    win->layer_z_order = 0;
+    win->layer_flags = 0;
+    win->layer_refresh = 0;
+    win->layer_surface_id = 0;
+    win->layer_surface_width = 0;
+    win->layer_surface_height = 0;
+    win->layer_surface_stride = 0;
+    win->layer_surface_format = 0;
+    win->layer_surface_x = 0;
+    win->layer_surface_y = 0;
+    win->layer_surface_dest_width = 0;
+    win->layer_surface_dest_height = 0;
+    win->layer_surface_opaque = 0;
+    win->layer_surface_seq = 0;
+    win->layer_surface_client_seq = 0;
+    win->layer_base_surface_id = 0;
+    win->layer_base_surface_width = 0;
+    win->layer_base_surface_height = 0;
+    win->layer_base_surface_stride = 0;
+    win->layer_base_surface_format = 0;
+    win->layer_base_surface_dest_width = 0;
+    win->layer_base_surface_dest_height = 0;
+    win->layer_base_surface_opaque = 0;
+    win->layer_base_surface_seq = 0;
+    win->layer_base_client_seq = 0;
+    win->layer_seq = 0;
+    list_init( &win->layers );
+    list_init( &win->layer_entry );
     list_init( &win->children );
     list_init( &win->unlinked );
 
@@ -2126,12 +2194,86 @@ static void set_window_region( struct window *win, struct region *region, int re
 }
 
 
+/* signal a layer change to the driver of the desktop window thread */
+static void desktop_layer_changed( struct window *desktop )
+{
+    if (!++desktop->layer_seq) desktop->layer_seq = 1;  /* zero is reserved for "fetch everything" */
+    if (!desktop->handle) return;
+    post_message( desktop->handle, WM_WINE_DESKTOP_LAYER_CHANGED, desktop->layer_seq, 0 );
+}
+
+/* drop the layer registration of a window */
+static void desktop_layer_forget( struct window *child )
+{
+    list_remove( &child->layer_entry );
+    child->layer_desktop = NULL;
+    child->layer_context_id = 0;
+    child->layer_rect = empty_rect;
+    child->layer_z_order = 0;
+    child->layer_flags = 0;
+    child->layer_refresh = 0;
+    child->layer_surface_id = 0;
+    child->layer_surface_width = 0;
+    child->layer_surface_height = 0;
+    child->layer_surface_stride = 0;
+    child->layer_surface_format = 0;
+    child->layer_surface_x = 0;
+    child->layer_surface_y = 0;
+    child->layer_surface_dest_width = 0;
+    child->layer_surface_dest_height = 0;
+    child->layer_surface_opaque = 0;
+    /* layer_surface_seq is intentionally kept: the host-visible sequence must
+     * stay strictly increasing for the lifetime of the child window, even when
+     * the window is hidden and re-registered as a layer.  Resetting it here
+     * would make the host reject the new frames as stale. */
+    child->layer_surface_client_seq = 0;
+    child->layer_surface_slot = 0;
+    child->layer_surface_damage_seq = 0;
+    child->layer_surface_damage_x = 0;
+    child->layer_surface_damage_y = 0;
+    child->layer_surface_damage_width = 0;
+    child->layer_surface_damage_height = 0;
+    child->layer_base_surface_id = 0;
+    child->layer_base_surface_width = 0;
+    child->layer_base_surface_height = 0;
+    child->layer_base_surface_stride = 0;
+    child->layer_base_surface_format = 0;
+    child->layer_base_surface_dest_width = 0;
+    child->layer_base_surface_dest_height = 0;
+    child->layer_base_surface_opaque = 0;
+    child->layer_base_client_seq = 0;
+    /* layer_base_surface_seq is kept monotonic for the same reason as
+     * layer_surface_seq: the host must never see a base sequence go back. */
+}
+
+/* clean up all layer registrations of a window being destroyed */
+static void desktop_layer_cleanup( struct window *win )
+{
+    struct window *child, *next, *desktop;
+
+    if (!is_desktop_window( win ))
+    {
+        if ((desktop = win->layer_desktop))
+        {
+            desktop_layer_forget( win );
+            desktop_layer_changed( desktop );
+        }
+        return;
+    }
+
+    /* the desktop window is going away, drop the layers without notifying it */
+    LIST_FOR_EACH_ENTRY_SAFE( child, next, &win->layers, struct window, layer_entry )
+        desktop_layer_forget( child );
+}
+
 /* destroy a window */
 void free_window_handle( struct window *win )
 {
     struct window *child, *next;
 
     assert( win->handle );
+
+    desktop_layer_cleanup( win );
 
     /* hide the window */
     if (is_visible(win))
@@ -2343,6 +2485,331 @@ DECL_HANDLER(get_desktop_window)
     reply->top_window = desktop->top_window ? desktop->top_window->handle : 0;
     reply->msg_window = desktop->msg_window ? desktop->msg_window->handle : 0;
     release_object( desktop );
+}
+
+
+/* set, update or remove a virtual desktop layer registration */
+DECL_HANDLER(set_desktop_layer)
+{
+    struct window *desktop, *child = NULL, *ptr, *next;
+    int changed = 0;
+
+    if (!(desktop = get_window( req->desktop ))) return;
+    if (!is_desktop_window( desktop ))
+    {
+        set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
+        return;
+    }
+
+    if (req->child)
+    {
+        if (!(child = get_window( req->child ))) return;
+        if (is_desktop_window( child ) || child->desktop != desktop->desktop)
+        {
+            set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
+            return;
+        }
+    }
+
+    if (req->flags & DESKTOP_LAYER_FLAG_REMOVE)
+    {
+        if (child)
+        {
+            if (child->layer_desktop != desktop)
+            {
+                set_win32_error( ERROR_NOT_FOUND );
+                return;
+            }
+            desktop_layer_forget( child );
+            changed = 1;
+        }
+        else  /* remove all layers of the desktop */
+        {
+            LIST_FOR_EACH_ENTRY_SAFE( ptr, next, &desktop->layers, struct window, layer_entry )
+            {
+                desktop_layer_forget( ptr );
+                changed = 1;
+            }
+        }
+        if (changed) desktop_layer_changed( desktop );
+        return;
+    }
+
+    if (!child || !req->context_id || (req->flags & ~DESKTOP_LAYER_FLAG_VISIBLE) ||
+        req->rect.right < req->rect.left || req->rect.bottom < req->rect.top)
+    {
+        set_win32_error( ERROR_INVALID_PARAMETER );
+        return;
+    }
+
+    if (child->layer_desktop && child->layer_desktop != desktop)
+    {
+        struct window *old_desktop = child->layer_desktop;
+        desktop_layer_forget( child );
+        desktop_layer_changed( old_desktop );
+    }
+
+    if (!child->layer_desktop)
+    {
+        child->layer_desktop = desktop;
+        list_add_tail( &desktop->layers, &child->layer_entry );
+    }
+    child->layer_context_id = req->context_id;
+    child->layer_rect = req->rect;
+    child->layer_z_order = req->z_order;
+    child->layer_flags = req->flags;
+    child->layer_refresh = req->refresh;
+    desktop_layer_changed( desktop );
+}
+
+
+/* update the shared IOSurface backing a virtual desktop layer */
+DECL_HANDLER(set_desktop_layer_surface)
+{
+    struct window *desktop, *child;
+
+    if (!(desktop = get_window( req->desktop ))) return;
+    if (!is_desktop_window( desktop ))
+    {
+        set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
+        return;
+    }
+
+    if (!(child = get_window( req->child ))) return;
+    if (child->layer_desktop != desktop)
+    {
+        set_win32_error( ERROR_NOT_FOUND );
+        return;
+    }
+
+    reply->surface_seq = child->layer_surface_seq;
+
+    /* A repeated description of the frame which is already registered is a
+     * no-op: it must not advance the host sequence, otherwise the host would
+     * be told about a new frame that has no new pixels. */
+    if (child->layer_surface_id == req->surface_id &&
+        child->layer_surface_width == req->surface_width &&
+        child->layer_surface_height == req->surface_height &&
+        child->layer_surface_stride == req->surface_stride &&
+        child->layer_surface_format == req->surface_format &&
+        child->layer_surface_x == req->surface_x &&
+        child->layer_surface_y == req->surface_y &&
+        child->layer_surface_dest_width == req->surface_dest_width &&
+        child->layer_surface_dest_height == req->surface_dest_height &&
+        child->layer_surface_opaque == req->surface_opaque &&
+        req->surface_seq && child->layer_surface_client_seq == req->surface_seq)
+        return;
+
+    child->layer_surface_id = req->surface_id;
+    child->layer_surface_width = req->surface_width;
+    child->layer_surface_height = req->surface_height;
+    child->layer_surface_stride = req->surface_stride;
+    child->layer_surface_format = req->surface_format;
+    child->layer_surface_x = req->surface_x;
+    child->layer_surface_y = req->surface_y;
+    child->layer_surface_dest_width = req->surface_dest_width;
+    child->layer_surface_dest_height = req->surface_dest_height;
+    child->layer_surface_opaque = req->surface_opaque;
+    child->layer_surface_client_seq = req->surface_seq;
+    /* The host-visible sequence is owned by the server so that it is strictly
+     * monotonic for the lifetime of the layer, no matter how many producer
+     * processes, threads or sequence counters publish the surface.  Zero is
+     * reserved for "no frame has ever been published". */
+    if (!++child->layer_surface_seq) child->layer_surface_seq = 1;
+    reply->surface_seq = child->layer_surface_seq;
+    /* The damage published for the previous frame does not describe this
+     * surface; the producer sends a new set_desktop_layer_damage request for
+     * it (unless the whole surface changed).  Until then the host must treat
+     * the whole surface as changed. */
+    child->layer_surface_slot = 0;
+    child->layer_surface_damage_seq = 0;
+    child->layer_surface_damage_x = 0;
+    child->layer_surface_damage_y = 0;
+    child->layer_surface_damage_width = 0;
+    child->layer_surface_damage_height = 0;
+    desktop_layer_changed( desktop );
+}
+
+
+/* publish the damaged region of the current shared IOSurface of a layer */
+DECL_HANDLER(set_desktop_layer_damage)
+{
+    struct window *desktop, *child;
+    int x, y;
+    unsigned int width, height;
+
+    if (!(desktop = get_window( req->desktop ))) return;
+    if (!is_desktop_window( desktop ))
+    {
+        set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
+        return;
+    }
+
+    if (!(child = get_window( req->child ))) return;
+    if (child->layer_desktop != desktop || !child->layer_surface_id)
+    {
+        set_win32_error( ERROR_NOT_FOUND );
+        return;
+    }
+
+    /* Damage for a surface which has already been replaced is not useful: the
+     * new surface has its own (possibly accumulated) content.  Drop it, the
+     * host then treats the whole new surface as changed.  The producer frame
+     * id is matched, and the damage is stored against the host-visible
+     * sequence so the host can compare it with the published surface. */
+    if (req->surface_id != child->layer_surface_id ||
+        req->surface_seq != child->layer_surface_client_seq)
+        return;
+
+    x = req->damage_x;
+    y = req->damage_y;
+    width = req->damage_width;
+    height = req->damage_height;
+    if (!width || !height || x < 0 || y < 0 ||
+        x + (int)width > (int)child->layer_surface_width ||
+        y + (int)height > (int)child->layer_surface_height)
+    {
+        /* Malformed or empty damage: publish a zero-sized rectangle, which
+         * tells the host that the whole surface changed. */
+        x = y = 0;
+        width = height = 0;
+    }
+
+    child->layer_surface_slot = req->surface_slot;
+    child->layer_surface_damage_seq = child->layer_surface_seq;
+    child->layer_surface_damage_x = x;
+    child->layer_surface_damage_y = y;
+    child->layer_surface_damage_width = width;
+    child->layer_surface_damage_height = height;
+    desktop_layer_changed( desktop );
+}
+
+
+/* publish the full-window base surface below a client drawable */
+DECL_HANDLER(set_desktop_layer_base_surface)
+{
+    struct window *desktop, *child;
+
+    if (!(desktop = get_window( req->desktop ))) return;
+    if (!is_desktop_window( desktop ))
+    {
+        set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
+        return;
+    }
+
+    if (!(child = get_window( req->child ))) return;
+    if (child->layer_desktop != desktop)
+    {
+        set_win32_error( ERROR_NOT_FOUND );
+        return;
+    }
+
+    reply->surface_seq = child->layer_base_surface_seq;
+
+    /* Repeating the frame which is already registered must not advance the
+     * host sequence, exactly like set_desktop_layer_surface. */
+    if (child->layer_base_surface_id == req->surface_id &&
+        child->layer_base_surface_width == req->surface_width &&
+        child->layer_base_surface_height == req->surface_height &&
+        child->layer_base_surface_stride == req->surface_stride &&
+        child->layer_base_surface_format == req->surface_format &&
+        child->layer_base_surface_dest_width == req->surface_dest_width &&
+        child->layer_base_surface_dest_height == req->surface_dest_height &&
+        child->layer_base_surface_opaque == req->surface_opaque &&
+        req->surface_seq && child->layer_base_client_seq == req->surface_seq)
+        return;
+
+    child->layer_base_surface_id = req->surface_id;
+    child->layer_base_surface_width = req->surface_width;
+    child->layer_base_surface_height = req->surface_height;
+    child->layer_base_surface_stride = req->surface_stride;
+    child->layer_base_surface_format = req->surface_format;
+    child->layer_base_surface_dest_width = req->surface_dest_width;
+    child->layer_base_surface_dest_height = req->surface_dest_height;
+    child->layer_base_surface_opaque = req->surface_opaque;
+    child->layer_base_client_seq = req->surface_seq;
+    if (!++child->layer_base_surface_seq) child->layer_base_surface_seq = 1;
+    reply->surface_seq = child->layer_base_surface_seq;
+    desktop_layer_changed( desktop );
+}
+
+/* get the virtual desktop layers registered on a desktop window */
+DECL_HANDLER(get_desktop_layers)
+{
+    struct window *desktop, *child;
+    struct desktop_layer *layers;
+    unsigned int total = 0, i = 0, offset = req->offset;
+    unsigned int max_count;
+
+    if (!(desktop = get_window( req->desktop ))) return;
+    if (!is_desktop_window( desktop ))
+    {
+        set_win32_error( ERROR_INVALID_WINDOW_HANDLE );
+        return;
+    }
+
+    LIST_FOR_EACH_ENTRY( child, &desktop->layers, struct window, layer_entry ) total++;
+
+    reply->seq = desktop->layer_seq;
+    reply->total = total;
+
+    if (req->since_seq && req->since_seq == desktop->layer_seq) return;
+
+    max_count = get_reply_max_size() / sizeof(*layers);
+    if (req->count && req->count < max_count) max_count = req->count;
+    if (max_count > total) max_count = total;
+    if (!max_count) return;
+
+    if (!(layers = mem_alloc( max_count * sizeof(*layers) ))) return;
+
+    LIST_FOR_EACH_ENTRY( child, &desktop->layers, struct window, layer_entry )
+    {
+        if (offset)
+        {
+            offset--;
+            continue;
+        }
+        if (i >= max_count) break;
+        layers[i].child      = child->handle;
+        layers[i].context_id = child->layer_context_id;
+        layers[i].rect       = child->layer_rect;
+        layers[i].z_order    = child->layer_z_order;
+        layers[i].flags      = child->layer_flags;
+        layers[i].refresh    = child->layer_refresh;
+        layers[i].surface_id     = child->layer_surface_id;
+        layers[i].surface_width  = child->layer_surface_width;
+        layers[i].surface_height = child->layer_surface_height;
+        layers[i].surface_stride = child->layer_surface_stride;
+        layers[i].surface_format = child->layer_surface_format;
+        layers[i].surface_x = child->layer_surface_x;
+        layers[i].surface_y = child->layer_surface_y;
+        layers[i].surface_dest_width = child->layer_surface_dest_width;
+        layers[i].surface_dest_height = child->layer_surface_dest_height;
+        layers[i].surface_opaque = child->layer_surface_opaque;
+        layers[i].surface_seq = child->layer_surface_seq;
+        layers[i].surface_slot = child->layer_surface_slot;
+        layers[i].surface_damage_seq = child->layer_surface_damage_seq;
+        layers[i].surface_damage_x = child->layer_surface_damage_x;
+        layers[i].surface_damage_y = child->layer_surface_damage_y;
+        layers[i].surface_damage_width = child->layer_surface_damage_width;
+        layers[i].surface_damage_height = child->layer_surface_damage_height;
+        layers[i].base_surface_id = child->layer_base_surface_id;
+        layers[i].base_surface_width = child->layer_base_surface_width;
+        layers[i].base_surface_height = child->layer_base_surface_height;
+        layers[i].base_surface_stride = child->layer_base_surface_stride;
+        layers[i].base_surface_format = child->layer_base_surface_format;
+        layers[i].base_surface_dest_width = child->layer_base_surface_dest_width;
+        layers[i].base_surface_dest_height = child->layer_base_surface_dest_height;
+        layers[i].base_surface_opaque = child->layer_base_surface_opaque;
+        layers[i].base_surface_seq = child->layer_base_surface_seq;
+        i++;
+    }
+    if (!i)
+    {
+        free( layers );
+        return;
+    }
+    set_reply_data_ptr( layers, i * sizeof(*layers) );
 }
 
 

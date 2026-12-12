@@ -86,6 +86,7 @@ struct audio_client {
 
 extern HRESULT MMDevEnum_Create(REFIID riid, void **ppv);
 extern void MMDevEnum_Free(void);
+extern void MMDevEnum_StartDefaultDeviceThread(void);
 
 typedef struct _DriverFuncs {
     unixlib_module_t module;

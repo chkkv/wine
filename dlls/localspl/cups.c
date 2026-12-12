@@ -36,7 +36,16 @@
 #include <cups/cups.h>
 #endif
 
+#if defined(__APPLE__) && defined(SONAME_LIBCUPS)
+#include <crt_externs.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#endif
+
 #include "ntstatus.h"
+#define WIN32_NO_STATUS
+#include "winerror.h"
 #include "wine/debug.h"
 
 #include "localspl_private.h"
@@ -59,7 +68,8 @@ static void *libcups_handle;
     DO_FUNC(cupsGetOption); \
     DO_FUNC(cupsParseOptions); \
     DO_FUNC(cupsStartDocument); \
-    DO_FUNC(cupsWriteRequestData)
+    DO_FUNC(cupsWriteRequestData); \
+    DO_FUNC(cupsPrintFile)
 #define CUPS_OPT_FUNCS \
     DO_FUNC(cupsGetNamedDest); \
     DO_FUNC(cupsLastErrorString)
@@ -105,6 +115,11 @@ typedef struct _doc_t
             cups_option_t *options;
             int buf_len;
             char buf[257]; /* DSC max of 256 + '\0' */
+#ifdef __APPLE__
+            /* CW HACK 22800 */
+            char *filename;
+            int fd;
+#endif
         } cups;
 #endif
     };
@@ -232,6 +247,170 @@ static BOOL lpr_start_doc(doc_t *doc, const WCHAR *printer_name)
     return ret;
 }
 
+#if defined(__APPLE__) && defined(SONAME_LIBCUPS)
+
+/* CW HACK 22800 */
+
+/*****************************************************************************
+ *          is_postscript_supported
+ *
+ * Determines if CUPS supports PostScript input. macOS Sonoma removes support.
+ */
+static BOOL is_postscript_supported(void)
+{
+    BOOL ret = FALSE;
+    char *const argv[] = {(char *)"/usr/sbin/cupsfilter", (char *)"--list-filters", (char *)"-i",
+                           (char *)"application/postscript", (char *)"-m", (char *)"application/pdf", NULL};
+    pid_t pid, wret;
+    int status;
+    static int postscript_supported = -1;
+
+    TRACE("()\n");
+
+    /* Check if we've already cached the value */
+    if (postscript_supported >= 0)
+    {
+        ret = postscript_supported;
+        goto end;
+    }
+
+    if (posix_spawn(&pid, argv[0], NULL, NULL, argv, *_NSGetEnviron()) != 0)
+    {
+        WARN("Failed to load %s\n", debugstr_a(argv[0]));
+        goto end;
+    }
+
+    do {
+        wret = waitpid(pid, &status, 0);
+    } while (wret < 0 && errno == EINTR);
+
+    if (wret < 0)
+    {
+        WARN("waitpid() failed!\n");
+        return FALSE;
+    }
+
+    if (!WIFEXITED(status))
+    {
+        WARN("cupsfilter did not exit cleanly (%d)\n", status);
+        goto end;
+    }
+
+    ret = WEXITSTATUS(status) == 0;
+
+end:
+    postscript_supported = ret;
+
+    TRACE("  -> %d\n", ret);
+    return ret;
+}
+
+/*****************************************************************************
+ *          convert_postscript_to_pdf
+ */
+static BOOL run_pdf_converter(char *const argv[], const char *pdf, BOOL redirect_stdout)
+{
+    posix_spawn_file_actions_t actions;
+    pid_t pid, wret;
+    int ret, status;
+    struct stat st;
+
+    if (redirect_stdout)
+    {
+        if ((ret = posix_spawn_file_actions_init(&actions)))
+        {
+            WARN("Failed to initialize spawn actions: %d\n", ret);
+            return FALSE;
+        }
+        ret = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, pdf,
+                                               O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (ret)
+        {
+            WARN("Failed to redirect converter stdout: %d\n", ret);
+            posix_spawn_file_actions_destroy(&actions);
+            return FALSE;
+        }
+    }
+
+    ret = posix_spawn(&pid, argv[0], redirect_stdout ? &actions : NULL, NULL, argv, *_NSGetEnviron());
+    if (redirect_stdout) posix_spawn_file_actions_destroy(&actions);
+    if (ret)
+    {
+        WARN("Failed to spawn %s: %d\n", debugstr_a(argv[0]), ret);
+        return FALSE;
+    }
+
+    do {
+        wret = waitpid(pid, &status, 0);
+    } while (wret == -1 && errno == EINTR);
+    if (wret == -1)
+    {
+        WARN("waitpid() failed for %s: %d\n", debugstr_a(argv[0]), errno);
+        return FALSE;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status))
+    {
+        WARN("%s failed (wait status %#x)\n", debugstr_a(argv[0]), status);
+        return FALSE;
+    }
+    if (stat(pdf, &st) == -1 || !S_ISREG(st.st_mode) || st.st_size <= 0)
+    {
+        WARN("%s did not produce a nonempty PDF file\n", debugstr_a(argv[0]));
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL convert_postscript_to_pdf(const char *filename, const char *pdf)
+{
+    static const char *const gs_paths[] = {"/opt/homebrew/bin/gs", "/usr/local/bin/gs", "/usr/bin/gs"};
+    const char *root = getenv("CX_ROOT");
+    char ps2pdf[MAX_PATH], output[sizeof("-sOutputFile=") + MAX_PATH];
+    char *const cx_argv[] = {ps2pdf, (char *)filename, (char *)pdf, NULL};
+    char *const cups_argv[] = {(char *)"/usr/sbin/cupsfilter", (char *)"-i",
+                               (char *)"application/postscript", (char *)"-m",
+                               (char *)"application/pdf", (char *)filename, NULL};
+    unsigned int i;
+    int len, fd;
+
+    TRACE("(%s, %s)\n", debugstr_a(filename), debugstr_a(pdf));
+
+    if (root && *root)
+    {
+        len = snprintf(ps2pdf, sizeof(ps2pdf), "%s/bin/cxps2pdf", root);
+        if (len < 0 || len >= sizeof(ps2pdf))
+            WARN("CX_ROOT converter path is too long\n");
+        else if (!access(ps2pdf, X_OK) && run_pdf_converter(cx_argv, pdf, FALSE))
+            return TRUE;
+    }
+
+    if (!access(cups_argv[0], X_OK) && run_pdf_converter(cups_argv, pdf, TRUE))
+        return TRUE;
+
+    len = snprintf(output, sizeof(output), "-sOutputFile=%s", pdf);
+    if (len < 0 || len >= sizeof(output)) goto failed;
+    for (i = 0; i < ARRAY_SIZE(gs_paths); ++i)
+    {
+        char *const gs_argv[] = {(char *)gs_paths[i], (char *)"-q", (char *)"-dSAFER",
+                                 (char *)"-dBATCH", (char *)"-dNOPAUSE",
+                                 (char *)"-sDEVICE=pdfwrite", output, (char *)filename, NULL};
+
+        if (access(gs_paths[i], X_OK)) continue;
+        /* Do not accept a partial output left by an earlier converter. */
+        fd = open(pdf, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (fd == -1) goto failed;
+        close(fd);
+        if (run_pdf_converter(gs_argv, pdf, FALSE)) return TRUE;
+    }
+
+failed:
+    ERR("No PostScript converter produced a PDF for %s\n", debugstr_a(filename));
+    unlink(pdf);
+    return FALSE;
+}
+
+#endif
+
 #ifdef SONAME_LIBCUPS
 static int get_cups_default_options(const char *printer, int num_options, cups_option_t **options)
 {
@@ -271,8 +450,23 @@ static BOOL cups_gets(doc_t *doc, const BYTE **buf, unsigned int *size)
     return FALSE;
 }
 
+#ifdef __APPLE__
+
+/* CW HACK 22800 */
+
+#define cups_write(a, b) mac_cups_write(doc, a, b)
+
+static BOOL mac_cups_write(doc_t *doc, const char *buf, unsigned int size)
+{
+    if (doc->cups.filename != NULL)
+    {
+        return (!size) || write(doc->cups.fd, buf, size) == size;
+    }
+
+#else
 static BOOL cups_write(const char *buf, unsigned int size)
 {
+#endif
     if (!size)
         return TRUE;
 
@@ -352,6 +546,11 @@ static BOOL cups_write_doc(doc_t *doc, const BYTE *buf, unsigned int size)
         for (i = 0; i < doc->cups.num_options; i++)
             TRACE("\t%d: %s = %s\n", i, doc->cups.options[i].name, doc->cups.options[i].value);
 
+#ifdef __APPLE__
+        /* We will write all data to a .ps file on disk here and then convert it to PDF in cups_end_doc */
+        if (doc->cups.filename == NULL)
+        {
+#endif
         if (pcupsGetOption("raw", doc->cups.num_options, doc->cups.options))
             format = CUPS_FORMAT_RAW;
         else if (!(format = pcupsGetOption("document-format", doc->cups.num_options, doc->cups.options)))
@@ -373,6 +572,10 @@ static BOOL cups_write_doc(doc_t *doc, const BYTE *buf, unsigned int size)
                 WARN("cupsStartDocument failed: %s\n", debugstr_a(pcupsLastErrorString()));
             return FALSE;
         }
+
+#ifdef __APPLE__
+        }
+#endif
 
         doc->cups.state = doc_initialized;
     }
@@ -396,20 +599,67 @@ static BOOL cups_write_doc(doc_t *doc, const BYTE *buf, unsigned int size)
 
 static BOOL cups_end_doc(doc_t *doc)
 {
+    BOOL ret = FALSE;
+
+#ifdef __APPLE__
+    /* CW HACK 22800 */
+    if (doc->cups.filename != NULL)
+    {
+        char tempfile[] = "/tmp/winspool.XXXXXXXX.pdf";
+        int fd;
+
+        close(doc->cups.fd);
+        fd = mkstemps(tempfile, 4);
+        if (fd == -1)
+        {
+            WARN("mkstemps failed: %d\n", errno);
+            goto cleanup;
+        }
+        close(fd);
+
+        if (!convert_postscript_to_pdf(doc->cups.filename, tempfile)) goto cleanup;
+
+        if (pcupsPrintFile(doc->cups.queue, tempfile, doc->cups.doc_title, doc->cups.num_options, doc->cups.options) > 0)
+            ret = TRUE;
+        else if (pcupsLastErrorString)
+            WARN("cupsPrintFile failed: %s\n", debugstr_a(pcupsLastErrorString()));
+        unlink(tempfile);
+        goto cleanup;
+    }
+#endif
+
     if (doc->cups.buf_len)
     {
         if (doc->cups.state != doc_initialized)
             doc->cups.state = doc_create_job;
-        cups_write_doc(doc, NULL, 0);
+        if (!cups_write_doc(doc, NULL, 0)) goto cleanup;
     }
 
     if (doc->cups.state == doc_initialized)
-        pcupsFinishDocument(CUPS_HTTP_DEFAULT, doc->cups.queue);
+    {
+        /* Successful IPP statuses are in the 0x00xx range. */
+        if ((unsigned int)pcupsFinishDocument(CUPS_HTTP_DEFAULT, doc->cups.queue) >= 0x0100)
+        {
+            if (pcupsLastErrorString)
+                WARN("cupsFinishDocument failed: %s\n", debugstr_a(pcupsLastErrorString()));
+            goto cleanup;
+        }
+    }
+    ret = TRUE;
 
+cleanup:
+#ifdef __APPLE__
+    if (doc->cups.filename)
+    {
+        unlink(doc->cups.filename);
+        free(doc->cups.filename);
+    }
+#endif
     free(doc->cups.queue);
     free(doc->cups.doc_title);
     pcupsFreeOptions(doc->cups.num_options, doc->cups.options);
-    return TRUE;
+    if (!ret) RtlSetLastWin32Error(ERROR_GEN_FAILURE);
+    return ret;
 }
 #endif
 
@@ -419,6 +669,37 @@ static BOOL cups_start_doc(doc_t *doc, const WCHAR *printer_name, const WCHAR *d
     if (pcupsWriteRequestData)
     {
         int len;
+
+#ifdef __APPLE__
+        /* CW HACK 22800 */
+        if (!is_postscript_supported())
+        {
+            char tempfile[] = "/tmp/winspool.XXXXXXXX";
+            int fd = mkstemp(tempfile);
+
+            if (fd == -1)
+            {
+                WARN("mkstemp failed: %d\n", errno);
+                return FALSE;
+            }
+            close(fd);
+
+            if (!(doc->cups.filename = strdup(tempfile)))
+            {
+                unlink(tempfile);
+                return FALSE;
+            }
+            doc->cups.fd = open(tempfile, O_TRUNC | O_WRONLY | O_NOFOLLOW);
+            if (doc->cups.fd == -1)
+            {
+                WARN("Unable to open temp file %s\n", debugstr_a(tempfile));
+                unlink(tempfile);
+                free(doc->cups.filename);
+                doc->cups.filename = NULL;
+                return FALSE;
+            }
+        }
+#endif
 
         doc->write_doc = cups_write_doc;
         doc->end_doc = cups_end_doc;

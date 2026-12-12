@@ -269,9 +269,11 @@ struct desktop *get_desktop_obj( struct process *process, obj_handle_t handle, u
 
 /* create a desktop object */
 static struct desktop *create_desktop( const struct unicode_str *name, unsigned int attr,
-                                       unsigned int flags, struct winstation *winstation )
+                                       unsigned int flags, unsigned int width, unsigned int height,
+                                       struct winstation *winstation )
 {
     struct desktop *desktop, *current_desktop;
+    const unsigned int desktop_flags = DF_WINE_VIRTUAL_DESKTOP | DF_WINE_ROOT_DESKTOP;
 
     if ((desktop = create_named_object( &winstation->obj, &desktop_ops, name, attr, NULL )))
     {
@@ -317,6 +319,8 @@ static struct desktop *create_desktop( const struct unicode_str *name, unsigned 
             SHARED_WRITE_BEGIN( desktop->shared, desktop_shm_t )
             {
                 shared->flags = flags;
+                shared->width = width;
+                shared->height = height;
                 shared->cursor.x = 0;
                 shared->cursor.y = 0;
                 shared->cursor.last_change = 0;
@@ -332,11 +336,31 @@ static struct desktop *create_desktop( const struct unicode_str *name, unsigned 
         }
         else
         {
+            /* Reusing an existing desktop must not keep stale state around: force the
+             * requested flags and the virtual desktop size, so that a desktop left
+             * behind by an aborted session does not pin the old geometry.  A create
+             * request without any desktop flag (the implicit desktop connection done
+             * by every new process) must not clear the inherited flags. */
             SHARED_WRITE_BEGIN( desktop->shared, desktop_shm_t )
             {
-                shared->flags |= flags & (DF_WINE_VIRTUAL_DESKTOP | DF_WINE_ROOT_DESKTOP);
+                if (flags & desktop_flags)
+                    shared->flags = (shared->flags & ~desktop_flags) | (flags & desktop_flags);
+                if (width && height)
+                {
+                    shared->width = width;
+                    shared->height = height;
+                }
             }
             SHARED_WRITE_END;
+
+            /* A pending close timeout belongs to a previous, non-virtual use of
+             * this name; it would unlink the freshly reused virtual desktop and
+             * post a WM_CLOSE to it. */
+            if ((flags & DF_WINE_VIRTUAL_DESKTOP) && desktop->close_timeout)
+            {
+                remove_timeout_user( desktop->close_timeout );
+                desktop->close_timeout = NULL;
+            }
 
             clear_error();
         }
@@ -348,8 +372,9 @@ static void desktop_dump( struct object *obj, int verbose )
 {
     struct desktop *desktop = (struct desktop *)obj;
 
-    fprintf( stderr, "Desktop flags=%x winstation=%p top_win=%p hooks=%p\n",
-             desktop->shared->flags, desktop->winstation, desktop->top_window, desktop->global_hooks );
+    fprintf( stderr, "Desktop flags=%x size=%ux%u users=%u winstation=%p top_win=%p hooks=%p\n",
+             desktop->shared->flags, desktop->shared->width, desktop->shared->height,
+             desktop->users, desktop->winstation, desktop->top_window, desktop->global_hooks );
 }
 
 static int desktop_link_name( struct object *obj, struct object_name *name, struct object *parent )
@@ -716,7 +741,8 @@ DECL_HANDLER(create_desktop)
     }
     if ((winstation = get_process_winstation( current->process, WINSTA_CREATEDESKTOP )))
     {
-        if ((desktop = create_desktop( &name, req->attributes, req->flags, winstation )))
+        if ((desktop = create_desktop( &name, req->attributes, req->flags,
+                                       req->width, req->height, winstation )))
         {
             if (!winstation->input_desktop) set_input_desktop( winstation, desktop );
             reply->handle = alloc_handle( current->process, desktop, req->access, req->attributes );

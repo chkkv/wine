@@ -2693,13 +2693,32 @@ static BOOL parse_size( const WCHAR *size, DWORD *width, DWORD *height )
     return !*end;
 }
 
-/* retrieve the default desktop size from the registry */
-static BOOL get_default_desktop_size( DWORD *width, DWORD *height )
+/* retrieve the virtual desktop size: the size recorded on the desktop object
+ * when it was created (or last reused) takes precedence over the registry, so
+ * that reusing a desktop name with a different size takes effect immediately
+ * instead of being pinned by the size of a previous session. */
+static BOOL get_virtual_desktop_size( DWORD *width, DWORD *height )
 {
+    struct object_lock lock = OBJECT_LOCK_INIT;
+    const desktop_shm_t *desktop_shm;
     WCHAR buffer[4096];
     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
     DWORD size;
     HKEY hkey;
+    NTSTATUS status;
+    BOOL ret = FALSE;
+
+    while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
+    {
+        if (desktop_shm->width && desktop_shm->height)
+        {
+            *width = desktop_shm->width;
+            *height = desktop_shm->height;
+            ret = TRUE;
+        }
+        else ret = FALSE;
+    }
+    if (ret) return TRUE;
 
     /* @@ Wine registry key: HKCU\Software\Wine\Explorer\Desktops */
     if (!(hkey = reg_open_hkcu_key( "Software\\Wine\\Explorer\\Desktops" ))) return FALSE;
@@ -2753,7 +2772,7 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
     gpu->source_count++;
     ctx->source_count++;
 
-    if (!get_default_desktop_size( &initial.dmPelsWidth, &initial.dmPelsHeight ))
+    if (!get_virtual_desktop_size( &initial.dmPelsWidth, &initial.dmPelsHeight ))
     {
         initial.dmPelsWidth = maximum.dmPelsWidth;
         initial.dmPelsHeight = maximum.dmPelsHeight;

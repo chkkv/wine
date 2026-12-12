@@ -68,6 +68,7 @@ WOW_PEB *wow_peb = NULL;
 USHORT *uctable = NULL, *lctable = NULL;
 SIZE_T startup_info_size = 0;
 BOOL is_prefix_bootstrap = FALSE;
+BOOL wow64_using_32bit_prefix = FALSE;
 
 static const WCHAR bootstrapW[] = {'W','I','N','E','B','O','O','T','S','T','R','A','P','M','O','D','E'};
 
@@ -881,6 +882,9 @@ static WCHAR *get_initial_environment( SIZE_T *pos, SIZE_T *size )
     {
         char *str = *e;
 
+        /* internal WOA emulation setting, not visible to Windows apps */
+        if (STARTS_WITH( str, "WINE_WOA_EMU=" )) continue;
+
         /* skip Unix special variables and use the Wine variants instead */
         if (STARTS_WITH( str, "WINE" ))
         {
@@ -1056,6 +1060,9 @@ static void add_dynamic_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size )
     append_envA( env, pos, size, "WINEUSERLOCALE", user_locale );
     append_envA( env, pos, size, "SystemDrive", "C:" );
     append_envA( env, pos, size, "SystemRoot", "C:\\windows" );
+
+    /* CW HACK 20810: Set this environment variable so PE code can look for it. */
+    if (wow64_using_32bit_prefix) append_envA( env, pos, size, "WINEWOW6432BPREFIXMODE", "1" );
 }
 
 
@@ -2418,7 +2425,12 @@ ULONG WINAPI RtlNtStatusToDosError( NTSTATUS status )
  */
 DWORD WINAPI RtlGetLastWin32Error(void)
 {
-    return NtCurrentTeb()->LastErrorValue;
+    TEB *teb = NtCurrentTeb();
+#ifdef _WIN64
+    WOW_TEB *wow_teb = get_wow_teb( teb );
+    if (wow_teb) return wow_teb->LastErrorValue;
+#endif
+    return teb->LastErrorValue;
 }
 
 /**********************************************************************

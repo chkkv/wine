@@ -261,6 +261,43 @@ struct rectangle
 };
 
 
+struct desktop_layer
+{
+    user_handle_t  child;
+    unsigned int   context_id;
+    struct rectangle rect;
+    unsigned int   z_order;
+    unsigned int   flags;
+    unsigned int   refresh;
+    unsigned int   surface_id;
+    unsigned int   surface_width;
+    unsigned int   surface_height;
+    unsigned int   surface_stride;
+    unsigned int   surface_format;
+    int            surface_x;
+    int            surface_y;
+    unsigned int   surface_dest_width;
+    unsigned int   surface_dest_height;
+    unsigned int   surface_opaque;
+    unsigned int   surface_seq;
+    unsigned int   surface_slot;
+    unsigned int   surface_damage_seq;
+    int            surface_damage_x;
+    int            surface_damage_y;
+    unsigned int   surface_damage_width;
+    unsigned int   surface_damage_height;
+    unsigned int   base_surface_id;
+    unsigned int   base_surface_width;
+    unsigned int   base_surface_height;
+    unsigned int   base_surface_stride;
+    unsigned int   base_surface_format;
+    unsigned int   base_surface_dest_width;
+    unsigned int   base_surface_dest_height;
+    unsigned int   base_surface_opaque;
+    unsigned int   base_surface_seq;
+};
+
+
 struct async_data
 {
     obj_handle_t    handle;
@@ -988,6 +1025,8 @@ struct shared_cursor
 typedef volatile struct
 {
     unsigned int         flags;
+    unsigned int         width;
+    unsigned int         height;
     struct shared_cursor cursor;
     unsigned char        keystate[256];
     unsigned __int64     monitor_serial;
@@ -3515,6 +3554,127 @@ struct get_desktop_window_reply
 
 
 
+struct set_desktop_layer_request
+{
+    struct request_header __header;
+    user_handle_t  desktop;
+    user_handle_t  child;
+    unsigned int   context_id;
+    struct rectangle rect;
+    unsigned int   z_order;
+    unsigned int   flags;
+    unsigned int   refresh;
+    char __pad_52[4];
+};
+struct set_desktop_layer_reply
+{
+    struct reply_header __header;
+};
+
+#define DESKTOP_LAYER_FLAG_VISIBLE  0x01
+#define DESKTOP_LAYER_FLAG_REMOVE   0x02
+
+
+
+struct set_desktop_layer_surface_request
+{
+    struct request_header __header;
+    user_handle_t  desktop;
+    user_handle_t  child;
+    unsigned int   surface_id;
+    unsigned int   surface_width;
+    unsigned int   surface_height;
+    unsigned int   surface_stride;
+    unsigned int   surface_format;
+    int            surface_x;
+    int            surface_y;
+    unsigned int   surface_dest_width;
+    unsigned int   surface_dest_height;
+    unsigned int   surface_opaque;
+    unsigned int   surface_seq;
+};
+struct set_desktop_layer_surface_reply
+{
+    struct reply_header __header;
+    unsigned int   surface_seq;
+    char __pad_12[4];
+};
+
+
+/* Publish the damaged region of the shared IOSurface currently backing a
+ * virtual desktop layer.  The surface request itself is already at the
+ * 64-byte request size limit, so the damage travels in its own request.  The
+ * damage is only meaningful for the surface whose producer frame id matches
+ * @surface_seq; a request for an older frame is ignored and the host then
+ * treats the whole surface as changed.  A zero-sized rectangle also means
+ * "whole surface changed". */
+struct set_desktop_layer_damage_request
+{
+    struct request_header __header;
+    user_handle_t  desktop;
+    user_handle_t  child;
+    unsigned int   surface_id;
+    unsigned int   surface_slot;
+    unsigned int   surface_seq;
+    int            damage_x;
+    int            damage_y;
+    unsigned int   damage_width;
+    unsigned int   damage_height;
+};
+struct set_desktop_layer_damage_reply
+{
+    struct reply_header __header;
+};
+
+
+/* Publish the full-window base surface of a virtual desktop layer.  The base
+ * is the window surface below a client drawable (title bar, frame and the
+ * GDI-painted parts of the window).  It has its own slot so that a D3D/DXMT
+ * client drawable keeps owning the layer content while a geometry change can
+ * still republish the frame. */
+struct set_desktop_layer_base_surface_request
+{
+    struct request_header __header;
+    user_handle_t  desktop;
+    user_handle_t  child;
+    unsigned int   surface_id;
+    unsigned int   surface_width;
+    unsigned int   surface_height;
+    unsigned int   surface_stride;
+    unsigned int   surface_format;
+    unsigned int   surface_dest_width;
+    unsigned int   surface_dest_height;
+    unsigned int   surface_opaque;
+    unsigned int   surface_seq;
+};
+struct set_desktop_layer_base_surface_reply
+{
+    struct reply_header __header;
+    unsigned int   surface_seq;
+    char __pad_12[4];
+};
+
+
+
+struct get_desktop_layers_request
+{
+    struct request_header __header;
+    user_handle_t  desktop;
+    unsigned int   since_seq;
+    unsigned int   offset;
+    unsigned int   count;
+    char __pad_28[4];
+};
+struct get_desktop_layers_reply
+{
+    struct reply_header __header;
+    unsigned int   seq;
+    unsigned int   total;
+    /* VARARG(layers,bytes); */
+};
+
+
+
 struct set_window_owner_request
 {
     struct request_header __header;
@@ -4061,6 +4221,8 @@ struct create_desktop_request
 {
     struct request_header __header;
     unsigned int flags;
+    unsigned int width;
+    unsigned int height;
     unsigned int access;
     unsigned int attributes;
     /* VARARG(name,unicode_str); */
@@ -5999,6 +6161,8 @@ struct get_inproc_sync_fd_reply
     struct reply_header __header;
     int           type;
     unsigned int access;
+    unsigned int shm_idx;
+    char __pad_20[4];
 };
 
 
@@ -6306,6 +6470,11 @@ enum request
     REQ_create_window,
     REQ_destroy_window,
     REQ_get_desktop_window,
+    REQ_set_desktop_layer,
+    REQ_set_desktop_layer_surface,
+    REQ_set_desktop_layer_damage,
+    REQ_set_desktop_layer_base_surface,
+    REQ_get_desktop_layers,
     REQ_set_window_owner,
     REQ_get_window_info,
     REQ_init_window_info,
@@ -6619,6 +6788,11 @@ union generic_request
     struct create_window_request create_window_request;
     struct destroy_window_request destroy_window_request;
     struct get_desktop_window_request get_desktop_window_request;
+    struct set_desktop_layer_request set_desktop_layer_request;
+    struct set_desktop_layer_surface_request set_desktop_layer_surface_request;
+    struct set_desktop_layer_damage_request set_desktop_layer_damage_request;
+    struct set_desktop_layer_base_surface_request set_desktop_layer_base_surface_request;
+    struct get_desktop_layers_request get_desktop_layers_request;
     struct set_window_owner_request set_window_owner_request;
     struct get_window_info_request get_window_info_request;
     struct init_window_info_request init_window_info_request;
@@ -6930,6 +7104,11 @@ union generic_reply
     struct create_window_reply create_window_reply;
     struct destroy_window_reply destroy_window_reply;
     struct get_desktop_window_reply get_desktop_window_reply;
+    struct set_desktop_layer_reply set_desktop_layer_reply;
+    struct set_desktop_layer_surface_reply set_desktop_layer_surface_reply;
+    struct set_desktop_layer_damage_reply set_desktop_layer_damage_reply;
+    struct set_desktop_layer_base_surface_reply set_desktop_layer_base_surface_reply;
+    struct get_desktop_layers_reply get_desktop_layers_reply;
     struct set_window_owner_reply set_window_owner_reply;
     struct get_window_info_reply get_window_info_reply;
     struct init_window_info_reply init_window_info_reply;
@@ -7093,6 +7272,6 @@ union generic_reply
     struct d3dkmt_mutex_release_reply d3dkmt_mutex_release_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 930
+#define SERVER_PROTOCOL_VERSION 1821
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

@@ -25,13 +25,35 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #import "cocoa_window.h"
+#include "vd_layer_host.h"
+#include "vd_layer_producer.h"
+
+
+typedef uint32_t macdrv_ca_context_id;
+
+@interface CAContext : NSObject
++ (id)contextWithCGSConnection:(uint32_t)connection options:(NSDictionary *)options;
+@property(readonly) macdrv_ca_context_id contextId;
+- (void)setLayer:(CALayer *)layer;
+@end
+
+@interface CALayerHost : CALayer
+- (void)setContextId:(macdrv_ca_context_id)contextId;
+@end
+
+extern uint32_t CGSMainConnectionID(void);
 
 #include "macdrv_cocoa.h"
 #import "cocoa_app.h"
 #import "cocoa_event.h"
 #import "cocoa_opengl.h"
+#import "d3dmetal_objc.h"
+
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
@@ -370,8 +392,12 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     NSMutableAttributedString* markedText;
     NSRange markedTextSelection;
+    BOOL ignoreIMECallbacks;
 
     int backingSize[2];
+
+@public void *d3dmetal_client_surface;
+@public void *client_surface;
 
     WineMetalView *_metalView;
 }
@@ -386,6 +412,9 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     - (void) wine_setBackingSize:(const int*)newBackingSize;
 
     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
+    - (void) addRemoteLayerWithContextId:(macdrv_ca_context_id)contextId frame:(CGRect)frame;
+
+    - (void) resetIMEComposition;
 
 @end
 
@@ -415,6 +444,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 @property (readonly, copy, nonatomic) NSArray* childWineWindows;
 
 @property (retain, nonatomic) CAShapeLayer* contentViewMaskLayer;
+@property (retain, nonatomic) CALayer* minimizeSnapshotLayer;
 
     - (void) setShape:(CGPathRef)newShape;
 
@@ -476,6 +506,14 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
 @implementation WineContentView
 
+    - (void) addRemoteLayerWithContextId:(macdrv_ca_context_id)contextId frame:(CGRect)frame
+    {
+        CALayerHost* host = [CALayerHost layer];
+        [host setContextId:contextId];
+        host.frame = frame;
+        [self.layer addSublayer:host];
+    }
+
 @synthesize everHadGLContext = _everHadGLContext;
 
     - (instancetype) initWithFrame:(NSRect)frame
@@ -524,6 +562,19 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         if (window.closing)
             return;
 
+        /* The virtual desktop background is painted into the desktop window's
+         * own surface, but it must be scaled together with the hosted child
+         * layers.  Hand it to the layer host, which renders it in the scaled
+         * content container, and do not let the content view's layer display
+         * an unscaled copy. */
+        if (window.virtualDesktop)
+        {
+            if (colorImage)
+                macdrv_host_layer_set_background(window, colorImage);
+            [window windowDidDrawContent];
+            return;
+        }
+
         imageRect = layer.bounds;
         imageRect.origin.x *= layer.contentsScale;
         imageRect.origin.y *= layer.contentsScale;
@@ -560,6 +611,9 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (void) setColorImage:(CGImageRef)image
     {
+        if (getenv("VD_LAYER_DEBUG"))
+            fprintf(stderr, "VDTRACE cocoa-color-image %zux%zu\n",
+                    CGImageGetWidth(image), CGImageGetHeight(image));
         CGImageRelease(colorImage);
         colorImage = CGImageRetain(image);
     }
@@ -779,10 +833,41 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         [[self inputContext] discardMarkedText];
     }
 
+    /* Clear the marked text without reporting a composition change.  Used
+     * when the virtual desktop target changes: the old target is cancelled
+     * explicitly by the window code and the new one starts from scratch. */
+    - (void) clearMarkedTextSilently
+    {
+        BOOL old = ignoreIMECallbacks;
+        ignoreIMECallbacks = YES;
+        [markedText deleteCharactersInRange:NSMakeRange(0, [markedText length])];
+        markedTextSelection = NSMakeRange(0, 0);
+        [[self inputContext] discardMarkedText];
+        ignoreIMECallbacks = old;
+    }
+
+    - (void) resetIMEComposition
+    {
+        [self clearMarkedTextSilently];
+    }
+
     - (void) completeText:(NSString*)text
     {
         macdrv_event* event;
         WineWindow* window = (WineWindow*)[self window];
+
+        if (ignoreIMECallbacks) return;
+
+        /* In a virtual desktop the Cocoa window belongs to the desktop
+         * process while the focused window usually lives in the game
+         * process.  Store the committed text for the Win32 thread, which
+         * forwards it to the focused child; no Wine call is allowed here. */
+        if (window.virtualDesktop)
+        {
+            macdrv_virtual_desktop_ime_store((CFStringRef)text, 1, 0, 0);
+            [self clearMarkedTextSilently];
+            return;
+        }
 
         event = macdrv_create_event(IM_SET_TEXT, window);
         event->im_set_text.himc = [window himc];
@@ -860,12 +945,23 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
             macdrv_event* event;
             WineWindow* window = (WineWindow*)[self window];
 
+            if (ignoreIMECallbacks) return;
+
             if (replacementRange.location == NSNotFound)
                 replacementRange = NSMakeRange(0, [markedText length]);
 
             [markedText replaceCharactersInRange:replacementRange withString:string];
             markedTextSelection = selectedRange;
             markedTextSelection.location += replacementRange.location;
+
+            if (window.virtualDesktop)
+            {
+                macdrv_virtual_desktop_ime_store((CFStringRef)[markedText string], 0,
+                                                 (int)markedTextSelection.location,
+                                                 (int)(markedTextSelection.location + markedTextSelection.length));
+                [[self inputContext] invalidateCharacterCoordinates];
+                return;
+            }
 
             event = macdrv_create_event(IM_SET_TEXT, window);
             event->im_set_text.himc = [window himc];
@@ -927,9 +1023,24 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
         aRange = NSIntersectionRange(aRange, NSMakeRange(0, [markedText length]));
 
-        pthread_mutex_lock(&ime_composition_rect_mutex);
-        ret = NSRectFromCGRect(cgrect_mac_from_win(ime_composition_rect));
-        pthread_mutex_unlock(&ime_composition_rect_mutex);
+        if ([(WineWindow*)[self window] virtualDesktop])
+        {
+            CGRect caret;
+
+            /* The caret is owned by the focused child's process; it is
+             * published in guest coordinates and mapped to the Cocoa
+             * window here so the candidate window follows the game. */
+            if (macdrv_virtual_desktop_ime_caret(&caret))
+                ret = NSRectFromCGRect(cgrect_mac_from_win(caret));
+            else
+                ret = NSZeroRect;
+        }
+        else
+        {
+            pthread_mutex_lock(&ime_composition_rect_mutex);
+            ret = NSRectFromCGRect(cgrect_mac_from_win(ime_composition_rect));
+            pthread_mutex_unlock(&ime_composition_rect_mutex);
+        }
 
         [[WineApplicationController sharedController] flipRect:&ret];
 
@@ -979,7 +1090,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (CALayer*) makeBackingLayer
     {
-        CAMetalLayer *layer = [CAMetalLayer layer];
+        CAMetalLayer *layer = [WineMetalLayer layer];
         layer.device = _device;
         layer.framebufferOnly = YES;
         layer.magnificationFilter = kCAFilterNearest;
@@ -996,11 +1107,28 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 @end
 
 
+/* CGWindowListCreateImage is marked unavailable in the macOS 15 SDK but the
+ * symbol is still present at runtime.  Look it up dynamically so the build
+ * does not depend on the deprecated declaration. */
+
+static CGImageRef capture_window_image(CGRect rect, CGWindowID window)
+{
+    typedef CGImageRef (*create_image_fn)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
+    static create_image_fn create_image;
+
+    if (!create_image)
+        create_image = (create_image_fn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+    if (!create_image) return NULL;
+    return create_image(rect, kCGWindowListOptionIncludingWindow, window,
+                        kCGWindowImageBoundsIgnoreFraming);
+}
+
 @implementation WineWindow
 
     static WineWindow* causing_becomeKeyWindow;
 
-    @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, fakingClose, closing, latentParentWindow, hwnd, queue;
+    @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, virtualDesktop, fakingClose, closing, latentParentWindow, hwnd, queue;
+    @synthesize minimizeSnapshotLayer;
     @synthesize drawnSinceShown;
     @synthesize shapeChangedSinceLastDraw;
     @synthesize usePerPixelAlpha;
@@ -1224,6 +1352,14 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
         resizable = wf->resizable;
         [self adjustFeaturesForState];
+        if (virtualDesktop)
+        {
+            /* -setStyleMask: may recreate/reset the standard buttons. */
+            [self setCollectionBehavior:(([self collectionBehavior] | NSWindowCollectionBehaviorFullScreenNone)
+                                        & ~(NSWindowCollectionBehaviorFullScreenPrimary |
+                                            NSWindowCollectionBehaviorFullScreenAuxiliary))];
+            [self configureVirtualDesktopZoomButton];
+        }
         [self setHasShadow:wf->shadow];
     }
 
@@ -2117,8 +2253,8 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         [self makeKeyWindow];
         causing_becomeKeyWindow = nil;
 
-        [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_GOT_FOCUS) |
-                                         event_mask_for_type(WINDOW_LOST_FOCUS)
+        /* CrossOver Hack #18896: don't discard WINDOW_GOT_FOCUS events */
+        [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_LOST_FOCUS)
                                forWindow:self];
     }
 
@@ -2396,7 +2532,17 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
             rect.origin.x += (CGRectGetHeight(rect) - CGRectGetWidth(rect)) / 2;
         }
 
+        /* Match the rounded corners of native minimized-window tiles. */
+        CGPathRef rounded = macdrv_create_rounded_rect_path(rect, CGRectGetWidth(rect) * 0.08);
+        CGContextSaveGState(cgcontext);
+        if (rounded)
+        {
+            CGContextAddPath(cgcontext, rounded);
+            CGContextClip(cgcontext);
+            CGPathRelease(rounded);
+        }
         CGContextDrawImage(cgcontext, rect, windowImage);
+        CGContextRestoreGState(cgcontext);
         [appImage drawInRect:NSMakeRect(156, 4, 96, 96)
                     fromRect:NSZeroRect
                    operation:NSCompositingOperationSourceOver
@@ -2434,6 +2580,20 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     /*
      * ---------- NSWindow method overrides ----------
      */
+    - (void) makeKeyWindowForVirtualDesktop
+    {
+        causing_becomeKeyWindow = self;
+        [self makeKeyAndOrderFront:nil];
+        causing_becomeKeyWindow = nil;
+
+        if (getenv("VD_TRACE_FOCUS"))
+        {
+            fprintf(stderr, "VDTRACE focus force-key window=%p key=%d appKey=%p\n",
+                    self, [self isKeyWindow] ? 1 : 0, [NSApp keyWindow]);
+            fflush(stderr);
+        }
+    }
+
     - (BOOL) canBecomeKeyWindow
     {
         if (causing_becomeKeyWindow == self) return YES;
@@ -2533,7 +2693,17 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
            views.  We want to bypass that feature, so directly route key-down
            events to -keyDown:. */
         if (type == NSEventTypeKeyDown)
+        {
+            if (getenv("VD_TRACE_FOCUS"))
+            {
+                id responder = [self firstResponder];
+                fprintf(stderr, "VDTRACE focus sendEvent window=%p responder=%p(%s) keycode=%u\n",
+                        self, responder, [[responder className] UTF8String],
+                        (unsigned int)[event keyCode]);
+                fflush(stderr);
+            }
             [[self firstResponder] keyDown:event];
+        }
         else
         {
             if (!draggingPhase && maximized && ![self isMovable] &&
@@ -2622,8 +2792,58 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         }
     }
 
+    - (void) addMinimizeSnapshot
+    {
+        NSRect frame = self.frame;
+        NSRect content = [self contentRectForFrameRect:frame];
+        CGImageRef full, image = NULL;
+        CGFloat scale_x, scale_y;
+        CGRect crop;
+
+        if (!virtualDesktop || self.minimizeSnapshotLayer) return;
+
+        /* IncludeWindow captures the complete window; the image is in window
+         * coordinates, so crop the title bar out using the content/frame
+         * relationship.  Do not use a screen-space rectangle here:
+         * CGWindowListCreateImage uses top-left Quartz coordinates while
+         * NSWindow frames are bottom-left Cocoa coordinates. */
+        full = capture_window_image(CGRectNull, (CGWindowID)[self windowNumber]);
+        if (!full) return;
+
+        scale_x = CGImageGetWidth(full) / NSWidth(frame);
+        scale_y = CGImageGetHeight(full) / NSHeight(frame);
+        crop = CGRectMake((content.origin.x - frame.origin.x) * scale_x,
+                          (NSMaxY(frame) - NSMaxY(content)) * scale_y,
+                          NSWidth(content) * scale_x,
+                          NSHeight(content) * scale_y);
+        image = CGImageCreateWithImageInRect(full, crop);
+        CGImageRelease(full);
+        if (!image) return;
+
+        self.minimizeSnapshotLayer = [CALayer layer];
+        self.minimizeSnapshotLayer.frame = self.contentView.bounds;
+        self.minimizeSnapshotLayer.contents = (id)image;
+        self.minimizeSnapshotLayer.contentsGravity = kCAGravityResize;
+        self.minimizeSnapshotLayer.contentsScale = self.backingScaleFactor;
+        self.minimizeSnapshotLayer.zPosition = 2000;
+        [self.contentView.layer addSublayer:self.minimizeSnapshotLayer];
+        CGImageRelease(image);
+    }
+
+    - (void) removeMinimizeSnapshot
+    {
+        [self.minimizeSnapshotLayer removeFromSuperlayer];
+        self.minimizeSnapshotLayer = nil;
+    }
+
     - (void) miniaturize:(id)sender
     {
+        /* AppKit's window animation does not capture the CAMetalLayer which
+         * carries the virtual desktop background, so the scale animation
+         * would show that area as black.  Keep a snapshot layer above it for
+         * the duration of the animation. */
+        [self addMinimizeSnapshot];
+
         /* When Stage Manager is enabled, miniaturize: just moves the app/window to
          * the background rather than minimizing the window.
          * Don't start minimizing the window on the Win32 side.
@@ -2692,6 +2912,10 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         if (flag)
             [self setAutodisplay:YES];
         [super setFrame:frameRect display:flag];
+        /* The content scale must follow the new window size at once; the
+         * Win32 WINDOW_FRAME_CHANGED round trip is only used for geometry. */
+        if (virtualDesktop)
+            macdrv_host_layer_content_resized(self, [self contentRectForFrameRect:self.frame].size);
     }
 
     - (void) setFrame:(NSRect)frameRect display:(BOOL)displayFlag animate:(BOOL)animateFlag
@@ -2699,6 +2923,8 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         if (displayFlag)
             [self setAutodisplay:YES];
         [super setFrame:frameRect display:displayFlag animate:animateFlag];
+        if (virtualDesktop)
+            macdrv_host_layer_content_resized(self, [self contentRectForFrameRect:self.frame].size);
     }
 
     - (void) windowDidDrawContent
@@ -2822,6 +3048,14 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
      */
     - (void) keyDown:(NSEvent *)theEvent
     {
+        if (getenv("VD_TRACE_FOCUS"))
+        {
+            fprintf(stderr, "VDTRACE focus keydown window=%p keycode=%u repeat=%d keyWindow=%p\n",
+                    self, (unsigned int)[theEvent keyCode], [theEvent isARepeat] ? 1 : 0,
+                    [NSApp keyWindow]);
+            fflush(stderr);
+        }
+
         if ([theEvent isARepeat])
         {
             if (!allowKeyRepeats)
@@ -2935,11 +3169,18 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     - (void)windowDidBecomeKey:(NSNotification *)notification
     {
         WineApplicationController* controller = [WineApplicationController sharedController];
+
+        if (getenv("VD_TRACE_FOCUS"))
+        {
+            fprintf(stderr, "VDTRACE focus window-became-key window=%p appKey=%p virtualDesktop=%d\n",
+                    self, [NSApp keyWindow], virtualDesktop ? 1 : 0);
+            fflush(stderr);
+        }
         NSEvent* event = [controller lastFlagsChanged];
         if (event)
             [self flagsChanged:event];
 
-        if (causing_becomeKeyWindow == self) return;
+        /* CrossOver Hack #18896: don't return here based on causing_becomeKeyWindow */
 
         [controller windowGotFocus:self];
     }
@@ -2957,6 +3198,13 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     - (void)windowDidDeminiaturize:(NSNotification *)notification
     {
         WineApplicationController* controller = [WineApplicationController sharedController];
+
+        /* Keep the snapshot until the Metal host has had a chance to present
+         * a fresh frame.  Removing it at the exact end of the AppKit
+         * animation leaves a brief black flash where the Metal layer is not
+         * ready yet. */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{ [self removeMinimizeSnapshot]; });
 
         if (!ignore_windowDeminiaturize)
             [self postDidUnminimizeEvent];
@@ -2985,6 +3233,8 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (void) windowDidEndLiveResize:(NSNotification *)notification
     {
+        if (virtualDesktop) return;
+
         if (!maximized)
         {
             macdrv_event* event = macdrv_create_event(WINDOW_RESIZE_ENDED, self);
@@ -3030,6 +3280,11 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     {
         macdrv_event* event;
 
+        /* Keep the snapshot while the window is minimized: AppKit uses the
+         * same layer tree for the restore animation, which otherwise shows
+         * the Metal layer as black when popping out of the Dock.  It is
+         * removed again in windowDidDeminiaturize. */
+
         if (fullscreen && [self isOnActiveSpace])
             [[WineApplicationController sharedController] updateFullscreenWindows];
 
@@ -3049,6 +3304,13 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     {
         macdrv_event* event;
 
+        if (getenv("VD_TRACE_FOCUS"))
+        {
+            fprintf(stderr, "VDTRACE focus window-resigned-key window=%p appKey=%p virtualDesktop=%d causing=%p\n",
+                    self, [NSApp keyWindow], virtualDesktop ? 1 : 0, causing_becomeKeyWindow);
+            fflush(stderr);
+        }
+
         if (causing_becomeKeyWindow) return;
 
         event = macdrv_create_event(WINDOW_LOST_FOCUS, self);
@@ -3058,7 +3320,11 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (void)windowDidResize:(NSNotification *)notification skipSizeMove:(BOOL)skipSizeMove
     {
-        NSRect frame = self.wine_fractionalFrame;
+        /* The virtual desktop's Cocoa frame is user-controlled; wineFrame
+         * still holds the guest desktop rectangle, so using it here would
+         * report a stale frame and make a moved window snap back after
+         * deminiaturizing. */
+        NSRect frame = virtualDesktop ? self.frame : self.wine_fractionalFrame;
 
         if ([self inLiveResize])
         {
@@ -3082,6 +3348,9 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
                             resizing:[self inLiveResize]
                         skipSizeMove:skipSizeMove];
 
+        if (virtualDesktop)
+            macdrv_host_layer_content_resized(self, [self contentRectForFrameRect:self.frame].size);
+
         [[[self contentView] inputContext] invalidateCharacterCoordinates];
         [self updateFullscreen];
     }
@@ -3089,6 +3358,110 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     - (void)windowDidResize:(NSNotification *)notification
     {
         [self windowDidResize:notification skipSizeMove:FALSE];
+    }
+
+    /* The green button of a resizable AppKit window normally enters a
+     * separate full-screen space.  The virtual desktop instead zooms to the
+     * largest rectangle with the guest aspect ratio that fits the screen. */
+    - (void) configureVirtualDesktopZoomButton
+    {
+        NSButton* button = [self standardWindowButton:NSWindowZoomButton];
+
+        if (button)
+        {
+            [button setTarget:self];
+            [button setAction:@selector(virtualDesktopZoomButton:)];
+        }
+    }
+
+    - (void) virtualDesktopZoomButton:(id)sender
+    {
+        [self virtualDesktopToggleZoom];
+    }
+
+    - (void) setVirtualDesktopSize:(NSSize)size
+    {
+        virtualDesktopSize = size;
+        virtualDesktopZoomedFrame = NSZeroRect;
+
+        /* Do not let AppKit turn the green button into full screen. */
+        [self setCollectionBehavior:(([self collectionBehavior] | NSWindowCollectionBehaviorFullScreenNone)
+                                    & ~(NSWindowCollectionBehaviorFullScreenPrimary |
+                                        NSWindowCollectionBehaviorFullScreenAuxiliary))];
+        [self configureVirtualDesktopZoomButton];
+    }
+
+    /* Constrain a content size to the guest aspect ratio. */
+    - (NSSize) virtualDesktopContentSizeForSize:(NSSize)size
+    {
+        NSSize aspect = virtualDesktopSize;
+        CGFloat scale;
+
+        if (aspect.width < 1 || aspect.height < 1)
+            return size;
+
+        scale = MIN(size.width / aspect.width, size.height / aspect.height);
+        if (scale <= 0)
+            return size;
+
+        return NSMakeSize(aspect.width * scale, aspect.height * scale);
+    }
+
+    /* The zoomed state is identified by the frame, not by a separate flag:
+     * -setFrame:animate: internally starts a live resize which would clear a
+     * flag, while a user resize of a zoomed window simply changes the frame
+     * (and therefore ends the zoomed state). */
+    - (BOOL) virtualDesktopIsZoomed
+    {
+        NSRect frame = self.frame;
+
+        if (NSIsEmptyRect(virtualDesktopZoomedFrame)) return NO;
+        /* The window server may clamp the zoomed frame's origin (for example
+         * to keep the title bar under the menu bar), so only the size is a
+         * reliable marker.  A user resize changes it. */
+        return fabs(frame.size.width - virtualDesktopZoomedFrame.size.width) < 2.0 &&
+               fabs(frame.size.height - virtualDesktopZoomedFrame.size.height) < 2.0;
+    }
+
+    - (void) virtualDesktopToggleZoom
+    {
+        NSRect target;
+
+        if (virtualDesktopSize.width < 1 || virtualDesktopSize.height < 1)
+            return;
+
+        if ([self virtualDesktopIsZoomed])
+        {
+            target = virtualDesktopRestoreFrame;
+            virtualDesktopZoomedFrame = NSZeroRect;
+        }
+        else
+        {
+            NSScreen* screen = self.screen ?: [NSScreen mainScreen];
+            NSRect visible = [screen visibleFrame];
+            NSRect maxContent;
+            CGFloat scale;
+            NSSize content;
+            NSRect contentRect;
+
+            /* Fit inside the content area of the screen's visible frame so
+             * the title bar stays on screen.  The remaining screen area on
+             * the sides or above/below the window is left uncovered. */
+            maxContent = [self contentRectForFrameRect:NSMakeRect(0, 0, visible.size.width,
+                                                                  visible.size.height)];
+            scale = MIN(maxContent.size.width / virtualDesktopSize.width,
+                        maxContent.size.height / virtualDesktopSize.height);
+            content = NSMakeSize(virtualDesktopSize.width * scale,
+                                 virtualDesktopSize.height * scale);
+            contentRect = NSMakeRect(NSMinX(visible) + (visible.size.width - content.width) / 2,
+                                     NSMinY(visible) + (visible.size.height - content.height) / 2,
+                                     content.width, content.height);
+            target = [self frameRectForContentRect:contentRect];
+            virtualDesktopRestoreFrame = self.frame;
+            virtualDesktopZoomedFrame = target;
+        }
+
+        [self setFrame:target display:YES animate:YES];
     }
 
     - (BOOL)windowShouldClose:(id)sender
@@ -3101,6 +3474,14 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (BOOL) windowShouldZoom:(NSWindow*)window toFrame:(NSRect)newFrame
     {
+        if (virtualDesktop)
+        {
+            /* -windowShouldZoom: is reached for the Option-click on the
+             * green button (and by -zoom:).  Do our own equal-aspect zoom
+             * and tell AppKit not to apply its standard frame. */
+            [self virtualDesktopToggleZoom];
+            return NO;
+        }
         if (maximized)
         {
             macdrv_event* event = macdrv_create_event(WINDOW_RESTORE_REQUESTED, self);
@@ -3158,6 +3539,19 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (NSSize) windowWillResize:(NSWindow*)sender toSize:(NSSize)frameSize
     {
+        if (virtualDesktop)
+        {
+            NSRect content = [self contentRectForFrameRect:NSMakeRect(0, 0, frameSize.width,
+                                                                       frameSize.height)];
+            NSSize constrained = [self virtualDesktopContentSizeForSize:content.size];
+            NSRect frame = [self frameRectForContentRect:NSMakeRect(0, 0, constrained.width,
+                                                                    constrained.height)];
+
+            /* Do not query the guest here: its desktop resolution is fixed
+             * and only the content scale changes. */
+            return frame.size;
+        }
+
         if ([self inLiveResize])
         {
             if (maximized)
@@ -3198,6 +3592,18 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     - (void) windowWillStartLiveResize:(NSNotification *)notification
     {
         [self endWindowDragging];
+
+        if (virtualDesktop)
+        {
+            /* Resizing a zoomed desktop returns to the free size; there is no
+             * guest resize query to run.  Do not clear virtualDesktopZoomedFrame
+             * here: -setFrame:animate: also starts a live resize, and the frame
+             * comparison in -virtualDesktopIsZoomed handles a real user
+             * resize. */
+            frameAtResizeStart = [self frame];
+            resizingFromLeft = resizingFromTop = FALSE;
+            return;
+        }
 
         if (maximized)
         {
@@ -3381,6 +3787,99 @@ macdrv_window macdrv_create_cocoa_window(const struct macdrv_window_features* wf
     });
 
     return (macdrv_window)window;
+}
+
+/***********************************************************************
+ *              macdrv_create_virtual_desktop_layer
+ *
+ * Create a CAContext for a window which is rendered as a layer inside the
+ * virtual desktop window.  Core Animation requires the main thread.
+ */
+uint32_t macdrv_create_virtual_desktop_layer(double contents_scale)
+{
+    __block uint32_t context_id = 0;
+
+    OnMainThread(^{
+        context_id = macdrv_create_layer_context(contents_scale);
+    });
+
+    if (context_id && getenv("VD_LAYER_DEBUG"))
+    {
+        fprintf(stderr, "vd_layer_producer: context %u scale %.1f gpu %d\n",
+                context_id, contents_scale, macdrv_layer_context_is_gpu(context_id));
+        fflush(stderr);
+    }
+
+    return context_id;
+}
+
+/***********************************************************************
+ *              macdrv_update_virtual_desktop_layer_pixels
+ *
+ * Upload a window surface frame to a virtual desktop layer.  Returns TRUE if
+ * the frame was presented through the GPU shared surface; FALSE means the
+ * caller must use the CGImage fallback below.
+ */
+int macdrv_update_virtual_desktop_layer_pixels(uint32_t context_id, const void *pixels,
+                                               size_t stride, unsigned int width,
+                                               unsigned int height, int opaque,
+                                               const struct vd_layer_damage *damage,
+                                               int full_frame,
+                                               struct vd_layer_surface_info *surface)
+{
+    __block BOOL presented = FALSE;
+
+    if (surface) memset(surface, 0, sizeof(*surface));
+    if (!context_id || !pixels || !width || !height) return FALSE;
+
+    OnMainThread(^{
+        presented = macdrv_update_layer_pixels(context_id, pixels, stride, width, height, opaque,
+                                               damage, full_frame, surface);
+    });
+
+    return presented;
+}
+
+/***********************************************************************
+ *              macdrv_update_virtual_desktop_layer
+ *
+ * Replace the contents of a virtual desktop layer.
+ */
+void macdrv_update_virtual_desktop_layer(uint32_t context_id, CGImageRef image, CGRect bounds)
+{
+    if (!context_id || !image) return;
+
+    CGImageRetain(image);
+    OnMainThread(^{
+        macdrv_update_layer_contents(context_id, image, bounds);
+        CGImageRelease(image);
+    });
+}
+
+/***********************************************************************
+ *              macdrv_update_virtual_desktop_layer_scale
+ *
+ * Update the device-pixel scale of all layers owned by this process.
+ */
+void macdrv_update_virtual_desktop_layer_scale(double contents_scale)
+{
+    OnMainThread(^{
+        macdrv_update_layer_scale(contents_scale);
+    });
+}
+
+/***********************************************************************
+ *              macdrv_destroy_virtual_desktop_layer
+ *
+ * Invalidate a virtual desktop layer context.
+ */
+void macdrv_destroy_virtual_desktop_layer(uint32_t context_id)
+{
+    if (!context_id) return;
+
+    OnMainThread(^{
+        macdrv_destroy_layer_context(context_id);
+    });
 }
 
 /***********************************************************************
@@ -3871,6 +4370,60 @@ void macdrv_set_view_superview(macdrv_view v, macdrv_view s, macdrv_window w, ma
 }
 
 /***********************************************************************
+ *              macdrv_attach_client_surface_layer
+ *
+ * Attach the layer tree of a client surface view (which may contain the
+ * DXMT/D3DMetal Metal layer) to the CAContext of a virtual desktop child.
+ * This is what makes a Metal swap chain rendered by an off-screen client
+ * view visible in the desktop process' CALayerHost.
+ */
+int macdrv_attach_client_surface_layer(macdrv_view v, uint32_t context_id, CGRect frame,
+                                        double scale, int visible)
+{
+@autoreleasepool
+{
+    WineContentView* view = (WineContentView*)v;
+    __block int ret = FALSE;
+
+    if (!view || !context_id) return FALSE;
+
+    /* Must be synchronous: the owner thread notifies the desktop process
+     * right after this returns, and the host must not re-read the tree before
+     * the sublayer was added.  The block does not touch Wine's window data,
+     * so waiting for it cannot deadlock against a caller holding that lock. */
+    if (pthread_main_np())
+        ret = macdrv_layer_context_attach_view(context_id, view, frame, scale, visible);
+    else
+        OnMainThread(^{
+            ret = macdrv_layer_context_attach_view(context_id, view, frame, scale, visible);
+        });
+    return ret;
+}
+}
+
+/***********************************************************************
+ *              macdrv_detach_client_surface_layer
+ */
+void macdrv_detach_client_surface_layer(macdrv_view v)
+{
+@autoreleasepool
+{
+    WineContentView* view = (WineContentView*)v;
+
+    if (!view) return;
+
+    /* Synchronous so that the layer is gone before the context is destroyed
+     * or the host is asked to re-read it. */
+    if (pthread_main_np())
+        macdrv_layer_context_detach_view(view);
+    else
+        OnMainThread(^{
+            macdrv_layer_context_detach_view(view);
+        });
+}
+}
+
+/***********************************************************************
  *              macdrv_set_view_hidden
  */
 void macdrv_set_view_hidden(macdrv_view v, bool hidden)
@@ -3941,12 +4494,56 @@ void macdrv_release_metal_device(macdrv_metal_device d)
 macdrv_metal_view macdrv_view_create_metal_view(macdrv_view v, macdrv_metal_device d)
 {
     id<MTLDevice> device = (id<MTLDevice>)d;
+    if (getenv("VD_LAYER_DEBUG"))
+        fprintf(stderr, "vd_layer_producer: macdrv_view_create_metal_view view %p device %p\n", v, d);
     WineContentView* view = (WineContentView*)v;
     __block WineMetalView *metalView;
 
     OnMainThread(^{
         metalView = [view newMetalViewWithDevice:device];
+
+        if (metalView && [[metalView layer] isKindOfClass:[WineMetalLayer class]])
+        {
+            ((WineMetalLayer *)[metalView layer]).wineClientSurface =
+                    macdrv_get_view_client_surface((macdrv_view)view);
+            ((WineMetalLayer *)[metalView layer]).wineClientSurface =
+                    macdrv_get_view_client_surface((macdrv_view)view);
+            if (getenv("VD_LAYER_DEBUG"))
+                fprintf(stderr, "vd_layer_producer: metal layer %p client surface %p class %s\n",
+                        [metalView layer], ((WineMetalLayer *)[metalView layer]).wineClientSurface,
+                        object_getClassName([metalView layer]));
+        }
+        else if (metalView && getenv("VD_LAYER_DEBUG"))
+            fprintf(stderr, "vd_layer_producer: metal view layer %p is not WineMetalLayer (%s)\n",
+                    [metalView layer], object_getClassName([metalView layer]));
+
+        /* An off-screen client view (a virtual desktop child) is not in an
+         * NSWindow, so AppKit never attaches the subview's backing layer to
+         * the view's layer.  Do it explicitly: the client view's layer tree
+         * is what gets attached to the desktop CAContext. */
+        if (metalView && !view.window)
+        {
+            CALayer* contentLayer = [view layer];
+            CALayer* metalLayer = [metalView layer];
+
+            if (contentLayer && metalLayer && metalLayer.superlayer != contentLayer)
+            {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                metalLayer.frame = contentLayer.bounds;
+                metalLayer.contentsScale = contentLayer.contentsScale;
+                [contentLayer addSublayer:metalLayer];
+                [CATransaction commit];
+            }
+        }
     });
+
+    /* The layer tree of an off-screen client view changed after the view may
+     * already have been attached to the desktop CAContext.  Run this on the
+     * caller's (window owner) thread: it needs to send a wineserver request,
+     * which is not allowed from the Cocoa main thread, and the attach itself
+     * is synchronous, so the host notification is ordered after it. */
+    macdrv_client_surface_layer_changed(view);
 
     return (macdrv_metal_view)metalView;
 }
@@ -3958,6 +4555,9 @@ macdrv_metal_layer macdrv_view_get_metal_layer(macdrv_metal_view v)
 
     OnMainThread(^{
         layer = (CAMetalLayer*)view.layer;
+        if (getenv("VD_LAYER_DEBUG"))
+            fprintf(stderr, "vd_layer_producer: view_get_metal_layer view %p layer %p class %s\n",
+                    view, layer, layer ? object_getClassName((id)layer) : "(nil)");
     });
 
     return (macdrv_metal_layer)layer;
@@ -3989,6 +4589,40 @@ void macdrv_set_view_backing_size(macdrv_view v, const int backing_size[2])
 
     if ([view isKindOfClass:[WineContentView class]])
         [view wine_setBackingSize:backing_size];
+}
+
+void *macdrv_get_view_d3dmetal_client_surface(macdrv_view v)
+{
+    WineContentView* view = (WineContentView*)v;
+
+    if ([view isKindOfClass:[WineContentView class]])
+        return view->d3dmetal_client_surface;
+    return NULL;
+}
+
+void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface)
+{
+    WineContentView* view = (WineContentView*)v;
+
+    if ([view isKindOfClass:[WineContentView class]])
+        view->d3dmetal_client_surface = client_surface;
+}
+
+void macdrv_set_view_client_surface(macdrv_view v, void *client_surface)
+{
+    WineContentView* view = (WineContentView*)v;
+
+    if ([view isKindOfClass:[WineContentView class]])
+        view->client_surface = client_surface;
+}
+
+void *macdrv_get_view_client_surface(macdrv_view v)
+{
+    WineContentView* view = (WineContentView*)v;
+
+    if ([view isKindOfClass:[WineContentView class]])
+        return view->client_surface;
+    return NULL;
 }
 
 /***********************************************************************
@@ -4093,5 +4727,60 @@ void macdrv_clear_ime_text(void)
         }
         if (window)
             [[window contentView] clearMarkedText];
+    });
+}
+
+/* Discard the native composition state of the virtual desktop window without
+ * publishing an update.  Called from the Win32 thread when the focus moved or
+ * the game disabled/closed the IME. */
+void macdrv_reset_virtual_desktop_ime(void)
+{
+    OnMainThread(^{
+        WineWindow* window = (WineWindow*)[NSApp keyWindow];
+        if (![window isKindOfClass:[WineWindow class]])
+        {
+            window = (WineWindow*)[NSApp mainWindow];
+            if (![window isKindOfClass:[WineWindow class]])
+                window = [[WineApplicationController sharedController] frontWineWindow];
+        }
+        if ([window isKindOfClass:[WineWindow class]])
+            [(WineContentView*)[window contentView] resetIMEComposition];
+    });
+}
+
+
+/***********************************************************************
+ *              macdrv_set_cocoa_window_virtual_desktop
+ *
+ * Mark a Cocoa window as the container of a virtual desktop.  Input
+ * events for the whole desktop are delivered to this window, so their
+ * coordinates must be converted from screen coordinates to the Win32
+ * coordinate space of the desktop window.
+ */
+void macdrv_set_cocoa_window_virtual_desktop(macdrv_window w)
+{
+    WineWindow* window = (WineWindow*)w;
+
+    if ([window isKindOfClass:[WineWindow class]])
+        window.virtualDesktop = YES;
+}
+
+
+/***********************************************************************
+ *              macdrv_set_cocoa_window_virtual_desktop_size
+ *
+ * The virtual desktop has a fixed guest resolution while its Cocoa window
+ * can be resized.  Remember the resolution's aspect ratio and let the green
+ * button zoom instead of entering a separate full-screen space.
+ */
+void macdrv_set_cocoa_window_virtual_desktop_size(macdrv_window w, CGSize size)
+{
+    WineWindow* window = (WineWindow*)w;
+
+    if (size.width < 1.0 || size.height < 1.0) return;
+
+    OnMainThreadAsync(^{
+        if ([window isKindOfClass:[WineWindow class]])
+            [window setVirtualDesktopSize:NSSizeFromCGSize(size)];
     });
 }
