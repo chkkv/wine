@@ -300,6 +300,24 @@ static void async_timeout( void *private )
 /* free an async queue, cancelling all async operations */
 void free_async_queue( struct async_queue *queue )
 {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    struct list *entry;
+
+    while ((entry = list_head( &queue->queue )))
+    {
+        struct async *async = LIST_ENTRY( entry, struct async, queue_entry );
+
+        if (!async->completion) async->completion = fd_get_completion( async->fd, &async->comp_key );
+        /* APC delivery can finish synchronously when its thread is gone.
+         * Detach first, retaining the queue's reference until termination
+         * returns, so async_set_result() cannot release it as well. */
+        list_remove( entry );
+        async->queue = NULL;
+        async->fd = NULL;
+        async_terminate( async, STATUS_HANDLES_CLOSED );
+        release_object( &async->obj );
+    }
+#else
     struct async *async, *next;
 
     LIST_FOR_EACH_ENTRY_SAFE( async, next, &queue->queue, struct async, queue_entry )
@@ -310,6 +328,7 @@ void free_async_queue( struct async_queue *queue )
         async->queue = NULL;
         release_object( &async->obj );
     }
+#endif
 }
 
 void queue_async( struct async_queue *queue, struct async *async )
