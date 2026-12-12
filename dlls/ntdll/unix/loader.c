@@ -405,8 +405,35 @@ static void init_paths(void)
     else
     {
         if (!(dll_dir = remove_tail( ntdll_dir, get_so_dir(current_machine) ))) dll_dir = ntdll_dir;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        /* App bundles may copy the Unix ntdll beside the loader instead of
+         * linking it from lib/wine/<arch>-unix. Locate its PE siblings from
+         * the bundle layout rather than treating bin/ as lib/wine/. */
+        if (dll_dir == ntdll_dir && remove_tail( ntdll_dir, "/bin" ))
+        {
+            char *bundled = build_path( ntdll_dir, "../lib/wine" );
+            char *resolved = realpath( bundled, NULL );
+            free( bundled );
+            if (resolved) dll_dir = resolved;
+        }
+#endif
         bin_dir = build_relative_path( dll_dir, LIBDIR "/wine", BINDIR );
         data_dir = build_relative_path( dll_dir, LIBDIR "/wine", DATADIR "/wine" );
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        {
+            const char *override = getenv( "WINEDATADIR" );
+            char *resolved = NULL;
+
+            if (override && override[0] == '/') resolved = realpath( override, NULL );
+            if (!resolved && remove_tail( ntdll_dir, "/bin" ))
+            {
+                char *bundled = build_path( ntdll_dir, "../share/wine" );
+                resolved = realpath( bundled, NULL );
+                free( bundled );
+            }
+            if (resolved) data_dir = resolved;
+        }
+#endif
         wineloader = build_path( ntdll_dir, "wine" );
     }
 
