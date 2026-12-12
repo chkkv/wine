@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #ifdef __APPLE__
 #include <Security/Security.h>
+#include <TargetConditionals.h>
 #endif
 #ifdef SONAME_LIBGNUTLS
 #include <gnutls/pkcs12.h>
@@ -792,7 +793,7 @@ static void load_root_certs(void)
 {
     unsigned int i;
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     const SecTrustSettingsDomain domains[] = {
         kSecTrustSettingsDomainSystem,
         kSecTrustSettingsDomainAdmin,
@@ -822,6 +823,18 @@ static void load_root_certs(void)
             }
             CFRelease(certs);
         }
+    }
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    /* iOS has no SecTrustSettings* API.  The app ships a CA bundle and
+     * exports its path as WINE_CA_BUNDLE; import it into the ROOT store. */
+    {
+        const char *bundle = getenv( "WINE_CA_BUNDLE" );
+        if (bundle && *bundle && !access( bundle, R_OK ))
+            import_certs_from_path( bundle, FALSE );
+        else
+            WARN( "WINE_CA_BUNDLE is not set or not readable, ROOT store will be empty\n" );
     }
 #endif
 
