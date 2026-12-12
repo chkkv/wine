@@ -164,6 +164,9 @@ extern void heap_thread_detach(void);
 #ifdef __arm64ec__
 
 extern NTSTATUS arm64ec_process_init( HMODULE module );
+#ifdef __WINE_IOS__
+extern void *arm64ec_find_native_export( HMODULE module, const char *name );
+#endif
 extern NTSTATUS arm64ec_thread_init(void);
 extern IMAGE_ARM64EC_METADATA *arm64ec_get_module_metadata( HMODULE module );
 extern void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,

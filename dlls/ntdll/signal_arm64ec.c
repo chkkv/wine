@@ -1368,6 +1368,18 @@ __ASM_GLOBAL_FUNC( "#KiUserCallbackDispatcher",
                    "brk #1" )
 
 
+#ifdef __WINE_IOS__
+void *arm64ec_find_native_export( HMODULE module, const char *name )
+{
+    const IMAGE_ARM64EC_METADATA *metadata = arm64ec_get_module_metadata( module );
+    void *entry = RtlFindExportedRoutineByName( module, name );
+    void *native = metadata ? arm64ec_redirect_ptr( module, entry, metadata ) : entry;
+
+    TRACE( "%s: hybrid export %p -> %p\n", name, entry, native );
+    return native;
+}
+#endif
+
 /**************************************************************************
  *              RtlIsEcCode (NTDLL.@)
  */

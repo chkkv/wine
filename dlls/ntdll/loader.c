@@ -5168,7 +5168,12 @@ void loader_init( CONTEXT *context, void **entry )
             NtTerminateProcess( GetCurrentProcess(), status );
         }
         node_kernel32 = kernel32->ldr.DdagNode;
+#if defined(__arm64ec__) && defined(__WINE_IOS__)
+        /* This entry is called directly by ARM64 code, with no x64 emulator. */
+        pBaseThreadInitThunk = arm64ec_find_native_export( kernel32->ldr.DllBase, "BaseThreadInitThunk" );
+#else
         pBaseThreadInitThunk = RtlFindExportedRoutineByName( kernel32->ldr.DllBase, "BaseThreadInitThunk" );
+#endif
         LdrGetProcedureAddress( kernel32->ldr.DllBase, &ctrl_routine, 0, (void **)&pCtrlRoutine );
 
         actctx_init();
