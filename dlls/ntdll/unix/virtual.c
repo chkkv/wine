@@ -78,7 +78,10 @@
 /* The public iOS interfaces retain 64-bit addresses and sizes on arm64. */
 #  define mach_vm_address_t vm_address_t
 #  define mach_vm_size_t vm_size_t
-#  define mach_vm_map vm_map_64
+extern kern_return_t mach_vm_map( vm_map_t task, mach_vm_address_t *address, mach_vm_size_t size,
+                                  mach_vm_offset_t mask, int flags, mem_entry_name_port_t object,
+                                  memory_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection,
+                                  vm_prot_t max_protection, vm_inherit_t inheritance );
 #  define mach_vm_deallocate vm_deallocate
 #  define mach_vm_region vm_region_64
 # endif

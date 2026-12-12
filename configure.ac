@@ -927,6 +927,8 @@ case $host_os in
     DLLFLAGS="$DLLFLAGS -fPIC"
     LDDLLFLAGS="-fPIC"
     UNIXLDFLAGS="-dynamiclib -install_name @rpath/\$(UNIXLIB) -Wl,-rpath,@loader_path\/"
+    COREFOUNDATION_LIBS="-framework CoreFoundation"
+    IOKIT_LIBS="-framework IOKit"
     ;;
 
   darwin*)

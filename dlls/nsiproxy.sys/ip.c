@@ -23,6 +23,10 @@
 #endif
 
 #include "config.h"
+
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
 #include <stdarg.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -1312,7 +1316,7 @@ static NTSTATUS ipv4_neighbour_enumerate_all( void *key_data, UINT key_size, voi
         }
         fclose( fp );
     }
-#elif defined(HAVE_SYS_SYSCTL_H)
+#elif defined(HAVE_SYS_SYSCTL_H) && !TARGET_OS_IPHONE
     {
         int mib[] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO }, sinarp_len;
         size_t needed;
@@ -1577,7 +1581,7 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
         }
         fclose( fp );
     }
-#elif defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_DUMP)
+#elif defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_DUMP) && !TARGET_OS_IPHONE
     {
         int mib[6] = { CTL_NET, PF_ROUTE, 0, PF_INET, NET_RT_DUMP, 0 };
         size_t needed;

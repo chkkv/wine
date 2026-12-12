@@ -24,6 +24,10 @@
 
 #include "config.h"
 
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+
 #include <stdarg.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -195,7 +199,7 @@ err:
     return ret;
 }
 
-#elif defined (HAVE_SYS_SYSCTL_H) && defined (HAVE_NET_IF_DL_H)
+#elif defined (HAVE_SYS_SYSCTL_H) && defined (HAVE_NET_IF_DL_H) && !TARGET_OS_IPHONE
 
 static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRESS *phys_addr )
 {
@@ -259,6 +263,13 @@ static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRE
 
     free( buf );
     return STATUS_SUCCESS;
+}
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRESS *phys_addr )
+{
+    *type = IF_TYPE_OTHER;
+    memset( phys_addr, 0, sizeof(*phys_addr) );
+    return STATUS_NOT_SUPPORTED;
 }
 #endif
 
@@ -412,7 +423,7 @@ static void ifinfo_fill_dynamic( struct if_entry *entry, struct nsi_ndis_ifinfo_
             fclose( fp );
         }
     }
-#elif defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_IFLIST)
+#elif defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_IFLIST) && !TARGET_OS_IPHONE
     {
         int mib[] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_IFLIST, entry->if_index };
         size_t needed;

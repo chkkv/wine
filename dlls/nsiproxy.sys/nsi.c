@@ -22,6 +22,10 @@
 #endif
 
 #include "config.h"
+
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
 #include <stdarg.h>
 #include <assert.h>
 #include <errno.h>
@@ -31,7 +35,7 @@
 #ifdef HAVE_LINUX_RTNETLINK_H
 #include <linux/rtnetlink.h>
 #endif
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 #include <sys/ioctl.h>
 #include <sys/kern_event.h>
 #endif
@@ -76,6 +80,16 @@ static const struct module_table *get_module_table( const NPI_MODULEID *id, UINT
     return NULL;
 }
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+/* Keep the table ABI but do not expose host interfaces, addresses or routes. */
+static BOOL hide_network_table( const NPI_MODULEID *module, const struct module_table *entry )
+{
+    return NmrIsEqualNpiModuleId( ndis_module.module, module ) ||
+           (entry->enumerate_all && (NmrIsEqualNpiModuleId( ipv4_module.module, module ) ||
+                                     NmrIsEqualNpiModuleId( ipv6_module.module, module )));
+}
+#endif
+
 NTSTATUS nsi_enumerate_all_ex( struct nsi_enumerate_all_ex *params )
 {
     const struct module_table *entry = get_module_table( params->module, params->table );
@@ -95,6 +109,13 @@ NTSTATUS nsi_enumerate_all_ex( struct nsi_enumerate_all_ex *params )
         else if (sizes[i] != entry->sizes[i]) return STATUS_INVALID_PARAMETER;
     }
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (hide_network_table( params->module, entry ))
+    {
+        params->count = 0;
+        return STATUS_SUCCESS;
+    }
+#endif
     return entry->enumerate_all( data[0], sizes[0], data[1], sizes[1], data[2], sizes[2], data[3], sizes[3], &params->count );
 }
 
@@ -119,6 +140,9 @@ NTSTATUS nsi_get_all_parameters_ex( struct nsi_get_all_parameters_ex *params )
     if (!params->static_size) stat = NULL;
     else if (params->static_size != entry->sizes[3]) return STATUS_INVALID_PARAMETER;
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (hide_network_table( params->module, entry )) return STATUS_NOT_FOUND;
+#endif
     return entry->get_all_parameters( params->key, params->key_size, rw, params->rw_size,
                                       dyn, params->dynamic_size, stat, params->static_size );
 }
@@ -137,6 +161,9 @@ NTSTATUS nsi_get_parameter_ex( struct nsi_get_parameter_ex *params )
     if (params->key_size != entry->sizes[0]) return STATUS_INVALID_PARAMETER;
     if (params->data_offset + params->data_size > entry->sizes[params->param_type + 1])
         return STATUS_INVALID_PARAMETER;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (hide_network_table( params->module, entry )) return STATUS_NOT_FOUND;
+#endif
     return entry->get_parameter( params->key, params->key_size, params->param_type,
                                  params->data, params->data_size, params->data_offset );
 }
@@ -159,7 +186,7 @@ static NTSTATUS unix_nsi_get_parameter_ex( void *args )
     return nsi_get_parameter_ex( params );
 }
 
-#if defined(HAVE_LINUX_RTNETLINK_H) || defined(__APPLE__)
+#if defined(HAVE_LINUX_RTNETLINK_H) || (defined(__APPLE__) && !TARGET_OS_IPHONE)
 static struct
 {
     const NPI_MODULEID *module;
@@ -247,7 +274,7 @@ static NTSTATUS poll_events(void)
     }
     return STATUS_SUCCESS;
 }
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
 static NTSTATUS poll_events(void)
 {
     static int sock = -1;

@@ -94,8 +94,8 @@ export MACOSX_DEPLOYMENT_TARGET="$MIN_VERSION"
 
 # iOS host compiler.  Wine's configure does not know the ios host triplet yet;
 # passing the target through CC is the least invasive way to try it.
-IOS_CC="clang -target arm64-apple-ios$MIN_VERSION -isysroot $SDK"
-IOS_CXX="clang++ -target arm64-apple-ios$MIN_VERSION -isysroot $SDK"
+IOS_CC="$(xcrun --sdk iphoneos --find clang) -target arm64-apple-ios$MIN_VERSION -isysroot $SDK"
+IOS_CXX="$(xcrun --sdk iphoneos --find clang++) -target arm64-apple-ios$MIN_VERSION -isysroot $SDK"
 
 mkdir -p "$BUILD_DIR"
 cd "$BUILD_DIR"
