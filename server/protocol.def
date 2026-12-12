@@ -285,6 +285,32 @@ struct desktop_layer
     unsigned int   z_order;      /* z-order of the layer */
     unsigned int   flags;        /* DESKTOP_LAYER_FLAG_* */
     unsigned int   refresh;      /* producer layer tree generation */
+    unsigned int   surface_id;   /* IOSurfaceID of the composited content, 0 if none */
+    unsigned int   surface_width;  /* IOSurface width in device pixels */
+    unsigned int   surface_height; /* IOSurface height in device pixels */
+    unsigned int   surface_stride; /* IOSurface bytes per row */
+    unsigned int   surface_format; /* IOSurface pixel format (Metal MTLPixelFormat) */
+    int            surface_x;      /* destination x inside the layer, device pixels */
+    int            surface_y;      /* destination y inside the layer, device pixels */
+    unsigned int   surface_dest_width;  /* destination width inside the layer */
+    unsigned int   surface_dest_height; /* destination height inside the layer */
+    unsigned int   surface_opaque;      /* alpha channel is meaningful when zero */
+    unsigned int   surface_seq;         /* producer frame sequence */
+    unsigned int   surface_slot;        /* producer ring slot the pixels come from */
+    unsigned int   surface_damage_seq;  /* producer sequence the damage belongs to, 0 if unknown */
+    int            surface_damage_x;    /* damaged left edge inside the surface */
+    int            surface_damage_y;    /* damaged top edge inside the surface */
+    unsigned int   surface_damage_width;  /* damaged width, 0 means "whole surface" */
+    unsigned int   surface_damage_height; /* damaged height, 0 means "whole surface" */
+    unsigned int   base_surface_id;       /* IOSurfaceID of the full-window base, 0 if none */
+    unsigned int   base_surface_width;    /* base IOSurface width in device pixels */
+    unsigned int   base_surface_height;   /* base IOSurface height in device pixels */
+    unsigned int   base_surface_stride;   /* base IOSurface bytes per row */
+    unsigned int   base_surface_format;   /* base IOSurface pixel format */
+    unsigned int   base_surface_dest_width;  /* base content width inside the layer */
+    unsigned int   base_surface_dest_height; /* base content height inside the layer */
+    unsigned int   base_surface_opaque;   /* alpha channel is meaningful when zero */
+    unsigned int   base_surface_seq;      /* host-visible base frame sequence, server assigned */
 };
 
 /* structure for parameters of async I/O calls */
@@ -2660,6 +2686,68 @@ enum message_type
 /* set_desktop_layer flags */
 #define DESKTOP_LAYER_FLAG_VISIBLE  0x01  /* layer is visible */
 #define DESKTOP_LAYER_FLAG_REMOVE   0x02  /* remove the layer registration */
+
+
+/* Update the shared IOSurface backing a virtual desktop layer */
+@REQ(set_desktop_layer_surface)
+    user_handle_t  desktop;      /* handle to the desktop window */
+    user_handle_t  child;        /* handle to the child window */
+    unsigned int   surface_id;   /* IOSurfaceID of the composited content, 0 if none */
+    unsigned int   surface_width;  /* IOSurface width in device pixels */
+    unsigned int   surface_height; /* IOSurface height in device pixels */
+    unsigned int   surface_stride; /* IOSurface bytes per row */
+    unsigned int   surface_format; /* IOSurface pixel format (Metal MTLPixelFormat) */
+    int            surface_x;      /* destination x inside the layer, device pixels */
+    int            surface_y;      /* destination y inside the layer, device pixels */
+    unsigned int   surface_dest_width;  /* destination width inside the layer */
+    unsigned int   surface_dest_height; /* destination height inside the layer */
+    unsigned int   surface_opaque;      /* alpha channel is meaningful when zero */
+    unsigned int   surface_seq;         /* producer frame id (damage matching only) */
+@REPLY
+    unsigned int   surface_seq;         /* host-visible sequence assigned by the server */
+@END
+
+
+/* Publish the damaged region of the shared IOSurface currently backing a
+ * virtual desktop layer.  The surface request itself is already at the
+ * 64-byte request size limit, so the damage travels in its own request.  The
+ * damage is only meaningful for the surface whose producer frame id matches
+ * @surface_seq; a request for an older frame is ignored and the host then
+ * treats the whole surface as changed.  A zero-sized rectangle also means
+ * "whole surface changed". */
+@REQ(set_desktop_layer_damage)
+    user_handle_t  desktop;      /* handle to the desktop window */
+    user_handle_t  child;        /* handle to the child window */
+    unsigned int   surface_id;   /* IOSurfaceID the damage applies to */
+    unsigned int   surface_slot; /* producer ring slot index, for diagnostics */
+    unsigned int   surface_seq;  /* producer frame id the damage belongs to */
+    int            damage_x;     /* damaged left edge inside the surface, in device pixels */
+    int            damage_y;     /* damaged top edge inside the surface, in device pixels */
+    unsigned int   damage_width; /* damaged width, in device pixels */
+    unsigned int   damage_height;/* damaged height, in device pixels */
+@END
+
+
+/* Publish the full-window base surface of a virtual desktop layer.  The base
+ * is the window surface below a client drawable (title bar, frame and the
+ * GDI-painted parts of the window).  It has its own slot so that a D3D/DXMT
+ * client drawable keeps owning the layer content while a geometry change can
+ * still republish the frame. */
+@REQ(set_desktop_layer_base_surface)
+    user_handle_t  desktop;      /* handle to the desktop window */
+    user_handle_t  child;        /* handle to the child window */
+    unsigned int   surface_id;   /* IOSurfaceID of the base, 0 if none */
+    unsigned int   surface_width;  /* IOSurface width in device pixels */
+    unsigned int   surface_height; /* IOSurface height in device pixels */
+    unsigned int   surface_stride; /* IOSurface bytes per row */
+    unsigned int   surface_format; /* IOSurface pixel format */
+    unsigned int   surface_dest_width;  /* base content width inside the layer */
+    unsigned int   surface_dest_height; /* base content height inside the layer */
+    unsigned int   surface_opaque;      /* alpha channel is meaningful when zero */
+    unsigned int   surface_seq;         /* producer frame id */
+@REPLY
+    unsigned int   surface_seq;         /* host-visible sequence assigned by the server */
+@END
 
 
 /* Get the virtual desktop layers registered on a desktop window */

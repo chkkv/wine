@@ -475,29 +475,7 @@ static void remove_desktop_user( struct desktop *desktop, struct thread *thread 
     assert( desktop->users > 0 );
     desktop->users--;
 
-    /* A virtual desktop must stay alive while it is in use, even when no
-     * application is connected to it any more: unlinking it as soon as the
-     * last application exits would make a new process create a second desktop
-     * with the same name and a second desktop window.  Only release the name
-     * once the last process attached to it is gone and no desktop window is
-     * left (an abnormally terminated explorer leaves no window behind, but may
-     * leave stale handles or a stray process). */
-    if (desktop->shared->flags & DF_WINE_VIRTUAL_DESKTOP)
-    {
-        /* An orphaned desktop window (the process that created it exited) is
-         * not a reason to keep the name around. */
-        if (!desktop->users && !get_top_window_owner( desktop ))
-        {
-            if (desktop->close_timeout)
-            {
-                remove_timeout_user( desktop->close_timeout );
-                desktop->close_timeout = NULL;
-            }
-            unlink_named_object( &desktop->obj );
-        }
-        return;
-    }
-
+    /* if we have one remaining user, it has to be the manager of the desktop window */
     if ((process = get_top_window_owner( desktop )) && desktop->users == process->running_threads && !desktop->close_timeout)
         desktop->close_timeout = add_timeout_user( -TICKS_PER_SEC, close_desktop_timeout, desktop );
 }
