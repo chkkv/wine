@@ -23,7 +23,90 @@
 #pragma makedep unix
 #endif
 
-#ifdef __APPLE__
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+
+/* iOS stub: the Mach semaphore/msync shared-memory layer is not ported yet.
+ * Callers get STATUS_NOT_IMPLEMENTED until the iOS implementation lands. */
+
+#include "config.h"
+
+#include <stdarg.h>
+#include <string.h>
+
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
+#include "windef.h"
+#include "winternl.h"
+#include "wine/debug.h"
+
+#include "unix_private.h"
+#include "msync.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(sync);
+
+int do_msync(void) { return -1; }
+void msync_init(void) { }
+void msync_close(int obj) { }
+
+NTSTATUS msync_release_semaphore_obj(int obj, ULONG count, ULONG *prev_count)
+{
+    if (prev_count) *prev_count = 0;
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS msync_query_semaphore_obj(int obj, SEMAPHORE_BASIC_INFORMATION *info)
+{
+    if (info) memset(info, 0, sizeof(*info));
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS msync_set_event_obj(int obj, LONG *prev_state)
+{
+    if (prev_state) *prev_state = 0;
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS msync_reset_event_obj(int obj, LONG *prev_state)
+{
+    if (prev_state) *prev_state = 0;
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS msync_pulse_event_obj(int obj, LONG *prev_state)
+{
+    if (prev_state) *prev_state = 0;
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS msync_query_event_obj(int obj, EVENT_BASIC_INFORMATION *info)
+{
+    if (info) memset(info, 0, sizeof(*info));
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS msync_release_mutex_obj(int obj, LONG *prev_count)
+{
+    if (prev_count) *prev_count = 0;
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS msync_query_mutex_obj(int obj, MUTANT_BASIC_INFORMATION *info)
+{
+    if (info) memset(info, 0, sizeof(*info));
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS msync_wait_objs(const DWORD count, const int *objs, BOOLEAN wait_any,
+                         int alert_obj, const LARGE_INTEGER *timeout)
+{
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+#elif defined(__APPLE__)
 
 #include "config.h"
 
