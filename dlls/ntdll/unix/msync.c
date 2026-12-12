@@ -23,6 +23,8 @@
 #pragma makedep unix
 #endif
 
+#include "config.h"
+
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -31,8 +33,6 @@
 
 /* iOS stub: the Mach semaphore/msync shared-memory layer is not ported yet.
  * Callers get STATUS_NOT_IMPLEMENTED until the iOS implementation lands. */
-
-#include "config.h"
 
 #include <stdarg.h>
 #include <string.h>
@@ -107,8 +107,6 @@ NTSTATUS msync_wait_objs(const DWORD count, const int *objs, BOOLEAN wait_any,
 }
 
 #elif defined(__APPLE__)
-
-#include "config.h"
 
 #include <assert.h>
 #include <errno.h>
