@@ -29,6 +29,7 @@
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <pthread.h>
+#include <unistd.h>
 #define GetCurrentThread Mac_GetCurrentThread
 #define LoadResource Mac_LoadResource
 #include <CoreServices/CoreServices.h>
@@ -305,6 +306,11 @@ static BOOL get_virtual_desktop_mapping(POINT *origin, double *scale, SIZE *gues
     return load_published_virtual_desktop_mapping(origin, scale, guest);
 }
 
+BOOL macdrv_get_virtual_desktop_guest_size(SIZE *guest)
+{
+    return get_virtual_desktop_mapping(NULL, NULL, guest);
+}
+
 /* Refresh the values read by the other processes.  Called whenever the
  * window frame, the guest resolution or the content scale changes. */
 static void publish_virtual_desktop_mapping(void)
@@ -316,6 +322,10 @@ static void publish_virtual_desktop_mapping(void)
 
     if (!compute_virtual_desktop_mapping(&origin, &scale, &guest)) return;
     if (!is_virtual_desktop_window(desktop)) return;
+
+    if (getenv("VD_LAYER_DEBUG"))
+        fprintf(stderr, "VDTRACE mapping origin=%ld,%ld scale=%.3f guest=%ldx%ld\n",
+                (long)origin.x, (long)origin.y, scale, (long)guest.cx, (long)guest.cy);
 
     set_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_X], origin.x);
     set_vd_prop(desktop, vd_mapping_propW[VD_MAPPING_PROP_Y], origin.y);
@@ -504,15 +514,35 @@ void macdrv_publish_virtual_desktop_cursor(unsigned int id, BOOL visible,
 
     if (!is_virtual_desktop_window(desktop)) return;
 
+    macdrv_lock_virtual_desktop_cursor_state();
+
+    /* An internal size/move capture is released by the server without the
+     * driver's SetCapture(0) being called, so the next publisher reports
+     * NONE.  Turn that into an explicit RELEASED state: otherwise the
+     * desktop process keeps the capture anchor from the drag and pins the
+     * resize cursor (or hidden state) forever. */
+    {
+        ULONG_PTR prev = (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_state_propW);
+        unsigned int prev_capture = (prev & VD_CURSOR_STATE_CAPTURE_MASK) >> VD_CURSOR_STATE_CAPTURE_SHIFT;
+
+        if (capture == VD_CURSOR_CAPTURE_NONE && prev_capture == VD_CURSOR_CAPTURE_HELD)
+            capture = VD_CURSOR_CAPTURE_RELEASED;
+    }
+
     state = pack_virtual_desktop_cursor(id, visible, capture);
     if ((ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_state_propW) == state &&
         (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_custom_propW) == custom_generation)
+    {
+        macdrv_unlock_virtual_desktop_cursor_state();
         return;
+    }
 
     NtUserSetProp(desktop, virtual_desktop_cursor_state_propW, (HANDLE)state);
     NtUserSetProp(desktop, virtual_desktop_cursor_propW, (HANDLE)(ULONG_PTR)id);
     NtUserSetProp(desktop, virtual_desktop_cursor_custom_propW, (HANDLE)(ULONG_PTR)custom_generation);
     NtUserSetProp(desktop, virtual_desktop_cursor_owner_propW, (HANDLE)(ULONG_PTR)GetCurrentProcessId());
+    macdrv_unlock_virtual_desktop_cursor_state();
+
     TRACE("publishing virtual desktop cursor id %u visible %u capture %u custom %u owner %u\n",
           id, visible, capture, custom_generation, GetCurrentProcessId());
     NtUserPostMessage(desktop, WM_MACDRV_CURSOR_CHANGED, 0, 0);
@@ -526,8 +556,14 @@ BOOL macdrv_load_virtual_desktop_cursor(unsigned int *id, BOOL *visible,
     ULONG_PTR state;
 
     if (!is_virtual_desktop_window(desktop)) return FALSE;
+
+    macdrv_lock_virtual_desktop_cursor_state();
     state = (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_state_propW);
-    if (!(state & VD_CURSOR_STATE_VALID)) return FALSE;
+    if (!(state & VD_CURSOR_STATE_VALID))
+    {
+        macdrv_unlock_virtual_desktop_cursor_state();
+        return FALSE;
+    }
 
     if (id) *id = state & VD_CURSOR_STATE_ID_MASK;
     if (visible) *visible = !!(state & VD_CURSOR_STATE_VISIBLE);
@@ -536,6 +572,7 @@ BOOL macdrv_load_virtual_desktop_cursor(unsigned int *id, BOOL *visible,
         *custom_generation = (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_custom_propW);
     if (owner_pid)
         *owner_pid = (ULONG_PTR)NtUserGetProp(desktop, virtual_desktop_cursor_owner_propW);
+    macdrv_unlock_virtual_desktop_cursor_state();
     return TRUE;
 }
 
@@ -567,6 +604,94 @@ static unsigned int get_desktop_layer_z_order(HWND hwnd)
 }
 
 
+/* Drawable surfaces exported from D3DMetal/DXMT are published by a small
+ * Wine worker thread.  nextDrawable runs on a Metal presenter thread where
+ * calling into the wineserver is not safe, and the Cocoa main run loop may be
+ * busy while the application renders. */
+static struct list drawable_publish_list = LIST_INIT(drawable_publish_list);
+static pthread_mutex_t drawable_publish_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int drawable_publish_thread_started;
+/* TRUE once the worker below runs in this process.  A 32-bit (wow64) process
+ * cannot start it (the entry point would be truncated), so there the window
+ * owner thread publishes from macdrv_client_surface_present() instead.  Only
+ * one of the two paths may publish a frame; the atomic pending flag in
+ * macdrv_client_surface_publish_drawable() guarantees that. */
+static int drawable_publish_worker;
+
+static void CALLBACK drawable_publish_thread_proc(void *arg)
+{
+    for (;;)
+    {
+        struct macdrv_client_surface *iter, *surface = NULL;
+
+        usleep(4000);
+
+        pthread_mutex_lock(&drawable_publish_mutex);
+        LIST_FOR_EACH_ENTRY(iter, &drawable_publish_list, struct macdrv_client_surface, poll_entry)
+        {
+            if (__atomic_load_n(&iter->drawable_surface_pending, __ATOMIC_ACQUIRE))
+            {
+                surface = iter;
+                client_surface_add_ref(&surface->client);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&drawable_publish_mutex);
+
+        if (surface)
+        {
+            /* The pending flag is only raised after WineMetalLayer copied a
+             * complete presented drawable into the shared IOSurface, so this
+             * publish (which assigns the frame its sequence) can never expose
+             * a partially copied image. */
+            macdrv_client_surface_publish_drawable(surface);
+            client_surface_release(&surface->client);
+        }
+    }
+}
+
+static void drawable_publish_track(struct macdrv_client_surface *surface)
+{
+    int start_thread;
+
+    pthread_mutex_lock(&drawable_publish_mutex);
+    list_add_tail(&drawable_publish_list, &surface->poll_entry);
+    start_thread = !drawable_publish_thread_started;
+    if (start_thread) drawable_publish_thread_started = 1;
+    pthread_mutex_unlock(&drawable_publish_mutex);
+
+    /* The worker makes wineserver calls, so it has to be a Wine thread, but
+     * its entry point is code from this unix library.  A 32-bit (wow64)
+     * process would truncate that 64-bit pointer when the thread starts and
+     * fault on the truncated address, so leave the publishing to
+     * macdrv_client_surface_present() there, which runs on the window thread
+     * when the swap chain presents. */
+    if (start_thread && !NtCurrentTeb()->WowTebOffset)
+    {
+        HANDLE thread = NULL;
+
+        if (NtCreateThreadEx(&thread, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(),
+                             drawable_publish_thread_proc, NULL, 0, 0, 0, 0, NULL) < 0)
+        {
+            pthread_mutex_lock(&drawable_publish_mutex);
+            drawable_publish_thread_started = 0;
+            pthread_mutex_unlock(&drawable_publish_mutex);
+        }
+        else
+        {
+            NtClose(thread);
+            drawable_publish_worker = 1;
+        }
+    }
+}
+
+static void drawable_publish_untrack(struct macdrv_client_surface *surface)
+{
+    pthread_mutex_lock(&drawable_publish_mutex);
+    list_remove(&surface->poll_entry);
+    pthread_mutex_unlock(&drawable_publish_mutex);
+}
+
 /***********************************************************************
  *              set_desktop_layer
  *
@@ -576,6 +701,11 @@ static unsigned int get_desktop_layer_z_order(HWND hwnd)
 static void set_desktop_layer(HWND hwnd, uint32_t context_id, const RECT *rect,
                               unsigned int z_order, unsigned int flags, unsigned int refresh)
 {
+    if (getenv("VD_LAYER_DEBUG"))
+        fprintf(stderr, "VDTRACE layer hwnd=%p ctx=%u rect=%ld,%ld %ldx%ld\n",
+                (void *)hwnd, context_id, rect ? (long)rect->left : 0, rect ? (long)rect->top : 0,
+                rect ? (long)(rect->right - rect->left) : 0, rect ? (long)(rect->bottom - rect->top) : 0);
+
     HWND desktop = NtUserGetDesktopWindow();
     NTSTATUS status = STATUS_SUCCESS;
 
@@ -599,6 +729,348 @@ static void set_desktop_layer(HWND hwnd, uint32_t context_id, const RECT *rect,
 
     if (status) WARN("set_desktop_layer desktop %p child %p cid %u flags %#x refresh %u failed status %#x\n",
                      desktop, hwnd, context_id, flags, refresh, (unsigned int)status);
+}
+
+
+/***********************************************************************
+ *              set_desktop_layer_surface
+ *
+ * Publish the IOSurface which currently backs the pixels of a registered
+ * virtual desktop layer.  The desktop host looks it up with
+ * IOSurfaceLookup() and composites it with Metal.
+ *
+ * The wineserver owns the host-visible frame sequence: it returns the new
+ * sequence in the reply, so both the producer trace and the host see exactly
+ * the same, strictly increasing number for every accepted frame.  The value
+ * in @surface->seq is the producer's own frame id and only matches damage
+ * requests.
+ */
+static unsigned int set_desktop_layer_surface(HWND hwnd, const struct vd_layer_surface_info *surface)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    unsigned int seq = 0;
+    NTSTATUS status;
+
+    if (!desktop || !hwnd || !surface) return 0;
+
+    SERVER_START_REQ(set_desktop_layer_surface)
+    {
+        req->desktop = wine_server_user_handle(desktop);
+        req->child = wine_server_user_handle(hwnd);
+        req->surface_id = surface->surface_id;
+        req->surface_width = surface->width;
+        req->surface_height = surface->height;
+        req->surface_stride = surface->stride;
+        req->surface_format = surface->format;
+        req->surface_x = surface->dest_x;
+        req->surface_y = surface->dest_y;
+        req->surface_dest_width = surface->dest_width;
+        req->surface_dest_height = surface->dest_height;
+        req->surface_opaque = surface->opaque;
+        req->surface_seq = surface->seq;
+        status = wine_server_call(req);
+        if (!status) seq = reply->surface_seq;
+    }
+    SERVER_END_REQ;
+
+    if (status) WARN("set_desktop_layer_surface desktop %p child %p id %u failed status %#x\n",
+                     desktop, hwnd, surface->surface_id, (unsigned int)status);
+    return seq;
+}
+
+
+/***********************************************************************
+ *              set_desktop_layer_base_surface
+ *
+ * Publish the full-window base surface which stays below a client drawable.
+ * It is a separate server slot: the client drawable keeps owning the layer
+ * content while the window owner can still republish the frame (title bar,
+ * border) after a geometry change.  A zero surface id clears the base.
+ */
+static unsigned int set_desktop_layer_base_surface(HWND hwnd,
+                                                   const struct vd_layer_surface_info *surface)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    unsigned int seq = 0;
+    NTSTATUS status;
+
+    if (!desktop || !hwnd || !surface) return 0;
+
+    SERVER_START_REQ(set_desktop_layer_base_surface)
+    {
+        req->desktop = wine_server_user_handle(desktop);
+        req->child = wine_server_user_handle(hwnd);
+        req->surface_id = surface->surface_id;
+        req->surface_width = surface->width;
+        req->surface_height = surface->height;
+        req->surface_stride = surface->stride;
+        req->surface_format = surface->format;
+        req->surface_dest_width = surface->dest_width;
+        req->surface_dest_height = surface->dest_height;
+        req->surface_opaque = surface->opaque;
+        req->surface_seq = surface->seq;
+        status = wine_server_call(req);
+        if (!status) seq = reply->surface_seq;
+    }
+    SERVER_END_REQ;
+
+    if (status) WARN("set_desktop_layer_base_surface desktop %p child %p id %u failed status %#x\n",
+                     desktop, hwnd, surface->surface_id, (unsigned int)status);
+    return seq;
+}
+
+
+/* Republish the cached full-window base if a window surface flush produced a
+ * newer frame than the one the host currently has.  Used while a D3D/DXMT
+ * client drawable owns the layer content (the GDI window surface flush must
+ * not replace the drawable, but it is the only source of the frame pixels). */
+static void publish_desktop_layer_base(struct macdrv_win_data *data)
+{
+    struct vd_layer_surface_info surface;
+    unsigned int seq;
+
+    if (!data->desktop_layer_registered) return;
+    if (!data->desktop_layer_base_surface_id) return;
+    if (!data->desktop_layer_base_client_seq) return;
+    if (data->desktop_layer_base_published_seq == data->desktop_layer_base_client_seq) return;
+
+    memset(&surface, 0, sizeof(surface));
+    surface.surface_id = data->desktop_layer_base_surface_id;
+    surface.width = data->desktop_layer_base_width;
+    surface.height = data->desktop_layer_base_height;
+    surface.stride = data->desktop_layer_base_stride;
+    surface.format = data->desktop_layer_base_format;
+    surface.dest_width = data->desktop_layer_base_dest_width;
+    surface.dest_height = data->desktop_layer_base_dest_height;
+    surface.opaque = data->desktop_layer_base_opaque;
+    surface.seq = data->desktop_layer_base_client_seq;
+
+    seq = set_desktop_layer_base_surface(data->hwnd, &surface);
+    if (!seq) return;
+
+    data->desktop_layer_base_published_seq = data->desktop_layer_base_client_seq;
+    if (getenv("VD_TRACE_SURFACE"))
+    {
+        static unsigned int base_publish_count;
+
+        ++base_publish_count;
+        if (base_publish_count < 40 || (base_publish_count % 120) == 0)
+            fprintf(stderr, "VDTRACE base publish #%u hwnd=%p surface=%u seq=%u "
+                    "tex=%ux%u content=%ux%u\n",
+                    base_publish_count, (void *)data->hwnd, surface.surface_id, seq,
+                    surface.width, surface.height,
+                    surface.dest_width, surface.dest_height);
+    }
+}
+
+
+/***********************************************************************
+ *              set_desktop_layer_damage
+ *
+ * Publish the damaged region of the IOSurface which was just registered for
+ * a layer.  The surface request is at the 64-byte protocol limit, so the
+ * damage travels in its own request; the server ignores it unless it belongs
+ * to the current surface sequence of the layer.
+ */
+static void set_desktop_layer_damage(HWND hwnd, const struct vd_layer_surface_info *surface)
+{
+    HWND desktop = NtUserGetDesktopWindow();
+    NTSTATUS status;
+
+    if (!desktop || !hwnd || !surface) return;
+
+    SERVER_START_REQ(set_desktop_layer_damage)
+    {
+        req->desktop = wine_server_user_handle(desktop);
+        req->child = wine_server_user_handle(hwnd);
+        req->surface_id = surface->surface_id;
+        req->surface_slot = surface->slot;
+        req->surface_seq = surface->damage_seq;
+        req->damage_x = surface->dirty_x;
+        req->damage_y = surface->dirty_y;
+        req->damage_width = surface->dirty_width;
+        req->damage_height = surface->dirty_height;
+        status = wine_server_call(req);
+    }
+    SERVER_END_REQ;
+
+    if (status) WARN("set_desktop_layer_damage desktop %p child %p id %u seq %u failed status %#x\n",
+                     desktop, hwnd, surface->surface_id, surface->damage_seq, (unsigned int)status);
+}
+
+/* Copy the latest drawable information of a client surface into the window
+ * data which is sent to the desktop host. */
+static void update_data_drawable_surface(struct macdrv_win_data *data,
+                                         struct macdrv_client_surface *surface)
+{
+    data->desktop_layer_surface_id = surface->drawable_surface_id;
+    data->desktop_layer_surface_width = surface->drawable_surface_width;
+    data->desktop_layer_surface_height = surface->drawable_surface_height;
+    data->desktop_layer_surface_stride = surface->drawable_surface_stride;
+    data->desktop_layer_surface_format = surface->drawable_surface_format;
+    data->desktop_layer_surface_x = 0;
+    data->desktop_layer_surface_y = 0;
+    data->desktop_layer_surface_dest_width = 0;
+    data->desktop_layer_surface_dest_height = 0;
+    data->desktop_layer_surface_opaque = 1;
+}
+
+/* Called from the D3DMetal/DXMT render thread right after a new drawable has
+ * been obtained.  Only records the surface; the drawable publish worker
+ * thread turns it into a wineserver request. */
+void macdrv_client_surface_set_drawable_surface(void *client_surface, uint32_t surface_id,
+                                                unsigned int width, unsigned int height,
+                                                unsigned int stride, unsigned int format,
+                                                unsigned int copy_serial, uint64_t copy_hash,
+                                                uint32_t copy_pixel_tl, uint32_t copy_pixel_center)
+{
+    struct macdrv_client_surface *surface = client_surface;
+
+    if (!surface || !surface_id) return;
+    surface->drawable_surface_id = surface_id;
+    surface->drawable_surface_width = width;
+    surface->drawable_surface_height = height;
+    surface->drawable_surface_stride = stride;
+    surface->drawable_surface_format = format;
+    surface->drawable_copy_serial = copy_serial;
+    surface->drawable_copy_hash = copy_hash;
+    surface->drawable_copy_pixel_tl = copy_pixel_tl;
+    surface->drawable_copy_pixel_center = copy_pixel_center;
+    __atomic_store_n(&surface->drawable_surface_pending, 1, __ATOMIC_RELEASE);
+}
+
+/* Fill the layer surface description for a drawable of a client surface.
+ * Every field has to be set here: the descriptor is sent to the wineserver and
+ * a partially initialised one makes the host draw the client at a garbage
+ * position.  The frame id is local to the producer and is only used by the
+ * damage request; the host-visible sequence is assigned by the server when the
+ * request is accepted (see set_desktop_layer_surface()). */
+static void fill_drawable_surface_info(struct macdrv_win_data *data,
+                                        struct macdrv_client_surface *surface,
+                                        struct vd_layer_surface_info *info)
+{
+    memset(info, 0, sizeof(*info));
+    info->surface_id = surface->drawable_surface_id;
+    info->width = surface->drawable_surface_width;
+    info->height = surface->drawable_surface_height;
+    info->stride = surface->drawable_surface_stride;
+    info->format = surface->drawable_surface_format;
+    info->dest_x = data->rects.client.left - data->rects.visible.left;
+    info->dest_y = data->rects.client.top - data->rects.visible.top;
+    info->dest_width = data->rects.client.right - data->rects.client.left;
+    info->dest_height = data->rects.client.bottom - data->rects.client.top;
+    if (info->dest_width < 1 || info->dest_height < 1)
+    {
+        /* The window geometry may not have reached this process yet (the
+         * swap chain is created very early).  Use the drawable size and let
+         * the host place it at the top-left of the layer. */
+        info->dest_width = surface->drawable_surface_width;
+        info->dest_height = surface->drawable_surface_height;
+    }
+    if (getenv("VD_TRACE_SURFACE") &&
+        (info->dest_width != surface->drawable_surface_width ||
+         info->dest_height != surface->drawable_surface_height))
+    {
+        /* Diagnostic only: a client drawable whose size does not match the
+         * destination rectangle.  The host draws the drawable 1:1 from its
+         * top-left corner, so a larger drawable is cropped instead of scaled.
+         * This prints the producer-side half of that condition. */
+        static unsigned int mismatch_count;
+
+        mismatch_count++;
+        if (mismatch_count < 40 || (mismatch_count % 60) == 0)
+            fprintf(stderr, "VDTRACE drawable mismatch #%u hwnd=%p drawable=%ux%u dest=%d,%d %ux%u\n",
+                    mismatch_count, (void *)data->hwnd,
+                    surface->drawable_surface_width, surface->drawable_surface_height,
+                    info->dest_x, info->dest_y, info->dest_width, info->dest_height);
+    }
+    info->opaque = 1;
+    info->seq = ++data->desktop_layer_surface_client_seq;
+}
+
+/* Publish the frame which WineMetalLayer's presented handler copied into the
+ * client drawable's shared IOSurface.  The copy runs from the drawable's
+ * addPresentedHandler block (i.e. after the application rendered and presented
+ * the frame) and completes (waitUntilCompleted) before
+ * macdrv_client_surface_set_drawable_surface() raises the pending flag, so a
+ * sequence is only ever assigned to a complete image of that same frame.
+ *
+ * Runs on the drawable publish worker thread, or on the window owner thread
+ * for a 32-bit (wow64) process where the worker cannot be started.  The
+ * pending flag is claimed atomically, so a frame is published exactly once. */
+void macdrv_client_surface_publish_drawable(void *client_surface)
+{
+    struct macdrv_client_surface *surface = client_surface;
+    struct macdrv_win_data *data;
+    struct vd_layer_surface_info info;
+    unsigned int seq = 0;
+    int registered = 0;
+    unsigned int copy_serial = 0;
+    unsigned long long copy_hash = 0;
+    uint32_t copy_pixel_tl = 0, copy_pixel_center = 0;
+    uint32_t context_id = 0;
+    HWND toplevel;
+
+    if (!surface) return;
+    if (!__atomic_exchange_n(&surface->drawable_surface_pending, 0, __ATOMIC_ACQUIRE)) return;
+    if (!surface->drawable_surface_id) return;
+
+    toplevel = surface->toplevel;
+    if (!toplevel || !(data = get_win_data(toplevel))) return;
+
+    update_data_drawable_surface(data, surface);
+    data->desktop_layer_surface_client = TRUE;
+    /* The client drawable now covers the layer content, so the host needs the
+     * window surface as the base behind it.  The cached frame comes from the
+     * window surface flush which painted the current title bar/border. */
+    publish_desktop_layer_base(data);
+
+    fill_drawable_surface_info(data, surface, &info);
+    data->desktop_layer_surface_opaque = 1;
+    data->desktop_layer_surface_x = info.dest_x;
+    data->desktop_layer_surface_y = info.dest_y;
+    data->desktop_layer_surface_dest_width = info.dest_width;
+    data->desktop_layer_surface_dest_height = info.dest_height;
+    data->desktop_layer_surface_client_seq = info.seq;
+    registered = data->desktop_layer_registered;
+    if (registered)
+        seq = set_desktop_layer_surface(toplevel, &info);
+    if (seq) data->desktop_layer_surface_seq = seq;
+
+    {
+        /* Snapshot the diagnostic pairing fields while the window data is
+         * still held: the render thread may already be storing the next
+         * copy. */
+        copy_serial = surface->drawable_copy_serial;
+        copy_hash = surface->drawable_copy_hash;
+        copy_pixel_tl = surface->drawable_copy_pixel_tl;
+        copy_pixel_center = surface->drawable_copy_pixel_center;
+        context_id = data->desktop_layer_context;
+    }
+
+    release_win_data(data);
+
+    if (seq && getenv("VD_TRACE_SURFACE"))
+    {
+        static unsigned int publish_count;
+
+        ++publish_count;
+        fprintf(stderr, "VDTRACE surface publish #%u ctx=%u hwnd=%p surface=%u client_seq=%u seq=%u "
+                "copy=%u hash=%016llx px_tl=%08x px_c=%08x dest=%d,%d %ux%u\n",
+                publish_count, context_id, (void *)toplevel, info.surface_id, info.seq, seq,
+                copy_serial, (unsigned long long)copy_hash, copy_pixel_tl, copy_pixel_center,
+                info.dest_x, info.dest_y, info.dest_width, info.dest_height);
+        if ((publish_count % 120) == 0)
+            fprintf(stderr, "VDTRACE surface publish-summary #%u seq=%u\n", publish_count, seq);
+    }
+    else if (!seq && getenv("VD_TRACE_SURFACE"))
+    {
+        static unsigned int skip_count;
+
+        if ((++skip_count % 120) == 1)
+            fprintf(stderr, "VDTRACE surface skip #%u surface=%u registered=%d\n",
+                    skip_count, info.surface_id, registered);
+    }
 }
 
 
@@ -679,12 +1151,161 @@ static void sync_desktop_layer(struct macdrv_win_data *data)
           data->desktop_layer_context, data->hwnd, NtUserGetDesktopWindow(), wine_dbgstr_rect(&rect),
           get_desktop_layer_z_order(data->hwnd), flags, data->desktop_layer_refresh);
 
+    if (getenv("VD_TRACE_SURFACE"))
+        fprintf(stderr, "VDTRACE layer sync hwnd=%p visible=%d,%d %ux%u client=%d,%d %ux%u "
+                "surface=%u published_dest=%d,%d %ux%u\n",
+                (void *)data->hwnd,
+                rect.left, rect.top, (unsigned int)(rect.right - rect.left),
+                (unsigned int)(rect.bottom - rect.top),
+                data->rects.client.left, data->rects.client.top,
+                (unsigned int)(data->rects.client.right - data->rects.client.left),
+                (unsigned int)(data->rects.client.bottom - data->rects.client.top),
+                data->desktop_layer_surface_id,
+                data->desktop_layer_surface_x, data->desktop_layer_surface_y,
+                data->desktop_layer_surface_dest_width, data->desktop_layer_surface_dest_height);
+
     set_desktop_layer(data->hwnd, data->desktop_layer_context, &rect,
                       get_desktop_layer_z_order(data->hwnd), flags, data->desktop_layer_refresh);
     data->desktop_layer_registered = TRUE;
     update_client_surface_registration(data, TRUE);
+    if (data->desktop_layer_surface_id)
+    {
+        struct vd_layer_surface_info surface;
+
+        memset(&surface, 0, sizeof(surface));
+        surface.surface_id = data->desktop_layer_surface_id;
+        surface.width = data->desktop_layer_surface_width;
+        surface.height = data->desktop_layer_surface_height;
+        surface.stride = data->desktop_layer_surface_stride;
+        surface.format = data->desktop_layer_surface_format;
+        surface.dest_x = data->desktop_layer_surface_x;
+        surface.dest_y = data->desktop_layer_surface_y;
+        surface.dest_width = data->desktop_layer_surface_dest_width;
+        surface.dest_height = data->desktop_layer_surface_dest_height;
+        surface.opaque = data->desktop_layer_surface_opaque;
+        surface.seq = data->desktop_layer_surface_client_seq;
+        /* A fresh registration has no valid damage: the host must treat the
+         * whole surface as changed.  The server assigns this publish a new
+         * host sequence, so the host commits the frame even when the pixels
+         * are the same as before the layer was re-registered. */
+        data->desktop_layer_surface_seq = set_desktop_layer_surface(data->hwnd, &surface);
+    }
 }
 
+
+/***********************************************************************
+ *              macdrv_set_desktop_layer_surface
+ *
+ * Called by the window surface flush path after a frame has been written into
+ * the layer's shared IOSurface.  Updates the registration so that the desktop
+ * host picks up the new surface id.
+ */
+void macdrv_set_desktop_layer_surface(HWND hwnd, const struct vd_layer_surface_info *surface)
+{
+    struct macdrv_win_data *data;
+
+    if (!surface || !surface->surface_id) return;
+    if (!(data = get_win_data(hwnd))) return;
+
+    /* The window surface flush is the only source of the full-window frame
+     * (title bar, border, GDI-painted parts).  Cache it first: when a
+     * D3D/DXMT drawable owns the layer content this is the base the host
+     * draws behind the client drawable, and it must follow a geometry change
+     * even though the flush itself may not replace the drawable. */
+    data->desktop_layer_base_surface_id = surface->surface_id;
+    data->desktop_layer_base_width = surface->width;
+    data->desktop_layer_base_height = surface->height;
+    data->desktop_layer_base_stride = surface->stride;
+    data->desktop_layer_base_format = surface->format;
+    data->desktop_layer_base_dest_width = surface->dest_width;
+    data->desktop_layer_base_dest_height = surface->dest_height;
+    data->desktop_layer_base_opaque = surface->opaque;
+    /* The window surface itself is recreated on a resize and restarts its own
+     * frame counter, so the base needs a per-window counter: otherwise a new
+     * surface with the same frame id as the last published base would be
+     * considered a duplicate and the new title bar would never be sent. */
+    data->desktop_layer_base_client_seq++;
+
+    /* The D3D/DXMT drawable is a later, complete image of the window; do not
+     * let a GDI surface flush overwrite it with the empty client area. */
+    if (data->desktop_layer_surface_client)
+    {
+        /* The client drawable stays the layer content; only republish the
+         * frame so the host can redraw the title bar at the new geometry. */
+        publish_desktop_layer_base(data);
+        release_win_data(data);
+        return;
+    }
+
+    if (data->desktop_layer_surface_id == surface->surface_id &&
+        data->desktop_layer_surface_width == surface->width &&
+        data->desktop_layer_surface_height == surface->height &&
+        data->desktop_layer_surface_stride == surface->stride &&
+        data->desktop_layer_surface_format == surface->format &&
+        data->desktop_layer_surface_x == surface->dest_x &&
+        data->desktop_layer_surface_y == surface->dest_y &&
+        data->desktop_layer_surface_dest_width == surface->dest_width &&
+        data->desktop_layer_surface_dest_height == surface->dest_height &&
+        data->desktop_layer_surface_opaque == surface->opaque &&
+        data->desktop_layer_surface_client_seq == surface->seq)
+    {
+        release_win_data(data);
+        return;
+    }
+
+    data->desktop_layer_surface_id = surface->surface_id;
+    data->desktop_layer_surface_width = surface->width;
+    data->desktop_layer_surface_height = surface->height;
+    data->desktop_layer_surface_stride = surface->stride;
+    data->desktop_layer_surface_format = surface->format;
+    data->desktop_layer_surface_x = surface->dest_x;
+    data->desktop_layer_surface_y = surface->dest_y;
+    data->desktop_layer_surface_dest_width = surface->dest_width;
+    data->desktop_layer_surface_dest_height = surface->dest_height;
+    data->desktop_layer_surface_opaque = surface->opaque;
+    data->desktop_layer_surface_client_seq = surface->seq;
+
+    if (data->desktop_layer_registered)
+    {
+        unsigned int seq = set_desktop_layer_surface(hwnd, surface);
+
+        if (seq) data->desktop_layer_surface_seq = seq;
+    }
+
+    release_win_data(data);
+}
+
+/***********************************************************************
+ *              macdrv_set_desktop_layer_damage
+ *
+ * Called by the window surface flush path right after
+ * macdrv_set_desktop_layer_surface() when only a rectangle of the surface was
+ * uploaded.  The server stores the damage next to the layer registration and
+ * the desktop host applies it to its texture.  The request is skipped when the
+ * frame is not the registered surface (the D3D/DXMT drawable replaced it) or
+ * the layer is currently not hosted; the host then treats the whole surface as
+ * changed, which is always correct.
+ */
+void macdrv_set_desktop_layer_damage(HWND hwnd, const struct vd_layer_surface_info *surface)
+{
+    struct macdrv_win_data *data;
+
+    if (!surface || !surface->surface_id || !surface->damage_seq) return;
+    if (!surface->dirty_width || !surface->dirty_height) return;
+    if (!(data = get_win_data(hwnd))) return;
+
+    if (data->desktop_layer_surface_client ||
+        !data->desktop_layer_registered ||
+        data->desktop_layer_surface_id != surface->surface_id ||
+        data->desktop_layer_surface_client_seq != surface->seq)
+    {
+        release_win_data(data);
+        return;
+    }
+
+    set_desktop_layer_damage(hwnd, surface);
+    release_win_data(data);
+}
 
 /***********************************************************************
  *              client_surface_toplevel
@@ -821,6 +1442,11 @@ static void attach_client_surface_to_desktop_layer(struct macdrv_client_surface 
     surface->desktop_layer_rect = data->rects.visible;
     surface->desktop_layer_z = get_desktop_layer_z_order(data->hwnd);
     surface->desktop_layer_registered = data->desktop_layer_registered;
+    if (surface->drawable_surface_id)
+    {
+        update_data_drawable_surface(data, surface);
+        data->desktop_layer_surface_client = TRUE;
+    }
 
     if (changed || tree_changed)
     {
@@ -943,6 +1569,29 @@ static void destroy_desktop_layer(struct macdrv_win_data *data)
     macdrv_destroy_virtual_desktop_layer(data->desktop_layer_context);
     data->desktop_layer_context = 0;
     data->desktop_layer_registered = FALSE;
+    data->desktop_layer_surface_id = 0;
+    data->desktop_layer_surface_width = 0;
+    data->desktop_layer_surface_height = 0;
+    data->desktop_layer_surface_stride = 0;
+    data->desktop_layer_surface_format = 0;
+    data->desktop_layer_surface_x = 0;
+    data->desktop_layer_surface_y = 0;
+    data->desktop_layer_surface_dest_width = 0;
+    data->desktop_layer_surface_dest_height = 0;
+    data->desktop_layer_surface_opaque = 1;
+    data->desktop_layer_surface_seq = 0;
+    data->desktop_layer_surface_client_seq = 0;
+    data->desktop_layer_surface_client = FALSE;
+    data->desktop_layer_base_surface_id = 0;
+    data->desktop_layer_base_width = 0;
+    data->desktop_layer_base_height = 0;
+    data->desktop_layer_base_stride = 0;
+    data->desktop_layer_base_format = 0;
+    data->desktop_layer_base_dest_width = 0;
+    data->desktop_layer_base_dest_height = 0;
+    data->desktop_layer_base_opaque = 1;
+    data->desktop_layer_base_client_seq = 0;
+    data->desktop_layer_base_published_seq = 0;
 }
 
 
@@ -1784,7 +2433,12 @@ static void sync_window_position(struct macdrv_win_data *data, UINT swp_flags, c
 
     if (data->cocoa_window)
     {
-        if (data->minimized) return;
+        /* data->minimized is only updated after the Cocoa state has been
+         * applied.  On the transition itself, do not collapse the Cocoa
+         * window to the Win32 minimized rectangle before AppKit runs its
+         * miniaturize animation: that would animate from a tiny frame. */
+        if (data->minimized || (NtUserGetWindowLongW(data->hwnd, GWL_STYLE) & WS_MINIMIZE))
+            return;
 
         /* The virtual desktop window has its Win32 origin at (0,0) but lives
          * on the Mac screen the user put it on.  Its Cocoa frame is
@@ -2117,6 +2771,7 @@ static void macdrv_client_surface_destroy(struct client_surface *client)
     struct macdrv_client_surface *surface = impl_from_client_surface(client);
 
     TRACE("%s\n", debugstr_client_surface(client));
+    drawable_publish_untrack(surface);
 
     if (surface->metal_view) macdrv_view_release_metal_view(surface->metal_view);
     if (surface->metal_device) macdrv_release_metal_device(surface->metal_device);
@@ -2149,6 +2804,21 @@ static void macdrv_client_surface_detach(struct client_surface *client)
     }
 
     untrack_client_surface(surface);
+
+    if (surface->toplevel)
+    {
+        if ((data = get_win_data(surface->toplevel)))
+        {
+            if (data->desktop_layer_surface_id == surface->drawable_surface_id)
+            {
+                data->desktop_layer_surface_client = FALSE;
+                data->desktop_layer_surface_id = 0;
+                data->desktop_layer_surface_dest_width = 0;
+                data->desktop_layer_surface_dest_height = 0;
+            }
+            release_win_data(data);
+        }
+    }
 
     if (surface->cocoa_view)
     {
@@ -2210,6 +2880,14 @@ static void macdrv_client_surface_present(struct client_surface *client, HDC hdc
             attach_client_surface_to_desktop_layer(surface, toplevel_data, FALSE);
         release_win_data(toplevel_data);
     }
+
+    /* The drawable publish worker is the authoritative publisher: it claims
+     * the frame after WineMetalLayer completed the copy.  Only a process in
+     * which that worker could not be started (32-bit wow64) publishes here;
+     * both paths use the same atomic claim, so a frame never gets two
+     * sequences. */
+    if (!drawable_publish_worker)
+        macdrv_client_surface_publish_drawable(surface);
 }
 
 static const struct client_surface_funcs macdrv_client_surface_funcs =
@@ -2233,11 +2911,14 @@ struct macdrv_client_surface *macdrv_client_surface_create(HWND hwnd)
         return NULL;
 
     list_init(&surface->entry);
+    list_init(&surface->poll_entry);
+    surface->toplevel = toplevel;
     surface->cocoa_view = macdrv_create_view(cgrect_from_rect(rect));
     macdrv_set_view_hidden(surface->cocoa_view, TRUE);
     macdrv_set_view_client_surface(surface->cocoa_view, surface);
 
     track_client_surface(surface);
+    drawable_publish_track(surface);
     macdrv_client_surface_update(&surface->client);
     macdrv_client_surface_present(&surface->client, 0);
 
@@ -2263,6 +2944,18 @@ struct macdrv_client_surface *macdrv_client_surface_create(HWND hwnd)
 
 static void create_virtual_desktop_window(HWND hwnd, const struct window_rects *rects)
 {
+    if (getenv("VD_LAYER_DEBUG"))
+        fprintf(stderr, "VDTRACE desktop-create hwnd=%p window=%ld,%ld %ldx%ld visible=%ld,%ld %ldx%ld client=%ld,%ld %ldx%ld\n",
+                (void *)hwnd,
+                (long)rects->window.left, (long)rects->window.top,
+                (long)(rects->window.right - rects->window.left),
+                (long)(rects->window.bottom - rects->window.top),
+                (long)rects->visible.left, (long)rects->visible.top,
+                (long)(rects->visible.right - rects->visible.left),
+                (long)(rects->visible.bottom - rects->visible.top),
+                (long)rects->client.left, (long)rects->client.top,
+                (long)(rects->client.right - rects->client.left),
+                (long)(rects->client.bottom - rects->client.top));
     struct macdrv_win_data *data;
     DWORD owner_pid = 0;
 
@@ -2299,8 +2992,15 @@ static void create_virtual_desktop_window(HWND hwnd, const struct window_rects *
     else
     {
         data->rects = *rects;
-        update_virtual_desktop_geometry(data, rects);
-        sync_window_position(data, FALSE, FALSE);
+        /* The minimized window has a tiny Win32 rectangle.  Feeding that to
+         * update_virtual_desktop_geometry() would forget the user's desktop
+         * frame and base size, so the window would jump back to its default
+         * position after deminiaturizing. */
+        if (!(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_MINIMIZE))
+        {
+            update_virtual_desktop_geometry(data, rects);
+            sync_window_position(data, FALSE, FALSE);
+        }
         if (data->cocoa_window && desktop_layer_hwnd != hwnd)
         {
             desktop_layer_hwnd = hwnd;
@@ -2779,8 +3479,37 @@ static void sync_desktop_layers(HWND hwnd, unsigned int since_seq)
         CGRect rect = { { layer->rect.left, layer->rect.top },
                         { layer->rect.right - layer->rect.left,
                           layer->rect.bottom - layer->rect.top } };
+        struct vd_layer_surface_info surface = {0};
+        struct vd_layer_surface_info base = {0};
         BOOL visible = !!(layer->flags & DESKTOP_LAYER_FLAG_VISIBLE);
         BOOL known = FALSE;
+
+        base.surface_id = layer->base_surface_id;
+        base.width = layer->base_surface_width;
+        base.height = layer->base_surface_height;
+        base.stride = layer->base_surface_stride;
+        base.format = layer->base_surface_format;
+        base.dest_width = layer->base_surface_dest_width;
+        base.dest_height = layer->base_surface_dest_height;
+        base.opaque = layer->base_surface_opaque;
+        base.seq = layer->base_surface_seq;
+        surface.surface_id = layer->surface_id;
+        surface.width = layer->surface_width;
+        surface.height = layer->surface_height;
+        surface.stride = layer->surface_stride;
+        surface.format = layer->surface_format;
+        surface.dest_x = layer->surface_x;
+        surface.dest_y = layer->surface_y;
+        surface.dest_width = layer->surface_dest_width;
+        surface.dest_height = layer->surface_dest_height;
+        surface.opaque = layer->surface_opaque;
+        surface.seq = layer->surface_seq;
+        surface.slot = layer->surface_slot;
+        surface.damage_seq = layer->surface_damage_seq;
+        surface.dirty_x = layer->surface_damage_x;
+        surface.dirty_y = layer->surface_damage_y;
+        surface.dirty_width = layer->surface_damage_width;
+        surface.dirty_height = layer->surface_damage_height;
 
         if ((layer->flags & DESKTOP_LAYER_FLAG_REMOVE) || !layer->context_id) continue;
 
@@ -2811,14 +3540,16 @@ static void sync_desktop_layers(HWND hwnd, unsigned int since_seq)
                 hosted_layer_refreshes[j] = layer->refresh;
             }
             refreshes[context_count] = layer->refresh;
-            macdrv_host_layer_update(layer->context_id, rect, layer->z_order, visible);
+            macdrv_host_layer_update(layer->context_id, rect, layer->z_order, visible,
+                                     &surface, &base);
         }
         else
         {
-            macdrv_host_layer_add(layer->context_id, rect, layer->z_order);
+            macdrv_host_layer_add(layer->context_id, rect, layer->z_order, &surface, &base);
             refreshes[context_count] = layer->refresh;
             if (!visible)
-                macdrv_host_layer_update(layer->context_id, rect, layer->z_order, FALSE);
+                macdrv_host_layer_update(layer->context_id, rect, layer->z_order, FALSE,
+                                         &surface, &base);
         }
         contexts[context_count++] = layer->context_id;
     }
@@ -2857,9 +3588,48 @@ static void sync_desktop_layers(HWND hwnd, unsigned int since_seq)
     hosted_layer_count = context_count;
 
     TRACE("hosting %u layer(s), server total %u seq %u\n", context_count, total, seq);
-    macdrv_host_layer_update_all();
+    /* The per-layer add/update/remove requests above already marked the host
+     * state dirty (and the z-order was established on insert).  Do not call
+     * macdrv_host_layer_update_all() here: it would force a frame for every
+     * server notification, and a partial frame produces two notifications. */
 
     if (layers != local) free(layers);
+}
+
+
+/**********************************************************************
+ *              macdrv_maybe_resync_desktop_layers
+ *
+ * Consistency net for the layer notification path.  The server posts
+ * WM_WINE_DESKTOP_LAYER_CHANGED for every change, but if one of those
+ * messages is ever lost or coalesced away the host would keep compositing
+ * the last surface sequence it saw (the "frozen / old frame" symptom).
+ * Re-read the registry at most once per second from the Win32 message
+ * thread; this is one cheap wineserver request per second while a virtual
+ * desktop exists.
+ */
+void macdrv_maybe_resync_desktop_layers(void)
+{
+    static DWORD last_resync;
+    DWORD now;
+
+    if (!desktop_layer_hwnd) return;
+    /* Only the thread which owns the desktop window processes its messages
+     * (and therefore its layer notifications). */
+    if (NtUserGetWindowThread(desktop_layer_hwnd, NULL) != GetCurrentThreadId()) return;
+
+    now = NtGetTickCount();
+    if (last_resync && now - last_resync < 1000) return;
+    last_resync = now;
+
+    if (getenv("VD_TRACE_SURFACE"))
+        fprintf(stderr, "VDTRACE surface resync desktop=%p\n", (void *)desktop_layer_hwnd);
+    sync_desktop_layers(desktop_layer_hwnd, 0);
+
+    /* Also remember the current foreground window: a game which was last
+     * activated with the mouse must be known to the keyboard fallback even
+     * when no key has been pressed since it got the focus. */
+    macdrv_sample_virtual_desktop_focus();
 }
 
 
@@ -2873,7 +3643,7 @@ static void sync_desktop_layers(HWND hwnd, unsigned int since_seq)
 void macdrv_add_remote_layer(void *window, uint32_t context_id, CGRect frame)
 {
     macdrv_host_layer_set_window(window);
-    macdrv_host_layer_add(context_id, frame, 0);
+    macdrv_host_layer_add(context_id, frame, 0, NULL, NULL);
 }
 
 
@@ -2917,6 +3687,13 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
          * posted the message. */
         if (hwnd == desktop_layer_hwnd)
             sync_desktop_layers(hwnd, (unsigned int)wp);
+        return 0;
+    case WM_WINE_RESTORE_FOCUS:
+        /* Posted by the virtual desktop host after a menu action made its
+         * Cocoa window the key window.  win32u dispatches this on the thread
+         * which owns wparam, so SetFocus is allowed here; the desktop process
+         * itself cannot change the focus of another process' window. */
+        macdrv_restore_virtual_desktop_focus_for((HWND)(ULONG_PTR)wp, (HWND)(ULONG_PTR)lp);
         return 0;
     }
 
@@ -3005,12 +3782,14 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
     struct macdrv_win_data *data;
     unsigned int new_style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
     struct window_rects old_rects;
+    BOOL was_on_screen;
 
     if (!(data = get_win_data(hwnd))) return;
 
     thread_data = macdrv_thread_data();
 
     old_rects = data->rects;
+    was_on_screen = data->on_screen;
     data->rects = *new_rects;
 
     TRACE("win %p/%p new_rects %s style %08x flags %08x surface %p\n", hwnd, data->cocoa_window,
@@ -3025,6 +3804,36 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
     {
         data->on_screen = (new_style & WS_VISIBLE) && !(new_style & WS_MINIMIZE);
         sync_desktop_layer(data);
+    }
+
+    /* A window whose client area is a D3D/DXMT drawable does not repaint its
+     * non-client area through the ordinary window surface path after a
+     * geometry change: the drawable owns the layer content, so the host keeps
+     * drawing the frame from the previous window surface (the fullscreen one
+     * after a fullscreen -> windowed switch).  Repaint the frame explicitly at
+     * the new size; the resulting surface flush republishes it as the base.
+     * WM_NCPAINT is posted instead of calling RedrawWindow() here because this
+     * runs inside the window position update, where a synchronous paint would
+     * re-enter the window manager. */
+    if (data->desktop_layer_context && data->desktop_layer_surface_client &&
+        (new_rects->visible.right - new_rects->visible.left !=
+             old_rects.visible.right - old_rects.visible.left ||
+         new_rects->visible.bottom - new_rects->visible.top !=
+             old_rects.visible.bottom - old_rects.visible.top ||
+         (!was_on_screen && data->on_screen) ||
+         (swp_flags & (SWP_FRAMECHANGED | SWP_STATECHANGED))))
+    {
+        if (getenv("VD_TRACE_SURFACE"))
+            fprintf(stderr, "VDTRACE base repaint hwnd=%p visible=%d,%d %ux%u -> %d,%d %ux%u "
+                    "flags=%#x\n", (void *)hwnd,
+                    old_rects.visible.left, old_rects.visible.top,
+                    (unsigned int)(old_rects.visible.right - old_rects.visible.left),
+                    (unsigned int)(old_rects.visible.bottom - old_rects.visible.top),
+                    new_rects->visible.left, new_rects->visible.top,
+                    (unsigned int)(new_rects->visible.right - new_rects->visible.left),
+                    (unsigned int)(new_rects->visible.bottom - new_rects->visible.top),
+                    (unsigned int)swp_flags);
+        NtUserPostMessage(hwnd, WM_NCPAINT, 1, 0);
     }
 
     if (!data->cocoa_window) goto done;
@@ -3144,7 +3953,11 @@ void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event)
 
         if ((data = get_win_data(hwnd)))
         {
-            virtual_desktop_set_frame(&event->window_frame_changed.frame);
+            /* Ignore frame changes while minimized/animating: AppKit can
+             * report the Dock frame here, and storing it would make the
+             * window jump to that frame after deminiaturizing. */
+            if (!data->minimized)
+                virtual_desktop_set_frame(&event->window_frame_changed.frame);
             release_win_data(data);
         }
         macdrv_host_layer_update_all();
@@ -3209,6 +4022,10 @@ void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event)
     unsigned int style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
 
     if (!hwnd) return;
+
+    /* Remember the focused virtual desktop child (possibly in this process)
+     * so the desktop process can restore it after a Cocoa menu action. */
+    macdrv_note_virtual_desktop_focus(hwnd);
 
     TRACE("win %p/%p serial %lu enabled %d visible %d style %08x focus %p active %p fg %p\n",
           hwnd, event->window, event->window_got_focus.serial, NtUserIsWindowEnabled(hwnd),

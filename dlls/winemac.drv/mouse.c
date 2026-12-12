@@ -1070,6 +1070,50 @@ static BOOL init_vd_custom_cursor_name(UNICODE_STRING *name, WCHAR *buffer, cons
     return TRUE;
 }
 
+static pthread_mutex_t vd_cursor_state_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+static HANDLE vd_cursor_state_mutex;
+static BOOL vd_cursor_state_mutex_failed;
+
+/* Serialize the multi-property cursor state publication and the matching
+ * read in the desktop process.  Window properties are scalar, so without
+ * this a reader could combine the state of one publisher with the owner,
+ * custom generation or legacy id of another and apply the wrong cursor. */
+void macdrv_lock_virtual_desktop_cursor_state(void)
+{
+    WCHAR mutex_nameW[128];
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attr;
+    NTSTATUS status;
+
+    pthread_mutex_lock(&vd_cursor_state_init_mutex);
+    if (!vd_cursor_state_mutex && !vd_cursor_state_mutex_failed)
+    {
+        if (init_vd_custom_cursor_name(&name, mutex_nameW, "WineVirtualDesktopCursorStateMutex"))
+        {
+            InitializeObjectAttributes(&attr, &name, OBJ_OPENIF | OBJ_CASE_INSENSITIVE, NULL, NULL);
+            status = NtCreateMutant(&vd_cursor_state_mutex, MUTEX_ALL_ACCESS, &attr, FALSE);
+            if (!NT_SUCCESS(status))
+            {
+                WARN("failed to create cursor state mutex, status %#x\n", status);
+                vd_cursor_state_mutex = 0;
+                vd_cursor_state_mutex_failed = TRUE;
+            }
+        }
+        else
+            vd_cursor_state_mutex_failed = TRUE;
+    }
+    pthread_mutex_unlock(&vd_cursor_state_init_mutex);
+
+    if (vd_cursor_state_mutex)
+        NtWaitForSingleObject(vd_cursor_state_mutex, FALSE, NULL);
+}
+
+void macdrv_unlock_virtual_desktop_cursor_state(void)
+{
+    if (vd_cursor_state_mutex)
+        NtReleaseMutant(vd_cursor_state_mutex, NULL);
+}
+
 struct vd_custom_cursor_shared
 {
     UINT32 magic;
@@ -1838,6 +1882,10 @@ static BOOL set_app_cursor_hidden(BOOL hidden)
  * wants it hidden inside the virtual desktop. */
 static BOOL virtual_desktop_cursor_suspended;
 
+/* Last pointer position in guest coordinates, used to validate that a
+ * cursor publisher still owns the window under the pointer. */
+static POINT last_virtual_desktop_cursor_pos;
+
 /* The capture owner's state wins over the state published by other
  * processes, until the capture is released. */
 static BOOL capture_anchor_valid;
@@ -1867,6 +1915,26 @@ void macdrv_apply_virtual_desktop_cursor(void)
     if (!macdrv_is_virtual_desktop_host()) return;
     if (virtual_desktop_cursor_suspended) return;
     macdrv_load_virtual_desktop_cursor(&id, &visible, &capture, &custom_generation, &owner_pid);
+
+    /* A process which no longer owns the window under the pointer may still
+     * have messages in flight which publish its old cursor (typically the
+     * resize cursor of a window which was just resized).  Ignoring those
+     * stale publishes is what lets the cursor follow the window under the
+     * pointer again; the current owner publishes its own state. */
+    if (owner_pid)
+    {
+        HWND hit = NtUserWindowFromPoint(last_virtual_desktop_cursor_pos.x,
+                                         last_virtual_desktop_cursor_pos.y);
+        DWORD hit_pid = 0;
+
+        if (hit) NtUserGetWindowThread(hit, &hit_pid);
+        if (hit_pid && hit_pid != owner_pid)
+        {
+            TRACE("ignoring stale cursor state from process %u, window %p under pointer is owned by %u\n",
+                  owner_pid, hit, hit_pid);
+            return;
+        }
+    }
 
     if (capture == VD_CURSOR_CAPTURE_HELD)
     {
@@ -2053,6 +2121,8 @@ void macdrv_mouse_button(HWND hwnd, const macdrv_event *event)
     UINT flags = 0;
     WORD data = 0;
 
+    last_virtual_desktop_cursor_pos.x = event->mouse_button.x;
+    last_virtual_desktop_cursor_pos.y = event->mouse_button.y;
     if (hwnd == NtUserGetDesktopWindow()) macdrv_apply_virtual_desktop_cursor();
 
     /* The button position is a content-view point already mapped to guest
@@ -2135,6 +2205,12 @@ void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event)
 {
     UINT flags = MOUSEEVENTF_MOVE;
     int x = event->mouse_moved.x, y = event->mouse_moved.y;
+
+    if (event->type == MOUSE_MOVED_ABSOLUTE)
+    {
+        last_virtual_desktop_cursor_pos.x = x;
+        last_virtual_desktop_cursor_pos.y = y;
+    }
 
     if (hwnd == NtUserGetDesktopWindow()) macdrv_apply_virtual_desktop_cursor();
 

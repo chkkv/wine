@@ -77,6 +77,7 @@ static const char *dbgstr_event(int type)
         "WINDOW_MINIMIZE_REQUESTED",
         "WINDOW_RESIZE_ENDED",
         "WINDOW_RESTORE_REQUESTED",
+        "RESTORE_FOCUS",
     };
     C_ASSERT(ARRAYSIZE(event_names) == NUM_EVENT_TYPES);
 
@@ -131,6 +132,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
         event_mask |= event_mask_for_type(WINDOW_FRAME_CHANGED);
         event_mask |= event_mask_for_type(WINDOW_GOT_FOCUS);
         event_mask |= event_mask_for_type(WINDOW_LOST_FOCUS);
+        event_mask |= event_mask_for_type(RESTORE_FOCUS);
     }
 
     if (mask & QS_SENDMESSAGE)
@@ -488,6 +490,9 @@ void macdrv_handle_event(const macdrv_event *event)
     case WINDOW_RESTORE_REQUESTED:
         macdrv_window_restore_requested(hwnd, event);
         break;
+    case RESTORE_FOCUS:
+        macdrv_restore_virtual_desktop_focus();
+        break;
     default:
         TRACE("    ignoring\n");
         break;
@@ -530,6 +535,13 @@ BOOL macdrv_ProcessEvents(DWORD mask)
         macdrv_handle_event(event);
         macdrv_release_event(event);
     }
+
+    /* Consistency net for the desktop layer registry: if a
+     * WM_WINE_DESKTOP_LAYER_CHANGED notification were lost, the host would
+     * keep compositing the last surface sequence it saw.  Re-read the server
+     * state once per second from this (Win32) thread.  Skip it while a driver
+     * event is being handled (nested message processing). */
+    if (!data->current_event) macdrv_maybe_resync_desktop_layers();
 
     if (count) TRACE("processed %d events\n", count);
     return mask == QS_ALLINPUT && !check_fd_events(macdrv_get_event_queue_fd(data->queue), POLLIN);

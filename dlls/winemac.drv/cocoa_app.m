@@ -371,6 +371,14 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
 
     - (void) setupObservations;
     - (void) applicationDidBecomeActive:(NSNotification *)notification;
+    - (void) toggleMetalFX:(NSMenuItem*)menuItem;
+    - (void) toggleHUD:(NSMenuItem*)menuItem;
+    - (void) storeVirtualDesktopPreference:(NSString*)key value:(BOOL)value;
+    - (void) postVirtualDesktopFocusRestore;
+    - (void) restoreVirtualDesktopKeyWindow;
+    - (void) logFocusState:(const char*)when;
+    - (void) menuDidEndTracking:(NSNotification*)note;
+    - (BOOL) validateMenuItem:(NSMenuItem*)menuItem;
 
     static void PerformRequest(void *info);
 
@@ -491,6 +499,7 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
         {
             NSMenu* mainMenu;
             NSMenu* submenu;
+            NSMenu* windowMenu;
             NSString* bundleName;
             NSString* title;
             NSMenuItem* item;
@@ -562,12 +571,245 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
             [item setTitle:WineLocalizedString(STRING_MENU_WINDOW)];
             [item setSubmenu:submenu];
             [mainMenu addItem:item];
+            windowMenu = submenu;
+
+            /* Display menu: optional MetalFX upscaling and the compositor HUD.
+             * Both are only meaningful in the process which hosts the virtual
+             * desktop; validateMenuItem: greys them out in every other process
+             * and in the legacy compositor. */
+            submenu = [[[NSMenu alloc] initWithTitle:@"显示"] autorelease];
+            item = [submenu addItemWithTitle:@"MetalFX 空间超分"
+                                      action:@selector(toggleMetalFX:)
+                               keyEquivalent:@""];
+            [item setTarget:self];
+            [item setState:macdrv_host_layer_metalfx_enabled() ? NSControlStateValueOn :
+                                                                  NSControlStateValueOff];
+            item = [submenu addItemWithTitle:@"Metal HUD（仅桌面窗口）"
+                                      action:@selector(toggleHUD:)
+                               keyEquivalent:@""];
+            [item setTarget:self];
+            [item setState:macdrv_host_layer_hud_enabled() ? NSControlStateValueOn :
+                                                              NSControlStateValueOff];
+            item = [[[NSMenuItem alloc] init] autorelease];
+            [item setTitle:@"显示"];
+            [item setSubmenu:submenu];
+            [mainMenu addItem:item];
 
             [NSApp setMainMenu:mainMenu];
-            [NSApp setWindowsMenu:submenu];
+            [NSApp setWindowsMenu:windowMenu];
 
             [NSApp setApplicationIconImage:self.applicationIcon];
         }
+    }
+
+    /* NSUserDefaults suite shared with vd_metal_host.m.  The choice belongs to
+     * the user, not to a Wine prefix, and the Cocoa menu can persist it
+     * without a wineserver round trip. */
+    /* A menu click can make the desktop window the Cocoa key window and the
+     * server foreground follows it, so the hosted child loses the keyboard.
+     *
+     * This only posts to the event queues of *this* process (eventQueues is a
+     * per-process list), so the Win32 thread which handles RESTORE_FOCUS
+     * forwards the request to the process which owns the remembered child
+     * with WM_WINE_RESTORE_FOCUS.  That process then runs SetFocus on its own
+     * thread, which is the only place where the server accepts a focus change
+     * for that window.
+     *
+     * No wineserver call is made from this Cocoa main-thread path. */
+    /* A key event reaches Wine through the key window's -keyDown:/-keyUp:
+     * methods.  If the menu interaction left no Wine window as the key window,
+     * AppKit has no responder for the key and plays the system alert sound;
+     * no Win32-side focus fix can help in that state.  The virtual desktop
+     * window is the only Cocoa window of the host, so make it key again. */
+    - (void) logFocusState:(const char*)when
+    {
+        NSWindow* key;
+        NSWindow* main;
+        const char* key_class;
+        const char* main_class;
+
+        if (!getenv("VD_TRACE_FOCUS")) return;
+
+        key = [NSApp keyWindow];
+        main = [NSApp mainWindow];
+        key_class = key ? [[key className] UTF8String] : "nil";
+        main_class = main ? [[main className] UTF8String] : "nil";
+        fprintf(stderr, "VDTRACE focus state %s active=%d key=%p(%s) main=%p(%s) "
+                "keyVisible=%d keyCanKey=%d\n",
+                when, [NSApp isActive] ? 1 : 0,
+                key, key_class, main, main_class,
+                key ? [key isVisible] : 0, key ? [key canBecomeKeyWindow] : 0);
+        fflush(stderr);
+    }
+
+    - (void) restoreVirtualDesktopKeyWindow
+    {
+        [self logFocusState:"before-restore-key"];
+
+        for (NSWindow* window in [NSApp windows])
+        {
+            if (![window isKindOfClass:[WineWindow class]]) continue;
+            if (![(WineWindow*)window virtualDesktop]) continue;
+            if (![window isVisible] || [window isMiniaturized]) continue;
+            if (getenv("VD_TRACE_FOCUS"))
+                fprintf(stderr, "VDTRACE focus menu candidate window=%p visible=%d mini=%d key=%d "
+                        "canKey=%d excluded=%d disabled=%d noForeground=%d style=%lx\n",
+                        window, [window isVisible] ? 1 : 0, [window isMiniaturized] ? 1 : 0,
+                        [window isKeyWindow] ? 1 : 0, [window canBecomeKeyWindow] ? 1 : 0,
+                        [window isExcludedFromWindowsMenu] ? 1 : 0,
+                        [(WineWindow*)window disabled] ? 1 : 0,
+                        [(WineWindow*)window noForeground] ? 1 : 0,
+                        (unsigned long)[window styleMask]);
+            if (![window isVisible])
+            {
+                if (getenv("VD_TRACE_FOCUS"))
+                    fprintf(stderr, "VDTRACE focus menu order-front window=%p\n", window);
+                [window orderFront:nil];
+            }
+            if (![window isKeyWindow])
+            {
+                if (getenv("VD_TRACE_FOCUS"))
+                    fprintf(stderr, "VDTRACE focus menu make-key window=%p\n", window);
+                [(WineWindow*)window makeKeyWindowForVirtualDesktop];
+                if (![window isKeyWindow])
+                    [window makeKeyWindow];
+            }
+            break;
+        }
+        [self logFocusState:"after-restore-key"];
+    }
+
+    - (void) postVirtualDesktopFocusRestore
+    {
+        macdrv_event* event;
+
+        [self logFocusState:"post-restore-enter"];
+
+        /* Re-arm Cocoa key delivery first: without a key window the KEY_PRESS
+         * events never reach macdrv_send_keyboard_input() at all. */
+        [self restoreVirtualDesktopKeyWindow];
+
+        event = macdrv_create_event(RESTORE_FOCUS, nil);
+        if (!event) return;
+        [eventQueuesLock lock];
+        for (WineEventQueue* queue in eventQueues)
+            [queue postEvent:event];
+        [eventQueuesLock unlock];
+        macdrv_release_event(event);
+        [self logFocusState:"post-restore-exit"];
+
+        /* The menu item action runs inside AppKit's menu tracking loop.
+         * NSApp has no key window then, and the virtual desktop window is a
+         * desktop window (no_foreground = 1), so an ordinary -makeKeyWindow
+         * is rejected.  Retry from the main queue after the tracking loop has
+         * unwound; makeKeyWindowForVirtualDesktop bypasses the foreground
+         * check. */
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self restoreVirtualDesktopKeyWindow];
+            [self logFocusState:"post-restore-async"];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            [self restoreVirtualDesktopKeyWindow];
+            [self logFocusState:"post-restore-100ms"];
+        });
+    }
+
+    - (void) storeVirtualDesktopPreference:(NSString*)key value:(BOOL)value
+    {
+        NSUserDefaults* prefs = [[[NSUserDefaults alloc] initWithSuiteName:@"org.winehq.wine.virtualdesktop"] autorelease];
+
+        [prefs setBool:value forKey:key];
+        [prefs synchronize];
+    }
+
+    - (void) toggleMetalFX:(NSMenuItem*)menuItem
+    {
+        BOOL enable = !macdrv_host_layer_metalfx_enabled();
+        BOOL changed = macdrv_host_layer_set_metalfx(enable);
+
+        if (changed)
+        {
+            [self storeVirtualDesktopPreference:@"MetalFXSpatial" value:enable];
+            [menuItem setState:enable ? NSControlStateValueOn : NSControlStateValueOff];
+        }
+        else
+            NSBeep();
+
+        /* Even a rejected toggle must not leave the game without keyboard
+         * focus: the menu click already moved it to the desktop window. */
+        if (getenv("VD_TRACE_FOCUS"))
+            fprintf(stderr, "VDTRACE focus menu before target=%p\n",
+                    macdrv_virtual_desktop_focus_target());
+        [self logFocusState:"menu-before"];
+        [self postVirtualDesktopFocusRestore];
+        if (getenv("VD_TRACE_FOCUS"))
+            fprintf(stderr, "VDTRACE focus menu after target=%p\n",
+                    macdrv_virtual_desktop_focus_target());
+        [self logFocusState:"menu-after"];
+        if (getenv("VD_TRACE_FOCUS"))
+        {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                [self logFocusState:"menu-after-50ms"];
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                [self logFocusState:"menu-after-500ms"];
+            });
+        }
+    }
+
+    - (void) toggleHUD:(NSMenuItem*)menuItem
+    {
+        BOOL enable = !macdrv_host_layer_hud_enabled();
+
+        macdrv_host_layer_set_hud(enable);
+        [self storeVirtualDesktopPreference:@"MetalHUD" value:enable];
+        [menuItem setState:enable ? NSControlStateValueOn : NSControlStateValueOff];
+
+        if (getenv("VD_TRACE_FOCUS"))
+            fprintf(stderr, "VDTRACE focus menu before target=%p\n",
+                    macdrv_virtual_desktop_focus_target());
+        [self logFocusState:"menu-before"];
+        [self postVirtualDesktopFocusRestore];
+        if (getenv("VD_TRACE_FOCUS"))
+            fprintf(stderr, "VDTRACE focus menu after target=%p\n",
+                    macdrv_virtual_desktop_focus_target());
+        [self logFocusState:"menu-after"];
+        if (getenv("VD_TRACE_FOCUS"))
+        {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                [self logFocusState:"menu-after-50ms"];
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                [self logFocusState:"menu-after-500ms"];
+            });
+        }
+    }
+
+    - (BOOL) validateMenuItem:(NSMenuItem*)menuItem
+    {
+        SEL action = [menuItem action];
+
+        if (action == @selector(toggleMetalFX:))
+        {
+            BOOL available = macdrv_host_layer_metal_available() &&
+                             macdrv_host_layer_metalfx_supported();
+
+            [menuItem setState:macdrv_host_layer_metalfx_enabled() ? NSControlStateValueOn :
+                                                                     NSControlStateValueOff];
+            return available;
+        }
+        if (action == @selector(toggleHUD:))
+        {
+            [menuItem setState:macdrv_host_layer_hud_enabled() ? NSControlStateValueOn :
+                                                                  NSControlStateValueOff];
+            return macdrv_host_layer_metal_available();
+        }
+        return YES;
     }
 
     - (BOOL) waitUntilQueryDone:(bool*)done timeout:(NSDate*)timeout processEvents:(BOOL)processEvents
@@ -2249,6 +2491,15 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
                    name:NSMenuDidBeginTrackingNotification
                  object:nil];
 
+        /* The menu action runs while AppKit is tracking the menu; the desktop
+         * window is not key then and -makeKeyAndOrderFront: is ignored.  This
+         * notification is the first point after the tracking loop has ended
+         * at which Cocoa will accept the window as key again. */
+        [nc addObserver:self
+               selector:@selector(menuDidEndTracking:)
+                   name:NSMenuDidEndTrackingNotification
+                 object:nil];
+
         [dnc        addObserver:self
                        selector:@selector(releaseMouseCapture)
                            name:@"com.apple.HIToolbox.beginMenuTrackingNotification"
@@ -2269,6 +2520,17 @@ static CGImageRef create_styled_icon_image(CGImageRef image,
                       object:nil
           suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
         }
+    }
+
+    - (void) menuDidEndTracking:(NSNotification *)note
+    {
+        if (getenv("VD_TRACE_FOCUS"))
+        {
+            fprintf(stderr, "VDTRACE focus menu-end-tracking menu=%p\n", [note object]);
+            fflush(stderr);
+        }
+        [self restoreVirtualDesktopKeyWindow];
+        [self logFocusState:"menu-end-tracking"];
     }
 
     - (void) otherWineAppWillActivate:(NSNotification *)note

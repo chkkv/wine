@@ -794,6 +794,13 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
     TRACE("%p %s %p 0x%08x %p\n", displays, debugstr_w(primary_name), hwnd, flags, lpvoid);
 
     init_original_display_mode();
+    if (macdrv_is_virtual_desktop_host() && displays && displays->dmSize)
+    {
+        macdrv_set_virtual_desktop_size(displays->dmPelsWidth, displays->dmPelsHeight);
+        macdrv_reset_device_metrics();
+        return DISP_CHANGE_SUCCESSFUL;
+    }
+
 
     /* TODO: support displays other than the main one */
     display_modes = copy_display_modes(CGMainDisplayID(), FALSE);

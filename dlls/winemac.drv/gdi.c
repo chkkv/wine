@@ -57,6 +57,17 @@ static const struct user_driver_funcs macdrv_funcs;
 /***********************************************************************
  *              compute_desktop_rect
  */
+static int virtual_desktop_width, virtual_desktop_height;
+
+void macdrv_set_virtual_desktop_size(int width, int height)
+{
+    pthread_mutex_lock(&device_data_mutex);
+    virtual_desktop_width = width;
+    virtual_desktop_height = height;
+    device_data_valid = false;
+    pthread_mutex_unlock(&device_data_mutex);
+}
+
 static void compute_desktop_rect(void)
 {
     CGDirectDisplayID displayIDs[32];

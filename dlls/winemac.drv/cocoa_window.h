@@ -113,6 +113,10 @@
 
     - (void) postKeyEvent:(NSEvent *)theEvent;
     - (void) postBroughtForwardEvent;
+    /* Make the virtual desktop host window key even though it is a desktop
+     * window (no_foreground = 1) and AppKit's normal canBecomeKeyWindow check
+     * therefore rejects it after a menu interaction. */
+    - (void) makeKeyWindowForVirtualDesktop;
 
     - (WineWindow*) ancestorWineWindow;
 
