@@ -1575,22 +1575,27 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
  *           __wine_syscall_dispatcher
  */
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-#define IOS_RELOAD_TEB "adrp x10, _ios_teb_tls_slot_offset@PAGE\n\t" \
+/* Darwin can clear x18 after any kernel entry, including a page fault.
+ * Keep the TEB in a normal volatile register for native dispatcher accesses. */
+#define IOS_RELOAD_TEB "mov x12, x18\n\t" \
+                       "adrp x10, _ios_teb_tls_slot_offset@PAGE\n\t" \
                        "ldr w11, [x10, _ios_teb_tls_slot_offset@PAGEOFF]\n\t" \
                        "tbnz w11, #31, 9f\n\t" \
                        "mrs x10, TPIDRRO_EL0\n\t" \
                        "and x10, x10, #-8\n\t" \
-                       "ldr x18, [x10, x11]\n\t" \
-                       "9:\n\t"
+                       "ldr x12, [x10, x11]\n\t" \
+                       "9: mov x18, x12\n\t"
+#define ASM_DISPATCH_TEB "x12"
 #else
 #define IOS_RELOAD_TEB
+#define ASM_DISPATCH_TEB "x18"
 #endif
 
 __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "hint 34\n\t" /* bti c */
                    IOS_RELOAD_TEB
-                   "ldr x10, [x18, #0x378]\n\t" /* thread_data->syscall_frame */
-                   "stp x18, x19, [x10, #0x90]\n\t"
+                   "ldr x10, [" ASM_DISPATCH_TEB ", #0x378]\n\t" /* thread_data->syscall_frame */
+                   "stp " ASM_DISPATCH_TEB ", x19, [x10, #0x90]\n\t"
                    "stp x20, x21, [x10, #0xa0]\n\t"
                    "stp x22, x23, [x10, #0xb0]\n\t"
                    "stp x24, x25, [x10, #0xc0]\n\t"
@@ -1640,7 +1645,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_CFI(".cfi_offset 28, -0x68\n\t")
                    "and x20, x8, #0xfff\n\t"    /* syscall number */
                    "ubfx x21, x8, #12, #2\n\t"  /* syscall table number */
-                   "ldr x16, [x18, #0x370]\n\t" /* thread_data->syscall_table */
+                   "ldr x16, [" ASM_DISPATCH_TEB ", #0x370]\n\t" /* thread_data->syscall_table */
                    "add x21, x16, x21, lsl #5\n\t"
                    "ldr x16, [x21, #16]\n\t"    /* table->ServiceLimit */
                    "cmp x20, x16\n\t"
@@ -1658,7 +1663,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "cbnz x9, 1b\n"
                    "2:\tldr x16, [x21]\n\t"     /* table->ServiceTable */
                    "ldr x23, [x16, x20, lsl 3]\n\t"
-                   "ldr w11, [x18, #0x380]\n\t" /* thread_data->syscall_trace */
+                   "ldr w11, [" ASM_DISPATCH_TEB ", #0x380]\n\t" /* thread_data->syscall_trace */
                    "cbnz x11, " __ASM_LOCAL_LABEL("trace_syscall") "\n\t"
                    "blr x23\n\t"
                    "mov sp, x22\n"
@@ -1745,7 +1750,8 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
 
 __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
-                   "ldr w11, [x18, #0x380]\n\t" /* thread_data->syscall_trace */
+                   IOS_RELOAD_TEB
+                   "ldr w11, [" ASM_DISPATCH_TEB ", #0x380]\n\t" /* thread_data->syscall_trace */
                    "cbnz x11, " __ASM_LOCAL_LABEL("trace_syscall_ret") "\n\t"
                    "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
 
@@ -1756,8 +1762,8 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
 __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "hint 34\n\t" /* bti c */
                    IOS_RELOAD_TEB
-                   "ldr x10, [x18, #0x378]\n\t" /* thread_data->syscall_frame */
-                   "stp x18, x19, [x10, #0x90]\n\t"
+                   "ldr x10, [" ASM_DISPATCH_TEB ", #0x378]\n\t" /* thread_data->syscall_frame */
+                   "stp " ASM_DISPATCH_TEB ", x19, [x10, #0x90]\n\t"
                    "stp x20, x21, [x10, #0xa0]\n\t"
                    "stp x22, x23, [x10, #0xb0]\n\t"
                    "stp x24, x25, [x10, #0xc0]\n\t"
