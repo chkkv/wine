@@ -419,8 +419,15 @@ int do_msync(void)
 }
 
 static const mach_vm_size_t shm_tid_size = 64 * 1024 * 1024; /* 64 MB to index 24 bit tids */
-static void **shm_addrs;
-static int shm_addrs_size;  /* length of the allocated shm_addrs array */
+
+struct shm_table
+{
+    size_t capacity;
+    void *slots[];
+};
+
+/* Capacity is immutable; slots are filled once. Published tables are never freed. */
+static struct shm_table *shm_table;
 static long pagesize;
 
 typedef struct
@@ -502,54 +509,93 @@ static void *request_shm_from_server( int entry, int tid )
     return (void *)map_address;
 }
 
-static os_unfair_lock shm_addrs_lock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock shm_table_lock = OS_UNFAIR_LOCK_INIT;
+
+static struct shm_table *alloc_shm_table( size_t capacity )
+{
+    struct shm_table *tab;
+
+    if (capacity > (SIZE_MAX - sizeof(*tab)) / sizeof(tab->slots[0])) return NULL;
+    if ((tab = calloc( 1, sizeof(*tab) + capacity * sizeof(tab->slots[0]) )))
+        tab->capacity = capacity;
+    return tab;
+}
 
 static void *get_shm_slow( unsigned int idx )
 {
-    int entry  = (idx * 16) / pagesize;
-    int offset = (idx * 16) % pagesize;
-    void *ret;
+    unsigned int entry = idx >> (vm_kernel_page_shift - 4);
+    unsigned int offset = (idx << 4) & vm_kernel_page_mask;
+    struct shm_table *tab, *new_tab = NULL;
+    void *addr;
 
-    os_unfair_lock_lock( &shm_addrs_lock );
+    os_unfair_lock_lock( &shm_table_lock );
 
-    if (entry >= shm_addrs_size)
+    /* Re-read under the lock: another thread may have published a larger table. */
+    tab = __atomic_load_n( &shm_table, __ATOMIC_ACQUIRE );
+    if (entry >= tab->capacity)
     {
-        int new_size = max(shm_addrs_size * 2, entry + 1);
+        size_t capacity = tab->capacity;
 
-        if (!(shm_addrs = realloc( shm_addrs, new_size * sizeof(shm_addrs[0]) )))
-            ERR("Failed to grow shm_addrs array to size %d.\n", shm_addrs_size);
-        memset( shm_addrs + shm_addrs_size, 0, (new_size - shm_addrs_size) * sizeof(shm_addrs[0]) );
-        shm_addrs_size = new_size;
+        while (entry >= capacity)
+        {
+            if (capacity > SIZE_MAX / 2)
+            {
+                ERR( "shm table capacity overflow for entry %u.\n", entry );
+                goto fail;
+            }
+            capacity *= 2;
+        }
+        if (!(new_tab = alloc_shm_table( capacity )))
+        {
+            ERR( "Failed to grow shm table to %zu entries.\n", capacity );
+            goto fail;
+        }
+        /* The lock excludes writers; relaxed loads are sufficient while copying. */
+        for (size_t i = 0; i < tab->capacity; ++i)
+            new_tab->slots[i] = __atomic_load_n( &tab->slots[i], __ATOMIC_RELAXED );
+        tab = new_tab;
     }
 
-    if (!shm_addrs[entry])
+    addr = __atomic_load_n( &tab->slots[entry], __ATOMIC_RELAXED );
+    if (!addr)
     {
-        void *addr = request_shm_from_server( entry, 0 );
-        if (!addr)
-            ERR("Failed to map page %d (offset %#lx).\n", entry, entry * pagesize);
+        if (!(addr = request_shm_from_server( entry, 0 )))
+        {
+            ERR( "Failed to map page %u (offset %#lx).\n", entry, entry * pagesize );
+            goto fail;
+        }
 
-        TRACE("Mapping page %d at %p.\n", entry, addr);
-
-        if (__sync_val_compare_and_swap( &shm_addrs[entry], 0, addr ))
-            mach_vm_deallocate( mach_task_self(), (mach_vm_address_t)addr, pagesize ); /* someone beat us to it */
+        TRACE( "Mapping page %u at %p.\n", entry, addr );
+        /* Pair with the fast-path acquire load of the slot. */
+        __atomic_store_n( &tab->slots[entry], addr, __ATOMIC_RELEASE );
     }
 
-    ret = (void *)((unsigned long)shm_addrs[entry] + offset);
+    /* Publish the fully initialized table to fast-path acquire readers. */
+    if (new_tab) __atomic_store_n( &shm_table, new_tab, __ATOMIC_RELEASE );
+    os_unfair_lock_unlock( &shm_table_lock );
+    return (char *)addr + offset;
 
-    os_unfair_lock_unlock( &shm_addrs_lock );
-
-    return ret;
+fail:
+    free( new_tab ); /* Not published. */
+    os_unfair_lock_unlock( &shm_table_lock );
+    abort();
 }
 
 static inline void *get_shm( const unsigned int idx )
 {
-    int entry = idx >> (vm_kernel_page_shift - 4);
-    int offset = (idx << 4) & vm_kernel_page_mask;
+    unsigned int entry = idx >> (vm_kernel_page_shift - 4);
+    unsigned int offset = (idx << 4) & vm_kernel_page_mask;
+    struct shm_table *tab = __atomic_load_n( &shm_table, __ATOMIC_ACQUIRE );
+    void *addr;
 
-    if (entry >= shm_addrs_size || !shm_addrs[entry])
+    if (entry >= tab->capacity)
         return get_shm_slow( idx );
 
-    return (void *)((unsigned long)shm_addrs[entry] + offset);
+    addr = __atomic_load_n( &tab->slots[entry], __ATOMIC_ACQUIRE );
+    if (!addr)
+        return get_shm_slow( idx );
+
+    return (char *)addr + offset;
 }
 
 void msync_close( int obj )
@@ -573,6 +619,7 @@ void msync_close( int obj )
 
 void msync_init(void)
 {
+    struct shm_table *initial;
     struct stat st;
     mach_port_t bootstrap_port;
     void *dlhandle = dlopen( NULL, RTLD_NOW );
@@ -609,8 +656,11 @@ void msync_init(void)
 
     pagesize = (long)vm_kernel_page_size;
 
-    shm_addrs = calloc( 128, sizeof(shm_addrs[0]) );
-    shm_addrs_size = 128;
+    if (!(initial = alloc_shm_table( 128 )))
+    {
+        ERR( "Failed to allocate initial shm table.\n" );
+        exit(1);
+    }
 
     /* Bootstrap mach wineserver communication */
 
@@ -638,6 +688,9 @@ void msync_init(void)
         ERR("Failed to map tid shared memory");
         exit(1);
     }
+
+    /* Publish the initial table after Mach communication is ready. */
+    __atomic_store_n( &shm_table, initial, __ATOMIC_RELEASE );
 }
 
 static inline void signal_all( void *shm, unsigned int shm_idx )
