@@ -110,7 +110,8 @@ set +e
     --without-x --without-freetype --without-gnutls --without-sdl \
     --without-opengl --without-vulkan --without-cups --without-alsa --without-pulse \
     --without-coreaudio --without-dbus --without-udev --without-gstreamer \
-    enable_explorer=yes enable_opengl32=no enable_winebus_sys=no enable_winspool_drv=no enable_wineboot=arm64ec enable_start=arm64ec \
+    enable_explorer=yes enable_opengl32=no enable_winebus_sys=no enable_winspool_drv=no \
+    enable_wineboot=arm64ec enable_start=arm64ec enable_services=arm64ec \
     ${WINE_TOOLS:+--with-wine-tools="$WINE_TOOLS"} \
     CC="$IOS_CC" CXX="$IOS_CXX" \
     > configure.log 2>&1
