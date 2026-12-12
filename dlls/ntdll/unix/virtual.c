@@ -631,6 +631,9 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
     }
     else
     {
+#if TARGET_OS_IPHONE
+        TRACE( "fixed Mach map %p + %#zx returns %#x\n", start, size, ret );
+#endif
         errno = (ret == KERN_NO_SPACE ? EEXIST : ENOMEM);
         ptr = MAP_FAILED;
     }
@@ -1571,7 +1574,7 @@ static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
                                 void *start, size_t size, int unix_prot )
 {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-    unsigned int boundary_retries = 64;
+    unsigned int boundary_retries = 4;
 #endif
 
     while (start && base <= start && (char*)start + size <= (char*)end)
@@ -2348,8 +2351,29 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
 
         if (start > address_space_start || end < host_addr_space_limit || top_down)
         {
-            if (!(ptr = map_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
-                return STATUS_NO_MEMORY;
+            ptr = map_free_area( start, end, host_size, top_down, unix_prot, align_mask );
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+            if (!ptr && start < end && view_size <= (char *)end - (char *)start)
+            {
+                void *hint = top_down ? (char *)end - view_size : start;
+
+                /* A hint may be ignored. Accept only a mapping wholly in
+                 * bounds, without replacing an existing host mapping. */
+                ptr = mmap( hint, view_size, unix_prot, MAP_PRIVATE | MAP_ANON, -1, 0 );
+                if (ptr != MAP_FAILED)
+                {
+                    if (ptr >= start && !is_beyond_limit( ptr, view_size, end ))
+                    {
+                        ptr = unmap_extra_space( ptr, view_size, host_size, align_mask );
+                        TRACE( "got mem with iOS anonymous fallback %p-%p\n", ptr, (char *)ptr + size );
+                        goto done;
+                    }
+                    munmap( ptr, view_size );
+                }
+                ptr = NULL;
+            }
+#endif
+            if (!ptr) return STATUS_NO_MEMORY;
             TRACE( "got mem with map_free_area %p-%p\n", ptr, (char *)ptr + size );
             goto done;
         }
@@ -3206,6 +3230,10 @@ static void ios_patch_teb_reads( struct file_view *view, IMAGE_NT_HEADERS *nt,
     {
         pool = anon_mmap_tryfixed( (void *)(start + i), size, PROT_READ | PROT_WRITE, 0 );
         if (pool != MAP_FAILED) break;
+        /* DLLs can be packed against the upper edge of the guest arena. */
+        if ((ULONG_PTR)base < limit_4g + size + i) continue;
+        pool = anon_mmap_tryfixed( (char *)base - size - i, size, PROT_READ | PROT_WRITE, 0 );
+        if (pool != MAP_FAILED) break;
     }
     if (pool == MAP_FAILED) goto failed;
     for (k = 0; k < count; ++k)
@@ -3462,7 +3490,15 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
             image_info->machine = nt->FileHeader.Machine;
         }
         if (image_info->machine == IMAGE_FILE_MACHINE_AMD64)
+        {
             update_arm64ec_ranges( view, nt, dir, &image_info->entry_point );
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+            /* The Unix loader uses image_info, but PE-side Ldr reads this
+             * header for DLL entry points. iOS has no x64 thunk emulator. */
+            if (nt->OptionalHeader.AddressOfEntryPoint && image_info->entry_point < total_size)
+                nt->OptionalHeader.AddressOfEntryPoint = image_info->entry_point;
+#endif
+        }
     }
 #endif
     if (machine && machine != nt->FileHeader.Machine)
