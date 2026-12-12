@@ -282,6 +282,7 @@ static const char *get_pe_dir( WORD machine )
     case IMAGE_FILE_MACHINE_AMD64: return "/x86_64-windows";
     case IMAGE_FILE_MACHINE_ARMNT: return "/arm-windows";
     case IMAGE_FILE_MACHINE_ARM64: return "/aarch64-windows";
+    case IMAGE_FILE_MACHINE_ARM64EC: return "/arm64ec-windows";
     default: return "";
     }
 }
@@ -1703,7 +1704,7 @@ static void load_ntdll(void)
 {
     static WCHAR path[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s','\\',
                            's','y','s','t','e','m','3','2','\\','n','t','d','l','l','.','d','l','l',0};
-    const char *pe_dir = get_pe_dir( current_machine );
+    const char *pe_dir = is_arm64ec() ? "/arm64ec-windows" : get_pe_dir( current_machine );
     USHORT machine = current_machine;
     unsigned int status;
     SECTION_IMAGE_INFORMATION info;
@@ -1743,7 +1744,7 @@ static void load_apiset_dll(void)
     static WCHAR path[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s','\\',
                            's','y','s','t','e','m','3','2','\\',
                            'a','p','i','s','e','t','s','c','h','e','m','a','.','d','l','l',0};
-    const char *pe_dir = get_pe_dir( current_machine );
+    const char *pe_dir = is_arm64ec() ? "/arm64ec-windows" : get_pe_dir( current_machine );
     const IMAGE_NT_HEADERS *nt;
     const IMAGE_SECTION_HEADER *sec;
     API_SET_NAMESPACE *map;

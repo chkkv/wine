@@ -991,6 +991,7 @@ SOURCES = \
 	wine/irot.idl \
 	wine/irpcss.idl \
 	wine/itss.idl \
+	wine/kuser_shared_data.h \
 	wine/list.h \
 	wine/mfinternal.idl \
 	wine/mmsystem16.h \

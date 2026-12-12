@@ -7685,6 +7685,9 @@ fi
     eval CFLAGS=\$${wine_arch}_CFLAGS
     eval LDFLAGS=\$${wine_arch}_LDFLAGS
     eval "${wine_arch}_EXTRACFLAGS=\"-D__WINE_PE_BUILD -Wall\""
+    case $host_os in
+      ios*) as_fn_append ${wine_arch}_EXTRACFLAGS " -D__WINE_IOS__" ;;
+    esac
 
     target=""
     set x $CC

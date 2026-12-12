@@ -450,6 +450,9 @@ do
     AS_VAR_COPY([CFLAGS],[${wine_arch}_CFLAGS])
     AS_VAR_COPY([LDFLAGS],[${wine_arch}_LDFLAGS])
     AS_VAR_SET([${wine_arch}_EXTRACFLAGS],["-D__WINE_PE_BUILD -Wall"])
+    case $host_os in
+      ios*) AS_VAR_APPEND([${wine_arch}_EXTRACFLAGS],[" -D__WINE_IOS__"]) ;;
+    esac
 
     target=""
     set x $CC

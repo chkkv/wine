@@ -67,6 +67,9 @@
 #define host_page_size mac_host_page_size
 # include <mach/mach_init.h>
 # include <TargetConditionals.h>
+# if TARGET_OS_IPHONE
+#  include <libkern/OSCacheControl.h>
+# endif
 # if !TARGET_OS_IPHONE
 #  include <mach/mach_vm.h>
 # endif
@@ -104,6 +107,7 @@ extern kern_return_t mach_vm_map( vm_map_t task, mach_vm_address_t *address, mac
 #include "wine/rbtree.h"
 #include "unix_private.h"
 #include "wine/debug.h"
+#include "wine/kuser_shared_data.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(virtual);
 WINE_DECLARE_DEBUG_CHANNEL(module);
@@ -215,7 +219,7 @@ static void *host_addr_space_limit;  /* top of the host virtual address space */
 static struct file_view *arm64ec_view;
 
 ULONG_PTR user_space_wow_limit = 0;
-struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
+struct _KUSER_SHARED_DATA *user_shared_data = (void *)WINE_KUSER_SHARED_DATA_ADDRESS;
 
 /* TEB allocation blocks */
 static void *teb_block;
@@ -760,6 +764,10 @@ static void mmap_init( const struct preload_info *preload_info )
 
 #else
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    /* The kernel already reserves low memory; don't try to remap PAGEZERO. */
+    return;
+#endif
     if (preload_info) return;
     /* if we don't have a preloader, try to reserve the space now */
     reserve_area( (void *)0x000000010000, (void *)0x000068000000 );
@@ -2740,6 +2748,24 @@ static NTSTATUS allocate_dos_memory( struct file_view **view, unsigned int vprot
  *
  * Map the header of a PE file into memory.
  */
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+/* Read the requested PE bytes without mapping the backing file. */
+static BOOL read_image_bytes( int fd, void *buffer, SIZE_T size, off_t offset )
+{
+    char *ptr = buffer;
+
+    while (size)
+    {
+        ssize_t ret = pread( fd, ptr, size, offset );
+        if (ret < 0 && errno == EINTR) continue;
+        if (ret <= 0) return FALSE;
+        ptr += ret;
+        offset += ret;
+        size -= ret;
+    }
+    return TRUE;
+}
+#else
 static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, BOOL *removable )
 {
     if (!size) return STATUS_INVALID_IMAGE_FORMAT;
@@ -2772,6 +2798,7 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, 
     pread( fd, ptr, size, 0 );
     return STATUS_SUCCESS;  /* page protections will be updated later */
 }
+#endif
 
 #ifdef _WIN64
 
@@ -2811,7 +2838,13 @@ static void *get_host_addr_space_limit(void)
 static void alloc_arm64ec_map(void)
 {
     unsigned int status;
-    SIZE_T size = ((ULONG_PTR)address_space_limit + page_size) >> (page_shift + 3);  /* one bit per page */
+    ULONG_PTR limit = (ULONG_PTR)address_space_limit;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    /* iOS user space is much smaller than the Windows 128TB limit; capping
+     * keeps the one-bit-per-page bitmap mappable despite the 4GB PAGEZERO. */
+    if (limit > (ULONG_PTR)host_addr_space_limit) limit = (ULONG_PTR)host_addr_space_limit;
+#endif
+    SIZE_T size = (limit + page_size) >> (page_shift + 3);  /* one bit per page */
 
     size = ROUND_SIZE( 0, size, host_page_mask );
     status = map_view( &arm64ec_view, NULL, size, MEM_TOP_DOWN, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
@@ -3047,14 +3080,18 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     IMAGE_DOS_HEADER *dos;
     IMAGE_NT_HEADERS *nt;
     IMAGE_SECTION_HEADER *sections = NULL, *sec;
-    IMAGE_DATA_DIRECTORY *imports, *dir;
+    IMAGE_DATA_DIRECTORY *dir;
+#if !defined(__APPLE__) || !TARGET_OS_IPHONE
+    IMAGE_DATA_DIRECTORY *imports;
+    off_t pos;
+    SIZE_T header_map_size;
+#endif
     NTSTATUS status = STATUS_CONFLICTING_ADDRESSES;
     int i;
-    off_t pos;
     struct stat st;
     char *header_end;
     char *ptr = view->base;
-    SIZE_T header_size, header_map_size, total_size = view->size;
+    SIZE_T header_size, total_size = view->size;
     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
     INT_PTR delta;
 
@@ -3062,11 +3099,25 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
     /* map the header */
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (fstat( fd, &st ) < 0) return errno_to_status( errno );
+    if (st.st_size < sizeof(*dos)) return STATUS_INVALID_IMAGE_FORMAT;
+    header_size = min( image_info->header_size, st.st_size );
+    if (header_size < sizeof(*dos) || ROUND_SIZE( 0, header_size, align_mask ) > total_size)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    if (anon_mmap_fixed( ptr, total_size, PROT_READ | PROT_WRITE, 0 ) == MAP_FAILED)
+        return errno_to_status( errno );
+    if (!read_image_bytes( fd, ptr, header_size, 0 )) return STATUS_INVALID_IMAGE_FORMAT;
+    dos = (IMAGE_DOS_HEADER *)ptr;
+    if (dos->e_lfanew < sizeof(*dos) || dos->e_lfanew > header_size ||
+        header_size - dos->e_lfanew < sizeof(*nt)) return STATUS_INVALID_IMAGE_FORMAT;
+#else
     fstat( fd, &st );
     header_size = min( image_info->header_size, st.st_size );
     header_map_size = min( image_info->header_map_size, ROUND_SIZE( 0, st.st_size, host_page_mask ));
     if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable )))
         return status;
+#endif
 
     status = STATUS_INVALID_IMAGE_FORMAT;  /* generic error */
     dos = (IMAGE_DOS_HEADER *)ptr;
@@ -3084,7 +3135,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         memcpy( sections, sec, sizeof(*sections) * nt->FileHeader.NumberOfSections );
         sec = sections;
     }
+#if !defined(__APPLE__) || !TARGET_OS_IPHONE
     imports = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_IMPORT );
+#endif
 
     /* check for non page-aligned binary */
 
@@ -3094,8 +3147,12 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         /* in that case Windows simply maps in the whole file */
 
         total_size = min( total_size, ROUND_SIZE( 0, st.st_size, page_mask ));
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        if (!read_image_bytes( fd, ptr, min( total_size, st.st_size ), 0 )) goto done;
+#else
         if (map_file_into_view( view, fd, 0, total_size, 0, VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
                                 removable ) != STATUS_SUCCESS) goto done;
+#endif
 
         /* check that all sections are loaded at the right offset */
         if (nt->OptionalHeader.FileAlignment != nt->OptionalHeader.SectionAlignment) goto done;
@@ -3106,7 +3163,16 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         }
 
         /* set the image protections */
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        sys_icache_invalidate( ptr, total_size );
+        if (!set_vprot( view, ptr, total_size, VPROT_COMMITTED | VPROT_READ | VPROT_EXEC ))
+        {
+            status = errno_to_status( errno );
+            goto done;
+        }
+#else
         set_vprot( view, ptr, total_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY | VPROT_EXEC );
+#endif
 
         /* no relocations are performed on non page-aligned binaries */
         status = STATUS_SUCCESS;
@@ -3116,6 +3182,21 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
     /* map all the sections */
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        SIZE_T rva = sec[i].VirtualAddress;
+        SIZE_T size = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+        SIZE_T offset = sec[i].PointerToRawData;
+        SIZE_T raw = min( size, sec[i].SizeOfRawData );
+
+        /* Anonymous pages supply zero fill. Even shared sections are private here. */
+        if (rva > total_size || ROUND_SIZE( rva, size, align_mask ) > total_size - rva) goto done;
+        if (!offset || !raw) continue;
+        if (offset > st.st_size || raw > st.st_size - offset ||
+            !read_image_bytes( fd, ptr + rva, raw, offset )) goto done;
+    }
+#else
     for (i = pos = 0; i < nt->FileHeader.NumberOfSections; i++)
     {
         static const SIZE_T sector_align = 0x1ff;
@@ -3204,6 +3285,8 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         }
     }
 
+#endif
+
 #ifdef __aarch64__
     if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG )))
     {
@@ -3249,6 +3332,15 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
     /* set the image protections */
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    sys_icache_invalidate( ptr, total_size );
+    /* Start from no access so unused gaps don't stay writable. */
+    if (mprotect( ptr, total_size, PROT_NONE ))
+    {
+        status = errno_to_status( errno );
+        goto done;
+    }
+#endif
     set_vprot( view, ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ );
 
     for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
@@ -3265,9 +3357,19 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)   vprot |= VPROT_WRITECOPY;
         if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) vprot |= VPROT_EXEC;
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        if (size && !set_vprot( view, ptr + sec[i].VirtualAddress, size, vprot ))
+        {
+            status = errno_to_status( errno );
+            ERR( "failed to protect anonymous PE section %.8s of %s: %s\n",
+                 sec[i].Name, debugstr_us(nt_name), strerror(errno) );
+            goto done;
+        }
+#else
         if (!set_vprot( view, ptr + sec[i].VirtualAddress, size, vprot ) && (vprot & VPROT_EXEC))
             ERR( "failed to set %08x protection on %s section %.8s, noexec filesystem?\n",
                  sec[i].Characteristics, debugstr_us(nt_name), sec[i].Name );
+#endif
     }
 
 #ifdef VALGRIND_LOAD_PDB_DEBUGINFO
@@ -3987,6 +4089,9 @@ NTSTATUS virtual_relocate_module( void *module )
     {
         void *addr = (char *)module + sec[i].VirtualAddress;
         SIZE_T size = sec[i].SizeOfRawData;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) sys_icache_invalidate( addr, size );
+#endif
         NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, protect_old[i], &protect_old[i] );
     }
     free( protect_old );
@@ -4074,8 +4179,18 @@ TEB *virtual_alloc_first_teb(void)
         exit(1);
     }
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    status = NtAllocateVirtualMemory( NtCurrentProcess(), &teb_block, 0, &total,
+                                      MEM_RESERVE, PAGE_READWRITE );
+    if (status)
+    {
+        ERR( "wine: failed to reserve the TEB block: %08x\n", status );
+        exit(1);
+    }
+#else
     NtAllocateVirtualMemory( NtCurrentProcess(), &teb_block, is_win64 ? limit_2g - 1 : 0, &total,
                              MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE );
+#endif
     teb_block_pos = 30;
     ptr = (char *)teb_block + 30 * block_size;
     data_size = 2 * block_size;

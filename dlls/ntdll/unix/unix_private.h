@@ -21,6 +21,14 @@
 #ifndef __NTDLL_UNIX_PRIVATE_H
 #define __NTDLL_UNIX_PRIVATE_H
 
+#if defined(__APPLE__)
+# include <TargetConditionals.h>
+# if TARGET_OS_IPHONE
+/* pipe2 is a weak symbol on iOS 16 and calling NULL crashes. */
+#  undef HAVE_PIPE2
+# endif
+#endif
+
 #include <pthread.h>
 #include <signal.h>
 #include "unixlib.h"
