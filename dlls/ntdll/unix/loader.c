@@ -89,6 +89,10 @@
 #include "winioctl.h"
 #include "winternl.h"
 #include "unix_private.h"
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include "wine/list.h"
 #include "wine/debug.h"
 
@@ -2053,13 +2057,17 @@ static void apple_main_thread(void)
     /* Multi-processing Services can get confused about the main thread if the
      * first time it's used is on a secondary thread.  Use it here to make sure
      * that doesn't happen. */
+#if !TARGET_OS_IPHONE
     MPTaskIsPreemptive(MPCurrentTaskID());
+#endif
 #pragma clang diagnostic pop
 
     /* Give ourselves the best chance of having the distributed notification
      * center scheduled on this thread's run loop.  In theory, it's scheduled
      * in the first thread to ask for it. */
+#if !TARGET_OS_IPHONE
     CFNotificationCenterGetDistributedCenter();
+#endif
 
     /* We use this run loop source for two purposes.  First, a run loop exits
      * if it has no more sources scheduled.  So, we need at least one source
