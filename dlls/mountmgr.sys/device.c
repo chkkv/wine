@@ -1063,7 +1063,7 @@ static void create_drive_devices(void)
     {
         char link[4096], unix_dev[4096];
         char *device = NULL;
-        struct get_dosdev_symlink_params params = { dosdev, link, sizeof(link) };
+        struct get_dosdev_symlink_params params = { dosdev, link, sizeof(link), FALSE };
 
         dosdev[0] = 'a' + i;
         dosdev[2] = 0;
@@ -1073,8 +1073,8 @@ static void create_drive_devices(void)
         params.size = sizeof(unix_dev);
         if (!MOUNTMGR_CALL( get_dosdev_symlink, &params )) device = unix_dev;
 
-        drive_type = i < 2 ? DEVICE_FLOPPY : DEVICE_HARDDISK_VOL;
-        if (drives_key)
+        drive_type = i < 2 && !params.fixed ? DEVICE_FLOPPY : DEVICE_HARDDISK_VOL;
+        if (drives_key && !params.fixed)
         {
             WCHAR buffer[32];
             DWORD j, type, size = sizeof(buffer);

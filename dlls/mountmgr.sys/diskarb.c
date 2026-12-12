@@ -24,6 +24,10 @@
 
 #include "config.h"
 
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -31,7 +35,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 #include <DiskArbitration/DiskArbitration.h>
 #include <SystemConfiguration/SCDynamicStoreCopyDHCPInfo.h>
 #include <SystemConfiguration/SCNetworkConfiguration.h>
@@ -48,7 +52,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 
 typedef struct
 {
@@ -241,7 +245,7 @@ void run_diskarbitration_loop(void)
 
 #endif  /* __APPLE__ */
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 
 static UInt8 map_option( unsigned int option )
 {

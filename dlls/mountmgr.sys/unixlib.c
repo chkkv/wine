@@ -24,6 +24,10 @@
 
 #include "config.h"
 
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -36,7 +40,7 @@
 #ifdef HAVE_SYS_STATVFS_H
 # include <sys/statvfs.h>
 #endif
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 # include <CoreFoundation/CoreFoundation.h>
 # include <sys/param.h>
 #endif
@@ -104,6 +108,7 @@ static char *get_dosdevices_path( const char *dev )
     return path;
 }
 
+#if !defined(__APPLE__) || !TARGET_OS_IPHONE
 static BOOL is_valid_device( struct stat *st )
 {
 #if defined(linux) || defined(__sun__)
@@ -113,6 +118,8 @@ static BOOL is_valid_device( struct stat *st )
     return S_ISCHR( st->st_mode );
 #endif
 }
+
+#endif
 
 static void detect_devices( const char **paths, char *names, ULONG size )
 {
@@ -177,7 +184,9 @@ static NTSTATUS run_loop( void *args )
 
     run_loop_params = *params;
     run_diskarbitration_loop();
+#if !defined(__APPLE__) || !TARGET_OS_IPHONE
     run_dbus_loop();
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -204,6 +213,9 @@ static NTSTATUS dequeue_device_op( void *args )
 /* find or create a DOS drive for the corresponding Unix device */
 static NTSTATUS add_drive( void *args )
 {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    return STATUS_NOT_SUPPORTED;
+#else
     const struct add_drive_params *params = args;
     char *path, *p;
     char in_use[26];
@@ -278,13 +290,22 @@ done:
     free( path );
     *params->letter = drive;
     return STATUS_SUCCESS;
+#endif
 }
 
 static NTSTATUS get_dosdev_symlink( void *args )
 {
-    const struct get_dosdev_symlink_params *params = args;
+    struct get_dosdev_symlink_params *params = args;
     char *path;
     int ret;
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    /* Only publish the app's directory-backed drives; never open raw devices. */
+    if (strcmp( params->dev, "c:" ) && strcmp( params->dev, "z:" )) return STATUS_NO_SUCH_DEVICE;
+    params->fixed = TRUE;
+#else
+    params->fixed = FALSE;
+#endif
 
     if (!(path = get_dosdevices_path( params->dev ))) return STATUS_NO_MEMORY;
 
@@ -315,7 +336,7 @@ static NTSTATUS set_dosdev_symlink( void *args )
     return status;
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 static LONGLONG get_free_bytes_for_important_data(int fd)
 {
     CFURLRef url = NULL;
@@ -354,7 +375,7 @@ static NTSTATUS get_volume_size_info( void *args )
     struct statfs stfs;
 #endif
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     LONGLONG important_free_bytes;
 #endif
 
@@ -396,17 +417,19 @@ static NTSTATUS get_volume_size_info( void *args )
     bsize = stfs.f_bsize;
 #endif
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     important_free_bytes = get_free_bytes_for_important_data( fd );
     if (important_free_bytes != -1) stfs.f_bavail = stfs.f_bfree = important_free_bytes / bsize;
 #endif
 
+#if !defined(__APPLE__) || !TARGET_OS_IPHONE
     if (bsize == 2048)  /* assume CD-ROM */
     {
         info->bytes_per_sector = 2048;
         info->sectors_per_allocation_unit = 1;
     }
     else
+#endif
     {
         info->bytes_per_sector = 512;
         info->sectors_per_allocation_unit = 8;
@@ -429,6 +452,9 @@ done:
 static NTSTATUS get_volume_dos_devices( void *args )
 {
     const struct get_volume_dos_devices_params *params = args;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    *params->dosdev = 0;
+#else
     struct stat dev_st, drive_st;
     char *path;
     int i;
@@ -443,6 +469,7 @@ static NTSTATUS get_volume_dos_devices( void *args )
         if (stat( path, &drive_st ) != -1 && drive_st.st_rdev == dev_st.st_rdev) *params->dosdev |= 1 << i;
     }
     free( path );
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -481,7 +508,7 @@ static NTSTATUS match_unixdev( void *args )
 
 static NTSTATUS check_device_access( void *args )
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     const char *unix_device = args;
     if (access( unix_device, R_OK )) return STATUS_ACCESS_DENIED;
 #endif

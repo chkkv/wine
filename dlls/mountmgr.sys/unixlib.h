@@ -85,6 +85,7 @@ struct get_dosdev_symlink_params
     const char *dev;
     char *dest;
     ULONG size;
+    BOOL fixed;
 };
 
 struct set_dosdev_symlink_params
