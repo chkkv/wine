@@ -67,6 +67,7 @@
 #include <stdbool.h>
 
 #include "macdrv_res.h"
+#include "vd_layer_surface.h"
 
 
 /* Must match the values of Cocoa's NSDragOperation enum. */
@@ -285,7 +286,10 @@ extern CGRect macdrv_get_virtual_desktop_screen_rect(void);
 extern uint32_t macdrv_create_virtual_desktop_layer(double contents_scale);
 extern int macdrv_update_virtual_desktop_layer_pixels(uint32_t context_id, const void *pixels,
                                                       size_t stride, unsigned int width,
-                                                      unsigned int height, int opaque);
+                                                      unsigned int height, int opaque,
+                                                      const struct vd_layer_damage *damage,
+                                                      int full_frame,
+                                                      struct vd_layer_surface_info *surface);
 extern void macdrv_update_virtual_desktop_layer(uint32_t context_id, CGImageRef image, CGRect bounds);
 extern void macdrv_update_virtual_desktop_layer_scale(double contents_scale);
 extern void macdrv_destroy_virtual_desktop_layer(uint32_t context_id);
@@ -327,6 +331,7 @@ enum {
     WINDOW_MINIMIZE_REQUESTED,
     WINDOW_RESIZE_ENDED,
     WINDOW_RESTORE_REQUESTED,
+    RESTORE_FOCUS,
     NUM_EVENT_TYPES
 };
 
@@ -486,6 +491,11 @@ extern int macdrv_copy_event_from_queue(macdrv_event_queue queue,
         macdrv_event_mask mask, macdrv_event **event);
 extern void macdrv_release_event(macdrv_event *event);
 
+/* Restore the Win32 keyboard focus to the last virtual desktop child after a
+ * Cocoa menu action.  The action posts RESTORE_FOCUS; this runs on the Win32
+ * thread and never calls wineserver from the Cocoa main thread. */
+extern void *macdrv_virtual_desktop_focus_target(void);
+
 extern macdrv_query* macdrv_create_query(void);
 extern macdrv_query* macdrv_retain_query(macdrv_query *query);
 extern void macdrv_release_query(macdrv_query *query);
@@ -569,6 +579,12 @@ extern macdrv_metal_layer macdrv_view_get_metal_layer(macdrv_metal_view v);
 extern void macdrv_view_release_metal_view(macdrv_metal_view v);
 extern void *macdrv_get_view_d3dmetal_client_surface(macdrv_view v);
 extern void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface);
+extern void macdrv_client_surface_set_drawable_surface(void *client_surface, uint32_t surface_id,
+                                                       unsigned int width, unsigned int height,
+                                                       unsigned int stride, unsigned int format,
+                                                       unsigned int copy_serial, uint64_t copy_hash,
+                                                       uint32_t copy_pixel_tl, uint32_t copy_pixel_center);
+extern void macdrv_client_surface_publish_drawable(void *client_surface);
 extern bool macdrv_get_view_backing_size(macdrv_view v, int backing_size[2]);
 extern void macdrv_set_view_backing_size(macdrv_view v, const int backing_size[2]);
 extern uint32_t macdrv_window_background_color(void);

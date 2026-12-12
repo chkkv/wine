@@ -39,6 +39,7 @@
 #include <string.h>
 
 #include "vd_layer_host.h"
+#include "vd_metal_host.h"
 
 struct vd_host_layer
 {
@@ -48,7 +49,10 @@ struct vd_host_layer
     unsigned int seq;        /* insertion sequence, for stable z ties */
     BOOL visible;            /* requested by the producer */
     BOOL attached;
-    id layer;                /* CALayerHost */
+    id layer;                /* CALayerHost (legacy compositor) */
+    struct vd_layer_surface_info surface; /* current Metal surface */
+    struct vd_layer_surface_info base_surface; /* full-window surface below the client surface */
+    BOOL base_valid;
 };
 
 static struct vd_host_layer *host_layers;
@@ -61,11 +65,23 @@ static id desktop_view;      /* desktop_window.contentView */
 static id desktop_layer;     /* desktop_view.layer */
 static id desktop_content;   /* scaled container layer inside desktop_layer */
 static CGSize desktop_size;  /* virtual desktop size, Win32 device pixels */
+static CGSize desktop_content_size;   /* Cocoa content view size, points (authoritative) */
+static BOOL desktop_content_size_valid;
 static CGImageRef desktop_background; /* desktop window surface, owned */
 static BOOL layout_dirty = YES;
+static BOOL content_dirty = YES; /* a layer surface or its geometry changed */
 static BOOL auto_bind = YES; /* discover a window when none was bound */
 
 static void vd_bind_window(id window);
+static void vd_hud_refresh_update(BOOL enable);
+
+static BOOL vd_metal_mode(void)
+{
+    static int mode = -1;
+
+    if (mode < 0) mode = vd_metal_host_available();
+    return mode ? YES : NO;
+}
 
 static SEL vd_sel(const char *name)
 {
@@ -319,7 +335,11 @@ static BOOL vd_content_geometry(CGRect *content, CGSize *base, double *scale,
     if (!desktop_view || !desktop_layer) return FALSE;
     if (desktop_size.width < 1.0 || desktop_size.height < 1.0) return FALSE;
 
-    bounds = vd_msg_rect(desktop_view, "bounds");
+    if (desktop_content_size_valid &&
+        desktop_content_size.width >= 1.0 && desktop_content_size.height >= 1.0)
+        bounds = CGRectMake(0.0, 0.0, desktop_content_size.width, desktop_content_size.height);
+    else
+        bounds = vd_msg_rect(desktop_view, "bounds");
     if (bounds.size.width < 1.0 || bounds.size.height < 1.0) return FALSE;
 
     base->width = desktop_size.width / vd_layer_scale();
@@ -425,6 +445,7 @@ static void vd_apply_layer(struct vd_host_layer *entry)
 {
     BOOL hidden;
 
+    if (vd_metal_mode()) return;
     if (!desktop_layer) return;
 
     if (!entry->layer)
@@ -473,9 +494,10 @@ static void vd_reorder_layers(void)
 {
     unsigned int i;
 
-    if (!desktop_layer || !desktop_content || !host_layer_count) return;
-
     qsort(host_layers, host_layer_count, sizeof(*host_layers), vd_compare_layers);
+
+    if (vd_metal_mode()) return;
+    if (!desktop_layer || !desktop_content || !host_layer_count) return;
 
     /* Only touch the layers we own.  Removing and re-adding them puts the
      * whole group above any pre-existing content sublayers while preserving
@@ -493,11 +515,83 @@ static void vd_reorder_layers(void)
     }
 }
 
+/* Draw one Metal frame from the current layer state.  Must run on the main
+ * thread. */
+static void vd_render_metal(void)
+{
+    struct vd_metal_layer *input = NULL;
+    unsigned int i;
+
+    if (!desktop_layer) return;
+
+    if (host_layer_count)
+    {
+        input = calloc(host_layer_count, sizeof(*input));
+        if (input)
+        {
+            for (i = 0; i < host_layer_count; i++)
+            {
+                input[i].context_id = host_layers[i].context_id;
+                input[i].rect = host_layers[i].rect;
+                input[i].z = host_layers[i].z;
+                input[i].seq = host_layers[i].seq;
+                input[i].visible = host_layers[i].visible ? 1 : 0;
+                input[i].surface = host_layers[i].surface;
+                input[i].base_surface = host_layers[i].base_surface;
+                input[i].base_valid = host_layers[i].base_valid;
+            }
+        }
+    }
+
+    vd_metal_host_set_desktop_size(desktop_size);
+    vd_metal_host_render(input, input ? host_layer_count : 0);
+    free(input);
+}
+
+/* The producer publishes one layer update per window position change and the
+ * server posts one message per update.  Drawing a full Metal frame for every
+ * message presents positions the display can never sample; once the drawable
+ * queue is full, each frame also blocks the main thread until the display
+ * retires a drawable, so a fast drag pushes the window several frames behind
+ * the cursor and starves input handling.
+ *
+ * Coalesce everything which arrives in the same main-queue turn into a single
+ * frame.  The frame is drawn when the run loop is otherwise idle and always
+ * uses the newest published state, so the window follows the cursor with a
+ * bounded (one frame) latency instead of replaying a queue of stale
+ * positions. */
+static BOOL metal_render_pending;
+static BOOL metal_render_scheduled;
+
+static void vd_render_scheduled(void *context)
+{
+    metal_render_scheduled = NO;
+    if (!metal_render_pending) return;
+    metal_render_pending = NO;
+    vd_render_metal();
+}
+
+static void vd_schedule_metal_render(void)
+{
+    metal_render_pending = YES;
+    if (metal_render_scheduled) return;
+    metal_render_scheduled = YES;
+    dispatch_async_f(dispatch_get_main_queue(), NULL, vd_render_scheduled);
+}
+
 static void vd_apply_all(void)
 {
     unsigned int i;
 
-    if (!desktop_layer || !desktop_content) return;
+    if (!desktop_layer) return;
+
+    if (vd_metal_mode())
+    {
+        vd_schedule_metal_render();
+        return;
+    }
+
+    if (!desktop_content) return;
 
     vd_attach_content_layer();
     vd_msg_set_bool(desktop_layer, "setMasksToBounds:", YES);
@@ -511,6 +605,7 @@ static void vd_bind_window(id window)
 {
     id view, layer;
 
+    desktop_content_size_valid = NO;
     if (window) vd_retain(window);
 
     vd_detach_all();
@@ -556,6 +651,17 @@ static void vd_bind_window(id window)
     vd_retain(layer);
     desktop_layer = layer;
     vd_msg_set_bool(desktop_layer, "setMasksToBounds:", YES);
+
+    if (vd_metal_mode())
+    {
+        if (!vd_metal_host_attach(window))
+            fprintf(stderr, "vd_layer_host: failed to attach the Metal compositor\n");
+        vd_metal_host_set_desktop_size(desktop_size);
+        if (desktop_background)
+            vd_metal_host_set_background(window, desktop_background);
+        layout_dirty = YES;
+        return;
+    }
 
     desktop_content = vd_create_content_layer();
     if (desktop_content)
@@ -635,7 +741,7 @@ static void vd_refresh_binding(void)
         desktop_layer = vd_retain(layer);
         if (desktop_layer)
             vd_msg_set_bool(desktop_layer, "setMasksToBounds:", YES);
-        if (desktop_layer)
+        if (desktop_layer && !vd_metal_mode())
         {
             desktop_content = vd_create_content_layer();
             if (desktop_content)
@@ -643,6 +749,13 @@ static void vd_refresh_binding(void)
                 vd_msg_add_sublayer(desktop_layer, desktop_content);
                 vd_msg_set_id(desktop_content, "setContents:", (id)desktop_background);
             }
+        }
+        else if (vd_metal_mode())
+        {
+            vd_metal_host_attach(desktop_window);
+            vd_metal_host_set_desktop_size(desktop_size);
+            if (desktop_background)
+                vd_metal_host_set_background(desktop_window, desktop_background);
         }
         layout_dirty = YES;
     }
@@ -658,7 +771,16 @@ static void vd_sync(void)
     }
 
     vd_refresh_binding();
+
+    /* Restore the HUD refresh source when the HUD was enabled by the saved
+     * preference; disable it again in legacy mode or when switched off. */
+    if (desktop_window && vd_metal_mode() && vd_metal_host_hud_enabled())
+        vd_hud_refresh_update(YES);
+    else
+        vd_hud_refresh_update(NO);
+
     if (!desktop_layer) return;
+    if (!layout_dirty && !content_dirty) return;
 
     vd_transaction_begin();
     if (layout_dirty)
@@ -667,10 +789,49 @@ static void vd_sync(void)
         layout_dirty = NO;
     }
     vd_apply_all();
+    content_dirty = NO;
     vd_transaction_commit();
 }
 
-static void vd_do_add(uint32_t context_id, CGRect rect, unsigned int z)
+/* Store the base image the server reports for a layer.  The base is the
+ * full-window surface below a client drawable (title bar and frame); the
+ * producer publishes it explicitly, so the host never has to guess it from a
+ * full-window surface which happens to arrive while the client is not
+ * visible.  @base == NULL keeps the previous base (legacy registration path). */
+static void vd_set_base_surface(struct vd_host_layer *layer, uint32_t context_id, CGRect rect,
+                                const struct vd_layer_surface_info *base)
+{
+    BOOL valid;
+
+    if (!base) return;
+
+    valid = base->surface_id != 0;
+    if (getenv("VD_TRACE_SURFACE") &&
+        (layer->base_valid != valid ||
+         layer->base_surface.surface_id != base->surface_id ||
+         layer->base_surface.seq != base->seq))
+        fprintf(stderr, "VDTRACE base update ctx=%u surface=%u seq=%u "
+                "content=%ux%u tex=%ux%u layer=%dx%d\n",
+                context_id, base->surface_id, base->seq,
+                base->dest_width, base->dest_height,
+                base->width, base->height,
+                (int)(rect.size.width + 0.5), (int)(rect.size.height + 0.5));
+
+    if (valid)
+    {
+        layer->base_surface = *base;
+        layer->base_valid = YES;
+    }
+    else
+    {
+        memset(&layer->base_surface, 0, sizeof(layer->base_surface));
+        layer->base_valid = NO;
+    }
+}
+
+static void vd_do_add(uint32_t context_id, CGRect rect, unsigned int z,
+                      const struct vd_layer_surface_info *surface,
+                      const struct vd_layer_surface_info *base)
 {
     struct vd_host_layer *layer = vd_find_layer(context_id);
 
@@ -686,24 +847,64 @@ static void vd_do_add(uint32_t context_id, CGRect rect, unsigned int z)
     layer->rect = rect;
     layer->z = z;
     layer->visible = YES;
+    content_dirty = YES;
+    vd_set_base_surface(layer, context_id, rect, base);
+    if (surface && surface->surface_id)
+    {
+        layer->surface = *surface;
+        if (getenv("VD_LAYER_DEBUG"))
+            fprintf(stderr, "vd_layer_host: cid %u surface %u dest %d,%d %ux%u base %u valid %d\n",
+                    context_id, layer->surface.surface_id, layer->surface.dest_x,
+                    layer->surface.dest_y, layer->surface.dest_width,
+                    layer->surface.dest_height, layer->base_surface.surface_id, layer->base_valid);
+    }
+    /* A zero surface id means the producer has not published a frame yet (or
+     * the window is being hidden); keep the last cached content surface. */
 }
 
-static void vd_do_update(uint32_t context_id, CGRect rect, unsigned int z, int visible)
+static void vd_do_update(uint32_t context_id, CGRect rect, unsigned int z, int visible,
+                         const struct vd_layer_surface_info *surface,
+                         const struct vd_layer_surface_info *base)
 {
     struct vd_host_layer *layer = vd_find_layer(context_id);
+    BOOL changed = NO;
 
     if (!layer)
     {
         layer = vd_insert_layer(context_id);
         if (!layer) return;
         layout_dirty = YES;
+        changed = YES;
     }
     else if (layer->z != z)
         layout_dirty = YES;
 
+    /* The server posts one message per layer change, and a partial frame
+     * needs two requests (surface + damage).  Both messages can carry the
+     * same layer state by the time the host processes the first one; do not
+     * render the same frame twice. */
+    if (layer->rect.origin.x != rect.origin.x || layer->rect.origin.y != rect.origin.y ||
+        layer->rect.size.width != rect.size.width ||
+        layer->rect.size.height != rect.size.height ||
+        layer->z != z || layer->visible != (visible ? YES : NO))
+        changed = YES;
+    if (surface && surface->surface_id &&
+        (layer->surface.surface_id != surface->surface_id ||
+         layer->surface.seq != surface->seq))
+        changed = YES;
+    if (base &&
+        (layer->base_valid != (base->surface_id != 0) ||
+         layer->base_surface.surface_id != base->surface_id ||
+         layer->base_surface.seq != base->seq))
+        changed = YES;
+
     layer->rect = rect;
     layer->z = z;
     layer->visible = visible ? YES : NO;
+    if (surface && surface->surface_id)
+        layer->surface = *surface;
+    vd_set_base_surface(layer, context_id, rect, base);
+    content_dirty |= changed;
 }
 
 static void vd_do_refresh(uint32_t context_id)
@@ -712,12 +913,19 @@ static void vd_do_refresh(uint32_t context_id)
 
     if (!layer) return;
 
+    if (vd_metal_mode())
+    {
+        layout_dirty = YES;
+        return;
+    }
+
     if (layer->attached && layer->layer)
         vd_msg_void(layer->layer, "removeFromSuperlayer");
     vd_release(layer->layer);
     layer->layer = NULL;
     layer->attached = NO;
     layout_dirty = YES;
+    content_dirty = YES;
     if (getenv("VD_LAYER_DEBUG"))
     {
         fprintf(stderr, "vd_layer_host: re-mounting context %u\n", context_id);
@@ -733,6 +941,25 @@ static void vd_do_remove(uint32_t context_id)
     if (!layer) return;
 
     index = layer - host_layers;
+
+    /* Keep the last full-window surface cached while a window is minimized or
+     * hidden.  The producer unregisters the layer in that state and
+     * re-registers the same context id on restore; the cached base surface
+     * lets the host draw the window frame around the client drawable again
+     * without waiting for a GDI flush. */
+    if (vd_metal_mode())
+    {
+        /* Drop the retained front/back textures of a gone layer; a merely
+         * minimized window is re-added by the next update and gets a fresh
+         * front from the producer's last surface. */
+        vd_metal_host_forget_layer(context_id);
+        layer->visible = NO;
+        layer->surface.surface_id = 0;
+        layout_dirty = YES;
+        content_dirty = YES;
+        return;
+    }
+
     if (layer->attached && layer->layer)
         vd_msg_void(layer->layer, "removeFromSuperlayer");
     vd_release(layer->layer);
@@ -742,6 +969,7 @@ static void vd_do_remove(uint32_t context_id)
                 (host_layer_count - index - 1) * sizeof(*host_layers));
     host_layer_count--;
     layout_dirty = YES;
+    content_dirty = YES;
 }
 
 struct vd_request
@@ -753,6 +981,9 @@ struct vd_request
     void *window;
     CGSize size;
     CGImageRef image;
+    struct vd_layer_surface_info surface;
+    struct vd_layer_surface_info base;
+    int has_base;                /* request carries an explicit base description */
     void (*handler)(struct vd_request *request);
 };
 
@@ -775,14 +1006,42 @@ static void vd_submit(struct vd_request *request)
         dispatch_sync_f(dispatch_get_main_queue(), request, vd_run_request);
 }
 
+/* Layer state requests (add/update/remove/refresh) carry no pointers and may
+ * be delivered asynchronously, in order.  The producer can publish several
+ * window positions before the main thread gets to run: batching them keeps
+ * the window thread (which also handles the mouse input) from blocking on a
+ * Metal frame, and the coalesced render below then draws only the newest
+ * state. */
+static void vd_run_request_async(void *context)
+{
+    struct vd_request *request = context;
+    id pool = vd_autorelease_pool();
+
+    request->handler(request);
+    vd_sync();
+    vd_msg_void(pool, "drain");
+    free(request);
+}
+
+static void vd_submit_async(struct vd_request *request)
+{
+    if (!request) return;
+    if (pthread_main_np())
+        vd_run_request_async(request);
+    else
+        dispatch_async_f(dispatch_get_main_queue(), request, vd_run_request_async);
+}
+
 static void vd_handle_add(struct vd_request *request)
 {
-    vd_do_add(request->context_id, request->rect, request->z);
+    vd_do_add(request->context_id, request->rect, request->z, &request->surface,
+              request->has_base ? &request->base : NULL);
 }
 
 static void vd_handle_update(struct vd_request *request)
 {
-    vd_do_update(request->context_id, request->rect, request->z, request->visible);
+    vd_do_update(request->context_id, request->rect, request->z, request->visible,
+                 &request->surface, request->has_base ? &request->base : NULL);
 }
 
 static void vd_handle_remove(struct vd_request *request)
@@ -799,6 +1058,7 @@ static void vd_handle_update_all(struct vd_request *request)
 {
     (void)request;
     layout_dirty = YES;
+    content_dirty = YES;
 }
 
 static void vd_handle_set_window(struct vd_request *request)
@@ -831,75 +1091,109 @@ static void vd_handle_set_background(struct vd_request *request)
 
     if (desktop_content)
         vd_msg_set_id(desktop_content, "setContents:", (id)desktop_background);
+    if (vd_metal_mode())
+        vd_metal_host_set_background(desktop_window, desktop_background);
+    /* A new background must be drawn even when no layer changed. */
+    content_dirty = YES;
 }
 
 static void vd_handle_content_resized(struct vd_request *request)
 {
-    /* vd_run_request() re-syncs after the handler; the geometry is derived
-     * from the current content view bounds. */
-    (void)request;
+    /* Cocoa reports the new content size synchronously; do not wait for the
+     * Win32 frame round trip.  The render still runs from vd_run_request()'s
+     * vd_sync(), so no wineserver call is made here. */
+    if (request->size.width >= 1.0 && request->size.height >= 1.0)
+    {
+        desktop_content_size = request->size;
+        desktop_content_size_valid = YES;
+    }
+    if (vd_metal_mode())
+        vd_metal_host_set_content_size(request->window, request->size);
+    content_dirty = YES;
 }
 
-void macdrv_host_layer_add(uint32_t context_id, CGRect rect, unsigned int z)
+static struct vd_request *vd_alloc_request(uint32_t context_id)
 {
-    struct vd_request request;
+    struct vd_request *request = calloc(1, sizeof(*request));
 
-    if (!context_id) return;
-
-    memset(&request, 0, sizeof(request));
-    request.context_id = context_id;
-    request.rect = rect;
-    request.z = z;
-    request.handler = vd_handle_add;
-    vd_submit(&request);
+    if (!request) return NULL;
+    request->context_id = context_id;
+    return request;
 }
 
-void macdrv_host_layer_update(uint32_t context_id, CGRect rect, unsigned int z, int visible)
+void macdrv_host_layer_add(uint32_t context_id, CGRect rect, unsigned int z,
+                           const struct vd_layer_surface_info *surface,
+                           const struct vd_layer_surface_info *base)
 {
-    struct vd_request request;
+    struct vd_request *request;
 
     if (!context_id) return;
+    if (!(request = vd_alloc_request(context_id))) return;
 
-    memset(&request, 0, sizeof(request));
-    request.context_id = context_id;
-    request.rect = rect;
-    request.z = z;
-    request.visible = visible;
-    request.handler = vd_handle_update;
-    vd_submit(&request);
+    request->rect = rect;
+    request->z = z;
+    if (surface) request->surface = *surface;
+    if (base)
+    {
+        request->base = *base;
+        request->has_base = 1;
+    }
+    request->handler = vd_handle_add;
+    vd_submit_async(request);
+}
+
+void macdrv_host_layer_update(uint32_t context_id, CGRect rect, unsigned int z, int visible,
+                              const struct vd_layer_surface_info *surface,
+                              const struct vd_layer_surface_info *base)
+{
+    struct vd_request *request;
+
+    if (!context_id) return;
+    if (!(request = vd_alloc_request(context_id))) return;
+
+    request->rect = rect;
+    request->z = z;
+    request->visible = visible;
+    if (surface) request->surface = *surface;
+    if (base)
+    {
+        request->base = *base;
+        request->has_base = 1;
+    }
+    request->handler = vd_handle_update;
+    vd_submit_async(request);
 }
 
 void macdrv_host_layer_remove(uint32_t context_id)
 {
-    struct vd_request request;
+    struct vd_request *request;
 
     if (!context_id) return;
+    if (!(request = vd_alloc_request(context_id))) return;
 
-    memset(&request, 0, sizeof(request));
-    request.context_id = context_id;
-    request.handler = vd_handle_remove;
-    vd_submit(&request);
+    request->handler = vd_handle_remove;
+    vd_submit_async(request);
 }
 
 void macdrv_host_layer_refresh(uint32_t context_id)
 {
-    struct vd_request request;
+    struct vd_request *request;
 
     if (!context_id) return;
+    if (!(request = vd_alloc_request(context_id))) return;
 
-    memset(&request, 0, sizeof(request));
-    request.context_id = context_id;
-    request.handler = vd_handle_refresh;
-    vd_submit(&request);
+    request->handler = vd_handle_refresh;
+    vd_submit_async(request);
 }
 
 void macdrv_host_layer_update_all(void)
 {
-    struct vd_request request;
+    struct vd_request *request;
 
-    memset(&request, 0, sizeof(request));
-    request.handler = vd_handle_update_all;
-    vd_submit(&request);
+    if (!(request = vd_alloc_request(0))) return;
+
+    request->handler = vd_handle_update_all;
+    vd_submit_async(request);
 }
 
 void macdrv_host_layer_set_window(void *window)
@@ -933,16 +1227,100 @@ void macdrv_host_layer_set_background(void *window, CGImageRef image)
     vd_submit(&request);
 }
 
-void macdrv_host_layer_content_resized(void *window)
+void macdrv_host_layer_content_resized(void *window, CGSize size)
 {
     struct vd_request request;
 
     if (!window || window != desktop_window) return;
+    if (size.width < 1.0 || size.height < 1.0) return;
+
+    /* Snap to whole points: the drawable is an integral number of pixels, so
+     * a fractional content size would leave a one-pixel uncovered edge. */
+    size.width = floor(size.width + 0.5);
+    size.height = floor(size.height + 0.5);
 
     memset(&request, 0, sizeof(request));
     request.window = window;
+    request.size = size;
     request.handler = vd_handle_content_resized;
     vd_submit(&request);
+}
+
+/* The compositor is otherwise damage-driven; an FPS overlay needs a steady
+ * frame source while it is visible.  A main-queue dispatch timer requests a
+ * render at 30 Hz and is cancelled as soon as the HUD is switched off. */
+static dispatch_source_t hud_refresh_timer;
+
+static void vd_hud_refresh(void *context)
+{
+    (void)context;
+    if (!vd_metal_mode()) return;
+    content_dirty = YES;
+    vd_sync();
+}
+
+static void vd_hud_refresh_update(BOOL enable)
+{
+    if (enable && !hud_refresh_timer)
+    {
+        hud_refresh_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                   dispatch_get_main_queue());
+        if (hud_refresh_timer)
+        {
+            dispatch_source_set_timer(hud_refresh_timer,
+                                      dispatch_time(DISPATCH_TIME_NOW, 0),
+                                      NSEC_PER_SEC / 30, NSEC_PER_SEC / 60);
+            dispatch_source_set_event_handler_f(hud_refresh_timer, vd_hud_refresh);
+            dispatch_resume(hud_refresh_timer);
+        }
+    }
+    else if (!enable && hud_refresh_timer)
+    {
+        dispatch_source_cancel(hud_refresh_timer);
+        dispatch_release(hud_refresh_timer);
+        hud_refresh_timer = NULL;
+    }
+}
+
+BOOL macdrv_host_layer_metal_available(void)
+{
+    return desktop_window != NULL && vd_metal_mode();
+}
+
+BOOL macdrv_host_layer_metalfx_supported(void)
+{
+    return macdrv_host_layer_metal_available() && vd_metal_host_metalfx_supported();
+}
+
+BOOL macdrv_host_layer_metalfx_enabled(void)
+{
+    return macdrv_host_layer_metal_available() && vd_metal_host_metalfx_enabled();
+}
+
+BOOL macdrv_host_layer_set_metalfx(BOOL enable)
+{
+    if (!macdrv_host_layer_metal_available()) return NO;
+    if (!vd_metal_host_set_metalfx(enable)) return NO;
+
+    /* Re-render now so the menu toggle takes effect on a static desktop. */
+    content_dirty = YES;
+    vd_sync();
+    return YES;
+}
+
+BOOL macdrv_host_layer_hud_enabled(void)
+{
+    return macdrv_host_layer_metal_available() && vd_metal_host_hud_enabled();
+}
+
+void macdrv_host_layer_set_hud(BOOL enable)
+{
+    if (!macdrv_host_layer_metal_available()) return;
+
+    vd_metal_host_set_hud(enable);
+    vd_hud_refresh_update(enable);
+    content_dirty = YES;
+    vd_sync();
 }
 
 BOOL macdrv_virtual_desktop_view_to_win(void *window, CGPoint *point)

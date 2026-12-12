@@ -24,6 +24,8 @@
 #include <stdint.h>
 #include <CoreGraphics/CoreGraphics.h>
 
+#include "vd_layer_surface.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -38,9 +40,18 @@ extern "C" {
  *
  * z orders the hosted layers back-to-front: a larger z is closer to the
  * viewer.  Ties keep their insertion order.
+ *
+ * @base is the optional full-window surface below a client drawable (the title
+ * bar and frame).  It is published by the window owner through its own server
+ * slot and is never derived from @surface.  Passing NULL keeps the previous
+ * base (legacy registration); a zero surface_id in a non-NULL @base clears it.
  */
-void macdrv_host_layer_add(uint32_t context_id, CGRect rect, unsigned int z);
-void macdrv_host_layer_update(uint32_t context_id, CGRect rect, unsigned int z, int visible);
+void macdrv_host_layer_add(uint32_t context_id, CGRect rect, unsigned int z,
+                           const struct vd_layer_surface_info *surface,
+                           const struct vd_layer_surface_info *base);
+void macdrv_host_layer_update(uint32_t context_id, CGRect rect, unsigned int z, int visible,
+                              const struct vd_layer_surface_info *surface,
+                              const struct vd_layer_surface_info *base);
 void macdrv_host_layer_remove(uint32_t context_id);
 void macdrv_host_layer_update_all(void);
 
@@ -68,8 +79,19 @@ void macdrv_host_layer_set_desktop_size(CGSize size);
 void macdrv_host_layer_set_background(void *window, CGImageRef image);
 
 /* Notify the host that the content view size of the bound desktop window
- * changed (live resize, zoom) so the content can be re-scaled immediately. */
-void macdrv_host_layer_content_resized(void *window);
+ * changed (live resize, zoom) so the content can be re-scaled immediately.
+ * @size is the new content view size in points, computed synchronously by
+ * Cocoa; it must not be fetched from the Win32 message path. */
+void macdrv_host_layer_content_resized(void *window, CGSize size);
+
+/* Display-menu integration.  The host must be the bound desktop window and
+ * the Metal compositor must be active; the items are greyed otherwise. */
+BOOL macdrv_host_layer_metal_available(void);
+BOOL macdrv_host_layer_metalfx_supported(void);
+BOOL macdrv_host_layer_metalfx_enabled(void);
+BOOL macdrv_host_layer_set_metalfx(BOOL enable);
+BOOL macdrv_host_layer_hud_enabled(void);
+void macdrv_host_layer_set_hud(BOOL enable);
 
 /* Convert a point in the desktop window's content view coordinates (points,
  * top-left origin) to virtual desktop Win32 coordinates, undoing the content

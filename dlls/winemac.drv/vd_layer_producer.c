@@ -60,6 +60,7 @@
 #include "vd_layer_producer.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurface.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -67,15 +68,38 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <objc/message.h>
 #include <objc/runtime.h>
 
 #define VD_MAX_CONTEXTS 64
 
+/* Number of IOSurfaces per context.  The host samples the surface registered
+ * for the previous frame while the producer writes the next one, so a small
+ * ring avoids overwriting a surface which is still being read. */
+#define VD_SURFACE_RING 3
+
 /* Giving up on the GPU after this many consecutive nextDrawable failures
  * keeps a broken Metal layer from showing a frozen window forever. */
 #define VD_MAX_DRAWABLE_FAILURES 30
+
+/* Default number of published frames between two full-frame uploads of the
+ * shared-surface path.  The per-slot damage accumulation makes a full frame
+ * unnecessary in theory, but a single GDI draw path which fails to report its
+ * damage would leave stale pixels in a ring slot forever; a periodic full
+ * upload bounds that to one interval.  VD_DIRTY_FULL_INTERVAL overrides it
+ * and 0 disables the periodic fallback. */
+#define VD_DIRTY_FULL_INTERVAL_DEFAULT 120
+
+/* Upload statistics of the shared-surface path.  They are printed once per
+ * second when VD_LAYER_DEBUG is set so that the cost of the producer can be
+ * measured before and after the frame pacing and dirty-upload changes. */
+static uint64_t     vd_stat_period_start;
+static uint64_t     vd_stat_bytes;
+static unsigned int vd_stat_frames;
+static unsigned int vd_stat_partial_frames;
+static unsigned int vd_stat_full_frames;
 
 /* MTLPixelFormatBGRA8Unorm, from <Metal/MTLPixelFormat.h>.  The Metal
  * headers are Objective-C only, so keep the value here instead of pulling
@@ -98,6 +122,19 @@ typedef struct
     vd_mtl_size   size;
 } vd_mtl_region;
 
+/* Buffer-age state of one surface of the ring.  @damage is the union of the
+ * regions which changed after the slot was last written, in surface device
+ * pixels.  @full means the slot content is not known to be valid (new ring,
+ * resize, a frame without damage information) and the next write must cover
+ * the whole surface. */
+struct vd_slot_state
+{
+    struct vd_layer_damage damage;
+    unsigned int           written_frame;    /* publish counter at the last write */
+    unsigned int           last_full_frame;  /* publish counter of the last full write */
+    BOOL                   full;
+};
+
 typedef id   (*vd_mtl_device_fn)(void);
 typedef void (*vd_replace_region_fn)(id, SEL, vd_mtl_region, unsigned long, const void *, unsigned long);
 
@@ -115,6 +152,28 @@ struct vd_layer_context
     BOOL        gpu;
     BOOL        opaque;
     BOOL        geometry_valid;
+
+    /* Cross-process shared surfaces.  The desktop host looks these up with
+     * IOSurfaceLookup() and composites them with Metal. */
+    IOSurfaceRef surface[VD_SURFACE_RING];
+    unsigned int surface_width;     /* grow-only allocation, >= content size */
+    unsigned int surface_height;
+    unsigned int content_width;     /* current window content inside the ring */
+    unsigned int content_height;
+    unsigned int surface_index;
+
+    /* Dirty-rectangle upload (buffer age) state.  The producer writes one
+     * frame at a time into the next slot of the ring; every other slot
+     * accumulates the damage it missed so that reusing it later only has to
+     * copy the rectangle which actually changed in the meantime. */
+    struct vd_slot_state slots[VD_SURFACE_RING];
+    unsigned int publish_count;
+    unsigned int last_write_slot;
+    BOOL         last_write_valid;
+    unsigned int partial_uploads;
+    unsigned int full_uploads;
+    unsigned int switch_full_uploads;   /* full writes which moved to a new slot */
+    unsigned int same_slot_partials;    /* partial writes into the previous slot */
 };
 
 static struct vd_layer_context vd_contexts[VD_MAX_CONTEXTS];
@@ -149,6 +208,51 @@ static void vd_debug(const char *format, ...)
     fprintf(stderr, "\n");
     va_end(args);
     fflush(stderr);
+}
+
+static uint64_t vd_now_ns(void)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000ull + now.tv_nsec;
+}
+
+/* Account one frame copied into a shared IOSurface and print the sustained
+ * upload rate once per second.  @partial is TRUE when only the damage
+ * rectangle was copied. */
+static void vd_stats_add_frame(size_t bytes, BOOL partial)
+{
+    uint64_t now = vd_now_ns();
+    double seconds;
+
+    vd_stat_bytes += bytes;
+    vd_stat_frames++;
+    if (partial) vd_stat_partial_frames++;
+    else vd_stat_full_frames++;
+
+    if (!vd_stat_period_start)
+    {
+        vd_stat_period_start = now;
+        return;
+    }
+    if (now - vd_stat_period_start < 1000000000ull) return;
+
+    seconds = (double)(now - vd_stat_period_start) / 1e9;
+    if (vd_debug_enabled())
+        vd_debug("upload stats: %.1f frames/s (%.1f partial, %.1f full), %.1f MB/s, "
+                 "%.1f kB/frame (%u frames, %llu bytes)",
+                 (double)vd_stat_frames / seconds,
+                 (double)vd_stat_partial_frames / seconds,
+                 (double)vd_stat_full_frames / seconds,
+                 (double)vd_stat_bytes / seconds / (1024.0 * 1024.0),
+                 vd_stat_frames ? (double)vd_stat_bytes / (double)vd_stat_frames / 1024.0 : 0.0,
+                 vd_stat_frames, (unsigned long long)vd_stat_bytes);
+    vd_stat_period_start = now;
+    vd_stat_bytes = 0;
+    vd_stat_frames = 0;
+    vd_stat_partial_frames = 0;
+    vd_stat_full_frames = 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -315,6 +419,403 @@ static BOOL vd_force_cpu(void)
     const char *value = getenv("VD_LAYER_CPU");
 
     return value && value[0] && strcmp(value, "0") ? YES : NO;
+}
+
+/* The desktop host can still fall back to the original CALayerHost path.
+ * When that mode is selected the producer keeps uploading frames into the
+ * CAContext drawable and does not create shared IOSurfaces. */
+static BOOL vd_legacy_compositor(void)
+{
+    const char *value = getenv("VD_COMPOSITOR");
+
+    if (vd_force_cpu()) return YES;
+    return value && !strcmp(value, "legacy");
+}
+
+/* Partial uploads are enabled by default; VD_DIRTY_UPLOAD=0 restores the
+ * previous behaviour of copying the whole window into every surface. */
+static BOOL vd_dirty_upload_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *value = getenv("VD_DIRTY_UPLOAD");
+
+        enabled = (!value || !value[0] || strcmp(value, "0")) ? 1 : 0;
+    }
+    return enabled ? YES : NO;
+}
+
+/* Number of published frames between two forced full-frame uploads.  Zero
+ * disables the periodic fallback (the per-slot damage accumulation is then
+ * the only source of truth). */
+static unsigned int vd_full_interval(void)
+{
+    static int interval = -1;
+
+    if (interval < 0)
+    {
+        const char *value = getenv("VD_DIRTY_FULL_INTERVAL");
+
+        interval = value && value[0] ? atoi(value) : VD_DIRTY_FULL_INTERVAL_DEFAULT;
+        if (interval < 0) interval = 0;
+    }
+    return (unsigned int)interval;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Damage rectangles                                                         */
+/* ------------------------------------------------------------------------- */
+
+static void vd_damage_reset(struct vd_layer_damage *damage)
+{
+    damage->x = damage->y = 0;
+    damage->width = damage->height = 0;
+}
+
+static BOOL vd_damage_empty(const struct vd_layer_damage *damage)
+{
+    return !damage->width || !damage->height;
+}
+
+
+/* Clip @damage to @width x @height.  An out-of-bounds or empty result makes
+ * the rectangle empty, which forces a full upload. */
+static void vd_damage_clip(struct vd_layer_damage *damage, unsigned int width, unsigned int height)
+{
+    int x0, y0, x1, y1;
+
+    if (vd_damage_empty(damage))
+    {
+        vd_damage_reset(damage);
+        return;
+    }
+
+    x0 = damage->x < 0 ? 0 : damage->x;
+    y0 = damage->y < 0 ? 0 : damage->y;
+    x1 = damage->x + (int)damage->width;
+    y1 = damage->y + (int)damage->height;
+    if (x1 > (int)width) x1 = (int)width;
+    if (y1 > (int)height) y1 = (int)height;
+    if (x1 <= x0 || y1 <= y0)
+    {
+        vd_damage_reset(damage);
+        return;
+    }
+
+    damage->x = x0;
+    damage->y = y0;
+    damage->width = (unsigned int)(x1 - x0);
+    damage->height = (unsigned int)(y1 - y0);
+}
+
+/* Create one global BGRA IOSurface which both this process and the desktop
+ * process can map.  The producer keeps a reference; the host only needs the
+ * 32-bit IOSurfaceID and calls IOSurfaceLookup() on it. */
+static IOSurfaceRef vd_create_surface(unsigned int width, unsigned int height)
+{
+    CFMutableDictionaryRef properties;
+    IOSurfaceRef surface;
+    CFNumberRef number;
+    int value;
+
+    if (!width || !height) return NULL;
+
+    properties = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                           &kCFTypeDictionaryKeyCallBacks,
+                                           &kCFTypeDictionaryValueCallBacks);
+    if (!properties) return NULL;
+
+    value = width;
+    if ((number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value)))
+    {
+        CFDictionarySetValue(properties, kIOSurfaceWidth, number);
+        CFRelease(number);
+    }
+    value = height;
+    if ((number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value)))
+    {
+        CFDictionarySetValue(properties, kIOSurfaceHeight, number);
+        CFRelease(number);
+    }
+    value = 4;
+    if ((number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value)))
+    {
+        CFDictionarySetValue(properties, kIOSurfaceBytesPerElement, number);
+        CFRelease(number);
+    }
+    value = 'BGRA';
+    if ((number = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value)))
+    {
+        CFDictionarySetValue(properties, kIOSurfacePixelFormat, number);
+        CFRelease(number);
+    }
+
+    /* IOSurfaceLookup() only finds a surface which is published in the
+     * global surface registry.  The key is deprecated on modern systems but
+     * remains the only cross-process lookup mechanism. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CFDictionarySetValue(properties, kIOSurfaceIsGlobal, kCFBooleanTrue);
+#pragma clang diagnostic pop
+
+    surface = IOSurfaceCreate(properties);
+    CFRelease(properties);
+    return surface;
+}
+
+static void vd_release_surfaces(struct vd_layer_context *context)
+{
+    unsigned int i;
+
+    for (i = 0; i < VD_SURFACE_RING; i++)
+    {
+        if (context->surface[i]) CFRelease(context->surface[i]);
+        context->surface[i] = NULL;
+        vd_damage_reset(&context->slots[i].damage);
+        context->slots[i].written_frame = 0;
+        context->slots[i].full = TRUE;
+    }
+    context->surface_width = 0;
+    context->surface_height = 0;
+    context->content_width = 0;
+    context->content_height = 0;
+    context->surface_index = 0;
+    context->publish_count = 0;
+}
+
+/* The IOSurfaces of a ring are allocated in a grow-only high-water size.
+ * A resize within the allocation only changes the content subrect copied
+ * into the top-left corner, so the ring and its IOSurface ids stay stable;
+ * only a window which grows beyond the allocation needs a new ring.  Coarse
+ * rounding bounds the number of allocations while a window is enlarged. */
+#define VD_SURFACE_ALLOC_STEP 128
+
+static unsigned int vd_alloc_surface_size(unsigned int size, unsigned int current)
+{
+    unsigned int allocated = (size + VD_SURFACE_ALLOC_STEP - 1) & ~(VD_SURFACE_ALLOC_STEP - 1);
+
+    return allocated < current ? current : allocated;
+}
+
+/* Copy a top-down 32bpp BGRA window surface into the next surface of the
+ * ring and describe it for the desktop host.  Called on the main thread.
+ *
+ * On a partial upload only @damage (unioned with the damage the target slot
+ * accumulated while it was not the write target) is copied; every other row
+ * of the slot still holds the correct pixels from the last time the slot was
+ * written.  A full upload is used whenever that invariant cannot be trusted:
+ * a new ring, an unknown damage rectangle, an early slot reuse (the host may
+ * still be sampling the slot) and the periodic VD_DIRTY_FULL_INTERVAL
+ * fallback. */
+static BOOL vd_upload_surface(struct vd_layer_context *context, const void *pixels,
+                              size_t stride, unsigned int width, unsigned int height,
+                              const struct vd_layer_damage *damage, BOOL full_frame,
+                              struct vd_layer_surface_info *info)
+{
+    IOSurfaceRef surface;
+    unsigned char *base;
+    size_t row_bytes = (size_t)width * 4, dst_stride;
+    struct vd_layer_damage region = {0};
+    BOOL full = TRUE;
+    BOOL same_slot = FALSE;
+    BOOL new_ring = FALSE;
+    BOOL content_changed = FALSE;
+    BOOL had_previous = FALSE;
+    unsigned int y, index, i, interval, previous_slot = 0;
+    size_t bytes;
+
+    memset(info, 0, sizeof(*info));
+
+    if (!context->surface[0] ||
+        width > context->surface_width || height > context->surface_height)
+    {
+        unsigned int alloc_width = vd_alloc_surface_size(width, context->surface_width);
+        unsigned int alloc_height = vd_alloc_surface_size(height, context->surface_height);
+
+        new_ring = TRUE;
+        vd_release_surfaces(context);
+        for (i = 0; i < VD_SURFACE_RING; i++)
+        {
+            context->surface[i] = vd_create_surface(alloc_width, alloc_height);
+            if (!context->surface[i])
+            {
+                vd_release_surfaces(context);
+                return FALSE;
+            }
+        }
+        context->surface_width = alloc_width;
+        context->surface_height = alloc_height;
+        context->content_width = width;
+        context->content_height = height;
+        context->surface_index = 0;
+        context->last_write_slot = 0;
+        context->last_write_valid = FALSE;
+        for (i = 0; i < VD_SURFACE_RING; i++)
+        {
+            vd_damage_reset(&context->slots[i].damage);
+            context->slots[i].full = TRUE;
+            context->slots[i].written_frame = 0;
+            context->slots[i].last_full_frame = 0;
+        }
+        vd_debug("context %u allocated ring %ux%u for content %ux%u",
+                 context->id, alloc_width, alloc_height, width, height);
+    }
+    else if (context->content_width != width || context->content_height != height)
+    {
+        /* The ring is kept; only the subrect and destination change.  Rows
+         * outside the old content are not trustworthy in any slot, so force
+         * every slot to be written at the new size before relying on the
+         * buffer age again. */
+        content_changed = TRUE;
+        context->content_width = width;
+        context->content_height = height;
+        for (i = 0; i < VD_SURFACE_RING; i++)
+        {
+            vd_damage_reset(&context->slots[i].damage);
+            context->slots[i].full = TRUE;
+        }
+        vd_debug("context %u content resize %ux%u in ring %ux%u", context->id,
+                 width, height, context->surface_width, context->surface_height);
+    }
+
+    context->publish_count++;
+    interval = vd_full_interval();
+
+    /* A partial upload is only correct if the target slot already contains
+     * the previous frame in full.  The producer therefore only writes the
+     * slot it wrote last time when the frame is dirty; every switch of slot
+     * (first frame, periodic full, resize, D3D/DXMT drawable copy) writes the
+     * whole frame into the next slot.  The previous damage-union approach
+     * could leave a rotated slot with pixels from several frames ago when a
+     * producer path did not report its damage. */
+    full = full_frame || new_ring || content_changed || !context->last_write_valid ||
+           !damage || vd_damage_empty(damage) || !vd_dirty_upload_enabled();
+    if (!full && interval && !(context->publish_count % interval)) full = TRUE;
+
+    if (!full && context->last_write_valid)
+    {
+        index = context->last_write_slot;
+        same_slot = TRUE;
+        region = *damage;
+        vd_damage_clip(&region, width, height);
+        if (vd_damage_empty(&region)) full = TRUE;
+    }
+    if (full)
+    {
+        if (context->last_write_valid)
+            index = (context->last_write_slot + 1) % VD_SURFACE_RING;
+        else
+            index = context->surface_index;
+        same_slot = FALSE;
+        region.x = region.y = 0;
+        region.width = width;
+        region.height = height;
+    }
+
+    context->surface_index = (index + 1) % VD_SURFACE_RING;
+    previous_slot = context->last_write_slot;
+    had_previous = context->last_write_valid;
+    context->last_write_slot = index;
+    context->last_write_valid = TRUE;
+    surface = context->surface[index];
+
+    if (IOSurfaceLock(surface, 0, NULL) != kIOReturnSuccess) return FALSE;
+    base = IOSurfaceGetBaseAddress(surface);
+    if (!base)
+    {
+        IOSurfaceUnlock(surface, 0, NULL);
+        return FALSE;
+    }
+
+    dst_stride = IOSurfaceGetBytesPerRow(surface);
+    if (full && stride == row_bytes && dst_stride == row_bytes)
+        memcpy(base, pixels, row_bytes * height);
+    else
+    {
+        for (y = 0; y < region.height; y++)
+        {
+            const unsigned char *src = (const unsigned char *)pixels +
+                                       (size_t)(region.y + y) * stride + (size_t)region.x * 4;
+            unsigned char *dst = base + (size_t)(region.y + y) * dst_stride +
+                                 (size_t)region.x * 4;
+
+            memcpy(dst, src, (size_t)region.width * 4);
+        }
+    }
+    if (new_ring && vd_debug_enabled())
+    {
+        uint32_t src_pixel = *(const uint32_t *)pixels;
+        uint32_t dst_pixel = *(const uint32_t *)base;
+
+        /* A mismatch means the copy did not reach a freshly created ring;
+         * that would let the host sample stale/black memory. */
+        if (src_pixel != dst_pixel)
+            vd_debug("context %u new ring %ux%u copy mismatch: source %08x surface %08x",
+                     context->id, width, height, src_pixel, dst_pixel);
+    }
+    IOSurfaceUnlock(surface, 0, NULL);
+
+    bytes = (size_t)region.width * 4 * region.height;
+    vd_stats_add_frame(bytes, !full);
+    if (full)
+    {
+        context->full_uploads++;
+        context->slots[index].last_full_frame = context->publish_count;
+        if (had_previous && previous_slot != index) context->switch_full_uploads++;
+    }
+    else
+    {
+        context->partial_uploads++;
+        context->same_slot_partials++;
+    }
+    vd_damage_reset(&context->slots[index].damage);
+    context->slots[index].full = FALSE;
+    context->slots[index].written_frame = context->publish_count;
+    /* The other slots are not current any more; a later reuse starts with a
+     * full upload (the slot is never used for a partial without the previous
+     * frame in it). */
+    for (i = 0; i < VD_SURFACE_RING; i++)
+        if (i != index) context->slots[i].full = TRUE;
+
+    if (vd_debug_enabled() && (context->publish_count % 120) == 0)
+        vd_debug("context %u slots: %u full (%u switch), %u partial (%u same slot), %s",
+                 context->id, context->full_uploads, context->switch_full_uploads,
+                 context->partial_uploads, context->same_slot_partials,
+                 same_slot ? "same slot" : "switched");
+
+    info->surface_id = IOSurfaceGetID(surface);
+    info->width = context->surface_width;
+    info->height = context->surface_height;
+    info->stride = (unsigned int)dst_stride;
+    info->format = VD_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+    info->slot = index;
+    /* Destination of the content inside the layer; surface.c overwrites
+     * these with the current window size, which is the content size. */
+    info->dest_x = 0;
+    info->dest_y = 0;
+    info->dest_width = width;
+    info->dest_height = height;
+    /* Actual uploaded region, in surface coordinates.  surface.c turns this
+     * into the set_desktop_layer_damage request (a full region stays 0). */
+    info->dirty_x = region.x;
+    info->dirty_y = region.y;
+    info->dirty_width = region.width;
+    info->dirty_height = region.height;
+
+    if (vd_debug_enabled())
+    {
+        static unsigned int shared_log_count;
+        if ((shared_log_count++ % 60) == 0)
+            vd_debug("context %u shared surface %u slot %u %ux%u%s region %d,%d %ux%u "
+                     "(%u partial / %u full)",
+                     context->id, info->surface_id, index, width, height,
+                     full ? " (full)" : "", region.x, region.y,
+                     region.width, region.height,
+                     context->partial_uploads, context->full_uploads);
+    }
+    return TRUE;
 }
 
 /* Create the root layer for a context.  Returns NULL on failure. */
@@ -585,6 +1086,13 @@ int macdrv_layer_context_is_gpu(uint32_t cid)
     return gpu;
 }
 
+/* The window surface flush path asks this before pacing frames: only the
+ * shared-surface Metal compositor pays for a full-window copy per flush. */
+int macdrv_layer_context_uses_shared_surface(void)
+{
+    return vd_legacy_compositor() ? NO : YES;
+}
+
 /* Update the contents scale and fill geometry of a client view's layer tree.
  * The view is off screen, so AppKit does not resize its sublayers (notably
  * the CAMetalLayer of a swap chain) when the window is resized; do it here so
@@ -682,57 +1190,64 @@ void macdrv_layer_context_detach_view(void *view)
 }
 
 int macdrv_update_layer_pixels(uint32_t cid, const void *pixels, size_t stride,
-                               unsigned int width, unsigned int height, int opaque)
+                               unsigned int width, unsigned int height, int opaque,
+                               const struct vd_layer_damage *damage, int full_frame,
+                               struct vd_layer_surface_info *surface)
 {
     id pool;
     id context;
     id layer;
     double scale;
     BOOL gpu;
+    BOOL legacy;
     BOOL geometry_dirty = FALSE;
     BOOL presented = FALSE;
     struct vd_layer_context *entry;
 
+    if (surface) memset(surface, 0, sizeof(*surface));
     if (!cid || !pixels || !width || !height) return FALSE;
 
     pool = vd_autorelease_pool_push();
+    legacy = vd_legacy_compositor();
 
     pthread_mutex_lock(&vd_contexts_mutex);
     entry = vd_find_context(cid);
-    if (entry)
-    {
-        context = vd_object_retain(entry->context);
-        layer = vd_object_retain(entry->layer);
-        gpu = entry->gpu;
-        scale = entry->scale;
-        geometry_dirty = (entry->width != width || entry->height != height ||
-                          entry->opaque != opaque);
-        entry->width = width;
-        entry->height = height;
-        entry->opaque = opaque;
-
-        /* Semi-transparent windows keep the CGImage path: Core Animation
-         * maps a non-opaque Metal drawable using the screen backing scale,
-         * which would render the content at half size in Wine's non-Retina
-         * mode.  Per-pixel alpha windows are rare, so correctness wins. */
-        if (gpu && !opaque)
-        {
-            vd_switch_to_cpu(entry);
-            gpu = FALSE;
-            vd_object_release(layer);
-            layer = vd_object_retain(entry->layer);
-        }
-    }
-    pthread_mutex_unlock(&vd_contexts_mutex);
-
     if (!entry)
     {
+        pthread_mutex_unlock(&vd_contexts_mutex);
         vd_autorelease_pool_pop(pool);
         return FALSE;
     }
 
-    if (gpu)
+    context = vd_object_retain(entry->context);
+    layer = vd_object_retain(entry->layer);
+    gpu = entry->gpu;
+    scale = entry->scale;
+    geometry_dirty = (entry->width != width || entry->height != height ||
+                      entry->opaque != opaque);
+    entry->width = width;
+    entry->height = height;
+    entry->opaque = opaque;
+
+    if (legacy && gpu && !opaque)
+    {
+        /* Semi-transparent windows keep the CGImage path on the legacy
+         * CALayerHost compositor: Core Animation maps a non-opaque Metal
+         * drawable using the screen backing scale, which would render the
+         * content at half size in Wine's non-Retina mode.  The Metal host
+         * blends shared surfaces itself, so this restriction does not apply
+         * to the new compositor. */
+        vd_switch_to_cpu(entry);
+        gpu = FALSE;
+        vd_object_release(layer);
+        layer = vd_object_retain(entry->layer);
+    }
+
+    if (!legacy)
+        presented = vd_upload_surface(entry, pixels, stride, width, height, damage, full_frame != 0, surface);
+    else if (gpu)
         presented = vd_update_gpu(entry, pixels, stride, width, height, opaque, geometry_dirty);
+    pthread_mutex_unlock(&vd_contexts_mutex);
 
     (void)scale;
     vd_object_release(layer);
@@ -871,6 +1386,7 @@ void macdrv_destroy_layer_context(uint32_t cid)
         vd_send_void_id(entry.context, "setLayer:", NULL);
 
     if (entry.image) CGImageRelease(entry.image);
+    vd_release_surfaces(&entry);
     vd_object_release(entry.layer);
     vd_object_release(entry.device);
     vd_object_release(entry.context);

@@ -25,6 +25,8 @@
 #include <stdint.h>
 #include <CoreGraphics/CoreGraphics.h>
 
+#include "vd_layer_surface.h"
+
 /*
  * Client side (the process which owns a Win32 window) of the cross-process
  * virtual desktop compositor.
@@ -59,6 +61,12 @@ uint32_t macdrv_create_layer_context(double contents_scale);
  * instead of the CPU CGImage path.  Unknown or zero context ids are not GPU. */
 int macdrv_layer_context_is_gpu(uint32_t cid);
 
+/* True when the producer is publishing frames through cross-process shared
+ * IOSurfaces (the Metal compositor), i.e. when every window surface flush
+ * would copy the whole window into an IOSurface.  FALSE for the legacy
+ * CALayerHost compositor and the CPU path, which do not need frame pacing. */
+int macdrv_layer_context_uses_shared_surface(void);
+
 /* Attach a view's layer as a sublayer of the layer context @cid.
  *
  * Used by the client surface path (OpenGL/Vulkan/D3DMetal/DXMT): the Metal
@@ -85,6 +93,20 @@ void macdrv_layer_context_detach_view(void *view);
  * @stride is its byte pitch and @width / @height are in device pixels.
  * @opaque tells whether the alpha channel is meaningful.
  *
+ * @damage describes the region which changed since the previous upload, in
+ * the same top-left device-pixel coordinates as @pixels.  A partial upload is
+ * only used when the producer writes the same ring slot as the previous
+ * frame: that slot already contains the previous frame in full, so copying
+ * the current damage is sufficient.  Every slot switch (first frame, resize,
+ * periodic full, or a D3D/DXMT/OpenGL/Vulkan client drawable frame) writes
+ * the whole slot; this prevents a rotated slot from displaying pixels from
+ * several frames ago when a producer path did not report its damage.
+ * NULL or an empty rectangle means "unknown", which forces a full upload.
+ * @full_frame forces a full upload regardless of @damage (set for windows
+ * with a client drawable whose present is a complete swap-chain image).
+ * VD_DIRTY_UPLOAD=0 disables the partial path and VD_DIRTY_FULL_INTERVAL=N
+ * forces a full upload every N published frames (0 disables it).
+ *
  * Returns TRUE when the frame was consumed.  Returns FALSE when this context
  * uses the CPU path (or Metal stopped working); the caller must then build a
  * CGImage and call macdrv_update_layer_contents().  Geometry (layer bounds,
@@ -92,7 +114,9 @@ void macdrv_layer_context_detach_view(void *view);
  * context contents scale.
  */
 int macdrv_update_layer_pixels(uint32_t cid, const void *pixels, size_t stride,
-                               unsigned int width, unsigned int height, int opaque);
+                               unsigned int width, unsigned int height, int opaque,
+                               const struct vd_layer_damage *damage, int full_frame,
+                               struct vd_layer_surface_info *surface);
 
 /* Replace the contents of the layer context @cid with @image and resize its
  * root layer to @bounds.
