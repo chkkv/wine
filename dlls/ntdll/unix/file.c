@@ -124,6 +124,16 @@
 #include "wine/list.h"
 #include "wine/debug.h"
 #include "unix_private.h"
+#ifndef D_TAPE
+#define D_TAPE 0
+#endif
+#ifndef D_DISK
+#define D_DISK 0
+#endif
+#ifndef D_TTY
+#define D_TTY 0
+#endif
+
 
 WINE_DEFAULT_DEBUG_CHANNEL(file);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);

@@ -84,6 +84,11 @@ if [ -n "$WINE_TOOLS" ]; then
         die "wine-tools not found under $WINE_TOOLS"
 fi
 
+# Homebrew bison is usually the only >= 3.0 on macOS.
+if [ -x /opt/homebrew/opt/bison/bin/bison ]; then
+    export PATH="/opt/homebrew/opt/bison/bin:$PATH"
+fi
+
 export PATH="$TOOLCHAIN_DIR/bin:$PATH"
 export MACOSX_DEPLOYMENT_TARGET="$MIN_VERSION"
 
