@@ -863,6 +863,24 @@ static void create_computer_name_keys(void)
     RegCloseKey( key );
 }
 
+static HRESULT get_user_folder( int folder, WCHAR *path )
+{
+#ifdef __WINE_IOS__
+    /* lld's ARM64EC delay-load helper enters an x64 thunk. Resolve this
+     * shell32 import explicitly on hosts without an x64 emulator. */
+    static HMODULE shell32;
+    HRESULT (WINAPI *get_folder)( HWND, int, HANDLE, DWORD, WCHAR * );
+
+    if (!shell32 && !(shell32 = LoadLibraryW( L"shell32.dll" )))
+        return HRESULT_FROM_WIN32( GetLastError() );
+    get_folder = (void *)GetProcAddress( shell32, "SHGetFolderPathW" );
+    if (!get_folder) return HRESULT_FROM_WIN32( GetLastError() );
+    return get_folder( NULL, folder | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path );
+#else
+    return SHGetFolderPathW( NULL, folder | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path );
+#endif
+}
+
 static void create_volatile_environment_registry_key(void)
 {
     WCHAR path[MAX_PATH];
@@ -875,14 +893,14 @@ static void create_volatile_environment_registry_key(void)
                          KEY_ALL_ACCESS, NULL, &hkey, NULL ))
         return;
 
-    hr = SHGetFolderPathW( NULL, CSIDL_APPDATA | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path );
+    hr = get_user_folder( CSIDL_APPDATA, path );
     if (SUCCEEDED(hr)) set_reg_value( hkey, L"APPDATA", path );
 
     set_reg_value( hkey, L"CLIENTNAME", L"Console" );
 
     /* Write the profile path's drive letter and directory components into
      * HOMEDRIVE and HOMEPATH respectively. */
-    hr = SHGetFolderPathW( NULL, CSIDL_PROFILE | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path );
+    hr = get_user_folder( CSIDL_PROFILE, path );
     if (SUCCEEDED(hr))
     {
         set_reg_value( hkey, L"USERPROFILE", path );
@@ -896,7 +914,7 @@ static void create_volatile_environment_registry_key(void)
 
     set_reg_value( hkey, L"HOMESHARE", L"" );
 
-    hr = SHGetFolderPathW( NULL, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path );
+    hr = get_user_folder( CSIDL_LOCAL_APPDATA, path );
     if (SUCCEEDED(hr))
         set_reg_value( hkey, L"LOCALAPPDATA", path );
 

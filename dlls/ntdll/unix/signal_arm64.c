@@ -716,6 +716,22 @@ static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec
     void *stack_ptr = (void *)(SP_sig(sigcontext) & ~15);
     NTSTATUS status;
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    static unsigned int logged;
+    if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && !__atomic_exchange_n( &logged, 1, __ATOMIC_RELAXED ))
+    {
+        unsigned int i;
+
+        TRACE( "first iOS access violation: pc %p lr %p sp %p fp %p esr %#lx far %p pstate %#x\n",
+               (void *)context->Pc, (void *)context->Lr, (void *)context->Sp, (void *)context->Fp,
+               get_fault_esr( sigcontext ), (void *)sigcontext->uc_mcontext->__es.__far, context->Cpsr );
+        for (i = 0; i < 28; i += 4)
+            TRACE( "x%u %#lx x%u %#lx x%u %#lx x%u %#lx\n", i, context->X[i], i+1, context->X[i+1],
+                   i+2, context->X[i+2], i+3, context->X[i+3] );
+        TRACE( "x28 %#lx x29 %#lx x30 %#lx\n", context->X[28], context->Fp, context->Lr );
+    }
+#endif
+
     status = send_debug_event( rec, context, TRUE, TRUE );
     if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED)
     {
