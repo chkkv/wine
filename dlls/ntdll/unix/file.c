@@ -125,13 +125,13 @@
 #include "wine/debug.h"
 #include "unix_private.h"
 #ifndef D_TAPE
-#define D_TAPE 0
+#define D_TAPE 0x10
 #endif
 #ifndef D_DISK
-#define D_DISK 0
+#define D_DISK 0x11
 #endif
 #ifndef D_TTY
-#define D_TTY 0
+#define D_TTY 0x12
 #endif
 
 
