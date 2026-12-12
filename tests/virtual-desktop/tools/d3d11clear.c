@@ -15,6 +15,17 @@
  *   - `--resize WxH`     resize the window and the swap chain in the middle
  *                        of the run, exercising resize + drawable size
  *   - `--resize-at N`    frame at which the resize happens (default half)
+ *   - `--shrink WxH`     shrink the window client at --shrink-at without
+ *                        resizing the swap chain (stale drawable size)
+ *   - `--shrink-at N`    frame at which the window is shrunk (default half)
+ *   - `--borderless`     create the window without a frame (WS_POPUP) at the
+ *                        swap chain size, the state a fullscreen game has
+ *   - `--frame WxH`      at --frame-at switch the borderless window to a
+ *                        normal WS_OVERLAPPEDWINDOW with this client size and
+ *                        resize the swap chain with it (fullscreen -> windowed)
+ *   - `--frame-at N`     frame at which the frame appears (default half)
+ *   - `--pattern`        present a four-quadrant + border pattern instead of
+ *                        a solid animated colour
  *
  * Output is line oriented and parsed by run.sh:
  *
@@ -121,6 +132,11 @@ int wmain(int argc, WCHAR **argv)
     RECT rect = {0, 0, 800, 500};
     UINT frames = 600, width = 800, height = 500, i;
     UINT resize_width = 0, resize_height = 0, resize_at = 0;
+    UINT shrink_width = 0, shrink_height = 0, shrink_at = 0;
+    UINT frame_width = 0, frame_height = 0, frame_at = 0;
+    BOOL borderless = FALSE;
+    ID3D11Texture2D *pattern = NULL;
+    BOOL pattern_mode = FALSE;
     UINT minimize_at = 0, restore_at = 0, move_at = 0;
     int move_x = 0, move_y = 0;
     BOOL have_move = FALSE;
@@ -152,6 +168,26 @@ int wmain(int argc, WCHAR **argv)
             have_move = TRUE;
         }
         else if (!wcscmp(argv[i], L"--move-at") && i + 1 < (UINT)argc) move_at = wcstoul(argv[++i], NULL, 10);
+        else if (!wcscmp(argv[i], L"--shrink") && i + 1 < (UINT)argc)
+        {
+            WCHAR *end;
+
+            shrink_width = wcstoul(argv[++i], &end, 10);
+            if (*end == L'x' || *end == L'X') shrink_height = wcstoul(end + 1, NULL, 10);
+            else if (i + 1 < (UINT)argc) shrink_height = wcstoul(argv[++i], NULL, 10);
+        }
+        else if (!wcscmp(argv[i], L"--shrink-at") && i + 1 < (UINT)argc) shrink_at = wcstoul(argv[++i], NULL, 10);
+        else if (!wcscmp(argv[i], L"--borderless")) borderless = TRUE;
+        else if (!wcscmp(argv[i], L"--frame") && i + 1 < (UINT)argc)
+        {
+            WCHAR *end;
+
+            frame_width = wcstoul(argv[++i], &end, 10);
+            if (*end == L'x' || *end == L'X') frame_height = wcstoul(end + 1, NULL, 10);
+            else if (i + 1 < (UINT)argc) frame_height = wcstoul(argv[++i], NULL, 10);
+        }
+        else if (!wcscmp(argv[i], L"--frame-at") && i + 1 < (UINT)argc) frame_at = wcstoul(argv[++i], NULL, 10);
+        else if (!wcscmp(argv[i], L"--pattern")) pattern_mode = TRUE;
         else if (!wcscmp(argv[i], L"--red")) { r = 1.0f; g = b = 0.0f; have_color = TRUE; }
         else if (!wcscmp(argv[i], L"--green")) { g = 1.0f; r = b = 0.0f; have_color = TRUE; }
         else if (!wcscmp(argv[i], L"--blue")) { b = 1.0f; r = g = 0.0f; have_color = TRUE; }
@@ -160,6 +196,8 @@ int wmain(int argc, WCHAR **argv)
     }
 
     if (resize_width && !resize_at) resize_at = frames / 2;
+    if (shrink_width && !shrink_at) shrink_at = frames / 2;
+    if (frame_width && !frame_at) frame_at = frames / 2;
     if (have_move && !move_at) move_at = frames / 2;
     /* In child mode the toplevel is only the host for the child swap chain,
      * so give it enough room around the child. */
@@ -182,14 +220,21 @@ int wmain(int argc, WCHAR **argv)
     wc.hInstance = GetModuleHandleW(NULL);
     wc.lpszClassName = L"D3D11ClearFixture";
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    /* A recognizable background colour makes a stale base surface (the
+     * fullscreen window surface drawn behind a windowed client) visible in a
+     * screenshot instead of looking like an empty frame. */
+    wc.hbrBackground = CreateSolidBrush(RGB(40, 80, 200));
     RegisterClassW(&wc);
 
-    AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
-    hwnd = CreateWindowW(wc.lpszClassName, L"D3D11 Clear Fixture", WS_OVERLAPPEDWINDOW,
-                         40, 40, rect.right - rect.left, rect.bottom - rect.top,
+    if (!borderless) AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
+    hwnd = CreateWindowW(wc.lpszClassName, L"D3D11 Clear Fixture",
+                         borderless ? WS_POPUP : WS_OVERLAPPEDWINDOW,
+                         borderless ? 0 : 40, borderless ? 0 : 40,
+                         rect.right - rect.left, rect.bottom - rect.top,
                          NULL, NULL, wc.hInstance, NULL);
     if (!hwnd) { printf("D3D11CLEAR: FAIL CreateWindow err=%lu\n", GetLastError()); return 1; }
+    printf("D3D11CLEAR: window %s %ux%u\n", borderless ? "borderless" : "framed",
+           (unsigned)(rect.right - rect.left), (unsigned)(rect.bottom - rect.top));
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
 
@@ -238,6 +283,53 @@ int wmain(int argc, WCHAR **argv)
     print_backbuffer_size(backbuffer);
     fflush(stdout);
 
+    if (pattern_mode)
+    {
+        D3D11_TEXTURE2D_DESC pdesc = {0};
+        D3D11_SUBRESOURCE_DATA init = {0};
+        unsigned int *pixels;
+        UINT x, y;
+
+        pdesc.Width = width;
+        pdesc.Height = height;
+        pdesc.MipLevels = 1;
+        pdesc.ArraySize = 1;
+        pdesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        pdesc.SampleDesc.Count = 1;
+        pdesc.Usage = D3D11_USAGE_DEFAULT;
+        pdesc.BindFlags = 0;
+        pixels = malloc((size_t)width * height * 4);
+        if (!pixels) { printf("D3D11CLEAR: FAIL pattern malloc\n"); return 1; }
+        for (y = 0; y < height; y++)
+        {
+            for (x = 0; x < width; x++)
+            {
+                unsigned int c;
+
+                if (x < 20 || y < 20 || x >= width - 20 || y >= height - 20)
+                    c = 0xffffffff;                  /* white border */
+                else if (x < width / 2 && y < height / 2)
+                    c = 0xffff0000;                  /* red top-left */
+                else if (x >= width / 2 && y < height / 2)
+                    c = 0xff00ff00;                  /* green top-right */
+                else if (x < width / 2)
+                    c = 0xff0000ff;                  /* blue bottom-left */
+                else
+                    c = 0xff00ffff;                  /* yellow bottom-right */
+                if (abs((int)x - (int)width / 2) < 3 || abs((int)y - (int)height / 2) < 3)
+                    c = 0xff000000;                  /* black cross */
+                pixels[(size_t)y * width + x] = c;
+            }
+        }
+        init.pSysMem = pixels;
+        init.SysMemPitch = width * 4;
+        hr = ID3D11Device_CreateTexture2D(device, &pdesc, &init, &pattern);
+        free(pixels);
+        printf("D3D11CLEAR: pattern %ux%u hr=%#lx\n", width, height, hr);
+        if (FAILED(hr)) { printf("D3D11CLEAR: FAIL pattern texture\n"); return 1; }
+        fflush(stdout);
+    }
+
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&start);
 
@@ -269,6 +361,61 @@ int wmain(int argc, WCHAR **argv)
             printf("D3D11CLEAR: restoring\n");
             ShowWindow(hwnd, SW_RESTORE);
             printf("D3D11CLEAR: restored\n");
+            fflush(stdout);
+        }
+
+        if (shrink_width && i == shrink_at)
+        {
+            RECT shrink_rect = { 0, 0, shrink_width, shrink_height };
+
+            /* --shrink specifies the client area.  Deliberately do NOT call
+             * ResizeBuffers: the swap chain keeps its old (larger) size while
+             * the window client shrinks, which is the stale-drawable state a
+             * fullscreen -> windowed switch can leave behind. */
+            AdjustWindowRect(&shrink_rect, WS_OVERLAPPEDWINDOW, FALSE);
+            printf("D3D11CLEAR: shrinking client to %ux%u (swapchain kept %ux%u)\n",
+                   shrink_width, shrink_height, width, height);
+            SetWindowPos(hwnd, NULL, 0, 0, shrink_rect.right - shrink_rect.left,
+                         shrink_rect.bottom - shrink_rect.top,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            printf("D3D11CLEAR: shrank\n");
+            fflush(stdout);
+        }
+
+        if (frame_width && i == frame_at)
+        {
+            ID3D11RenderTargetView_Release(rtv);
+            ID3D11Texture2D_Release(backbuffer);
+            rtv = NULL;
+            backbuffer = NULL;
+            RECT frame_rect = { 0, 0, frame_width, frame_height };
+            LONG new_style;
+
+            /* The windowed switch a fullscreen game makes: add the non-client
+             * frame, resize the window and the swap chain together.  The
+             * non-client area has to be repainted by the window owner (the
+             * compositor cannot infer a title bar from the old fullscreen
+             * window surface). */
+            new_style = (GetWindowLongW(hwnd, GWL_STYLE) & ~WS_POPUP) | WS_OVERLAPPEDWINDOW;
+            printf("D3D11CLEAR: adding frame, client %ux%u (swapchain %ux%u)\n",
+                   frame_width, frame_height, width, height);
+            SetWindowLongW(hwnd, GWL_STYLE, new_style);
+            AdjustWindowRect(&frame_rect, WS_OVERLAPPEDWINDOW, FALSE);
+            SetWindowPos(hwnd, NULL, 40, 40, frame_rect.right - frame_rect.left,
+                         frame_rect.bottom - frame_rect.top,
+                         SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
+            printf("D3D11CLEAR: frame window %ux%u\n",
+                   (unsigned)(frame_rect.right - frame_rect.left),
+                   (unsigned)(frame_rect.bottom - frame_rect.top));
+            hr = IDXGISwapChain_ResizeBuffers(swapchain, 0, frame_width, frame_height,
+                                              DXGI_FORMAT_UNKNOWN, 0);
+            printf("D3D11CLEAR: ResizeBuffers hr=%#lx\n", hr);
+            if (FAILED(hr)) { printf("D3D11CLEAR: FAIL ResizeBuffers\n"); break; }
+            if (!create_rtv(device, swapchain, &rtv, &backbuffer)) break;
+            print_backbuffer_size(backbuffer);
+            width = frame_width;
+            height = frame_height;
+            printf("D3D11CLEAR: framed %ux%u\n", frame_width, frame_height);
             fflush(stdout);
         }
 
@@ -305,7 +452,11 @@ int wmain(int argc, WCHAR **argv)
         color[0] = cr; color[1] = cg; color[2] = cb; color[3] = 1.0f;
 
         ID3D11DeviceContext_OMSetRenderTargets(context, 1, &rtv, NULL);
-        ID3D11DeviceContext_ClearRenderTargetView(context, rtv, color);
+        if (pattern)
+            ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)backbuffer,
+                                             (ID3D11Resource *)pattern);
+        else
+            ID3D11DeviceContext_ClearRenderTargetView(context, rtv, color);
         hr = IDXGISwapChain_Present(swapchain, 1, 0);
         if (FAILED(hr)) { printf("D3D11CLEAR: FAIL Present frame %u hr=%#lx\n", i, hr); break; }
         pump_messages();
@@ -333,6 +484,7 @@ int wmain(int argc, WCHAR **argv)
            i / ((double)(now.QuadPart - start.QuadPart) / freq.QuadPart), feature_level);
     fflush(stdout);
 
+    if (pattern) ID3D11Texture2D_Release(pattern);
     if (rtv) ID3D11RenderTargetView_Release(rtv);
     if (backbuffer) ID3D11Texture2D_Release(backbuffer);
     if (swapchain) IDXGISwapChain_Release(swapchain);

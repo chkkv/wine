@@ -26,6 +26,11 @@ ARTIFACTS=${ARTIFACTS:-/tmp/vd-focus-artifacts}
 WINE=${WINE:?set WINE to the wine binary built from this tree}
 PREFIX=${WINEPREFIX:?set WINEPREFIX to a disposable copy of an existing prefix}
 WINESERVER=${WINESERVER:-$(dirname "$WINE")/wineserver}
+# The documented WINE is <install>/bin/wine, but the install also ships a
+# wrapper at <install>/wine.  Resolve the server next to the real binary so
+# that stop_prefix() cannot silently become a no-op and leave the previous
+# case's desktop (and its display mode) behind.
+if [ ! -x "$WINESERVER" ]; then WINESERVER=$(dirname "$WINE")/bin/wineserver; fi
 DESKTOP_NAME=${DESKTOP_NAME:-vdf}
 DESKTOP_SIZE=${DESKTOP_SIZE:-900x700}
 VDFOCUS=${VDFOCUS:-$HERE/fixtures/vdfocus.exe}

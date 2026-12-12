@@ -56,6 +56,11 @@ ARTIFACTS=${ARTIFACTS:-/tmp/vd-final-artifacts}
 WINE=${WINE:?set WINE to the wine binary built from this tree}
 PREFIX=${WINEPREFIX:?set WINEPREFIX to a disposable copy of an existing prefix}
 WINESERVER=${WINESERVER:-$(dirname "$WINE")/wineserver}
+# The documented WINE is <install>/bin/wine, but the install also ships a
+# wrapper at <install>/wine.  Resolve the server next to the real binary so
+# that stop_prefix() cannot silently become a no-op and leave the previous
+# case's desktop (and its display mode) behind.
+if [ ! -x "$WINESERVER" ]; then WINESERVER=$(dirname "$WINE")/bin/wineserver; fi
 DESKTOP_NAME=${DESKTOP_NAME:-Default}
 DESKTOP_SIZE=${DESKTOP_SIZE:-1024x768}
 CUBE=${CUBE:-$HERE/fixtures/cube32.exe}
@@ -97,6 +102,22 @@ wait_log()
     return 1
 }
 
+# Wait until the host's most recent "hosting N layer(s)" line reports the
+# wanted count.  This tests the final state instead of relying on the order in
+# which add/remove notifications happen to be processed.
+wait_for_hosted_layers()
+{
+    local file=$1 want=$2 tries=${3:-20} i last
+    for i in $(seq 1 "$tries"); do
+        last=$(grep -a 'hosting [0-9][0-9]* layer' "$file" 2>/dev/null | tail -1)
+        case "$last" in
+            *"hosting $want layer"*) return 0 ;;
+        esac
+        sleep 0.5
+    done
+    return 1
+}
+
 # Kill only the processes belonging to the test prefix.
 stop_prefix()
 {
@@ -127,7 +148,15 @@ ensure_desktop_registry()
 
 desktop_windows()
 {
-    windows | grep -i 'Wine Explorer' | grep -Ei 'Wine 桌面|Wine desktop' | large_windows
+    # Filter by the desktop name: a named desktop window is titled
+    # "<name> - Wine Desktop", while the Default desktop has no prefix.  This
+    # keeps a concurrent Wine session (for example the user's own desktop) out
+    # of the window count and screenshots.
+    if [ "$DESKTOP_NAME" = "Default" ]; then
+        windows | grep -i 'Wine Explorer' | grep -Ei 'Wine 桌面|Wine desktop' | large_windows
+    else
+        windows | grep -i 'Wine Explorer' | grep -Ei "$DESKTOP_NAME - Wine (桌面|desktop)" | large_windows
+    fi
 }
 
 desktop_window_id()
@@ -667,25 +696,25 @@ case_L4_cycles()
 
 d3d11_check_shot()
 {
-    local png=$1 label=$2 min=$3 want_ratio=$4 line match x0 y0 x1 y1 w h ratio
+    local png=$1 label=$2 min=$3 want_ratio=$4 quiet=${5:-0} line match x0 y0 x1 y1 w h ratio
     line=$("$BUILD/pngstats" "$png" 255 0 255 40 2>&1)
-    echo "  $label: $line"
+    [ "$quiet" = "1" ] || echo "  $label: $line"
     match=$(echo "$line" | sed -n 's/.*match=\([0-9][0-9]*\).*/\1/p')
     x0=$(echo "$line" | sed -n 's/.*x0=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
     y0=$(echo "$line" | sed -n 's/.*y0=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
     x1=$(echo "$line" | sed -n 's/.*x1=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
     y1=$(echo "$line" | sed -n 's/.*y1=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
     if [ -z "$match" ] || [ "$match" -lt "$min" ]; then
-        bad "$label: magenta content visible (match=${match:-0} < $min)"
+        [ "$quiet" = "1" ] || bad "$label: magenta content visible (match=${match:-0} < $min)"
         return 1
     fi
     w=$((x1 - x0 + 1)); h=$((y1 - y0 + 1))
     ratio=$(awk -v w="$w" -v h="$h" 'BEGIN { if (h > 0) printf "%.3f", w / h; else print "0" }')
     if ! awk -v r="$ratio" -v want="$want_ratio" 'BEGIN { d = r - want; if (d < 0) d = -d; exit !(d <= 0.22) }'; then
-        bad "$label: content aspect ratio ${w}x${h} (${ratio}, want ~${want_ratio})"
+        [ "$quiet" = "1" ] || bad "$label: content aspect ratio ${w}x${h} (${ratio}, want ~${want_ratio})"
         return 1
     fi
-    ok "$label: magenta content visible (${match}px, ${w}x${h})"
+    [ "$quiet" = "1" ] || ok "$label: magenta content visible (${match}px, ${w}x${h})"
     return 0
 }
 
@@ -747,9 +776,10 @@ case_d3d11_clear()
     log="$ARTIFACTS/d3d11clear.log"
     echo "  launching D3D11 clear fixture (backend $backend)"
     WINEPREFIX="$PREFIX" WINE_GFX_BACKEND="$backend" WINEDEBUG=+macdrv VD_LAYER_DEBUG=1 \
-        "$WINE" "$D3D11CLEAR" --frames 1200 --width 800 --height 500 --magenta \
-        --resize 640x360 --resize-at 300 --move 120 90 --move-at 600 \
-        --minimize-at 760 --restore-at 900 >"$log" 2>&1 &
+        "$WINE" "$D3D11CLEAR" --frames 1800 --width 800 --height 500 --magenta \
+        --resize 640x360 --resize-at 300 --move 120 90 --move-at 900 \
+        --minimize-at 1200 --restore-at 1500 >"$log" 2>&1 &
+    local fixture_pid=$!
 
     wait_log "$log" 'D3D11CLEAR: presenting' 60 && ok "d3d11 clear first frame presented" ||
         bad "d3d11 clear first frame presented"
@@ -825,12 +855,14 @@ case_d3d11_clear()
         bad "d3d11 clear window moved"
     fi
 
+    local removed_ok=0 restored_ok=0 i line match x0 y0 x1 y1 w h ratio
     if wait_log "$log" 'D3D11CLEAR: minimized' 60; then
         ok "d3d11 clear window minimized"
-        if wait_log "$ARTIFACTS/desktop.log" 'removing layer context' 20; then
+        if wait_for_hosted_layers "$ARTIFACTS/desktop.log" 0 8; then
             ok "d3d11 clear host removed the layer while minimized"
+            removed_ok=1
         else
-            bad "d3d11 clear host removed the layer while minimized"
+            bad "d3d11 clear host removed the layer while minimized (still hosting layers after 4s)"
         fi
     else
         bad "d3d11 clear window minimized"
@@ -838,18 +870,37 @@ case_d3d11_clear()
 
     if wait_log "$log" 'D3D11CLEAR: restored' 60; then
         ok "d3d11 clear window restored"
-        sleep 1
-        if [ -n "$id" ] && shot_window "$id" "$ARTIFACTS/d3d11-clear-restored.png"; then
+        if [ "$removed_ok" -eq 1 ]; then
+            if wait_for_hosted_layers "$ARTIFACTS/desktop.log" 1 20; then
+                ok "d3d11 clear host re-added the layer after restore"
+            else
+                bad "d3d11 clear host re-added the layer after restore (still empty after 10s)"
+            fi
+        else
+            echo "  skipping re-add check because the layer was never removed"
+        fi
+        if [ -n "$fixture_pid" ] && ! kill -0 "$fixture_pid" 2>/dev/null; then
+            bad "d3d11 clear fixture still running at restored screenshot"
+        fi
+        for i in $(seq 1 10); do
+            if [ -n "$id" ] && shot_window "$id" "$ARTIFACTS/d3d11-clear-restored.png" &&
+               d3d11_check_shot "$ARTIFACTS/d3d11-clear-restored.png" "d3d11 clear restored" 30000 1.777 1; then
+                restored_ok=1
+                break
+            fi
+            sleep 0.3
+        done
+        if [ "$restored_ok" -eq 1 ]; then
             d3d11_check_shot "$ARTIFACTS/d3d11-clear-restored.png" "d3d11 clear restored" 30000 1.777 || rc=1
         else
-            bad "d3d11 clear restored screenshot"
+            bad "d3d11 clear restored: magenta content visible (no frame within 3s)"
         fi
     else
         bad "d3d11 clear window restored"
     fi
 
     if wait_log "$log" 'D3D11CLEAR: DONE' 60; then
-        ok "d3d11 clear completed 1200 frames"
+        ok "d3d11 clear completed 1800 frames"
     else
         bad "d3d11 clear completed 1200 frames"
     fi

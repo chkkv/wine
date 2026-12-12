@@ -229,6 +229,99 @@ pool that fills up while DXMT is running is still a `SKIP` with the reason,
 whereas a missing magenta layer remains a `FAIL`.
 Set `D3D11_DXMT=0` to skip it unconditionally.
 
+## Stale-content regression (`stale.sh`)
+
+The Metal host caches an alias (an `MTLTexture`) of every published IOSurface.
+That cache must never hand a texture of one window to another window: a cache
+miss with a full cache must evict the least recently used alias and rebuild it,
+not return it as-is.  `stale.sh` is the regression test for that rule:
+
+* it runs short-lived solid-colour repainting windows to fill the host cache
+  (`STALE_FILL`, default 45; one second each, so all three ring slots are published),
+* then opens notepad and winecfg and moves them,
+* captures the desktop window and fails when pixels of the filler colour
+  (saturated red or green) are visible where the applications should be.
+
+```sh
+WINEPREFIX=/tmp/vd-test-prefix WINE=/tmp/vd-install/bin/wine \
+    ./stale.sh
+```
+
+The `vdsolid.exe` fixture source is `tools/vdsolid.c`; `stale.sh` builds it into
+`build/` when it is missing:
+
+```sh
+x86_64-w64-mingw32-gcc -O2 -o build/vdsolid.exe tools/vdsolid.c -lgdi32 -luser32
+```
+
+It can also be used manually to reproduce the cross-window residual: start a
+virtual desktop, run a few `vdsolid.exe <seconds> 60 400 300 R G B 8` windows
+and then open an application.  Before the fix, after enough windows the new
+application showed one of the closed windows instead.  See section 3.6 of
+`docs/virtual-desktop-compositor.md` for the measured before/after.
+
+## Continuous resize (`resize.sh`)
+
+The Metal host keeps a retained front texture per layer so that a resize can
+never drop the layer to black while the producer rebuilds its IOSurface ring.
+`resize.sh` verifies that:
+
+* `vdsolid.exe` resizes itself by +-`RESIZE_PIXELS` (default 120) in both
+  dimensions every 60 ms while repainting at 60 fps (continuous corner-style
+  resizes),
+* the desktop window is captured `RESIZE_SHOTS` times; every capture must show
+  the window colour (a black frame has no red pixels),
+* the captured bounding boxes must vary (the window really resized), the host
+  log must not report a visible layer without a front texture
+  (`empty layer(s)/s` after the two startup samples must be zero), and at
+  least one sample must report `front kept/s > 0`, proving the atomic
+  displayed/pending commit held the old-sized frame while a new size was
+  pending (the `displayed-pending.txt` artifact records an example);
+* every sampled layer line must show `displayed_rect` following the pending
+  layer rect immediately, and the `resize-latency-summary.txt` artifact
+  records the size-change-to-commit frame latency distribution produced by
+  the resize fast path (back-pressure bypass + grow-only ring).
+
+```sh
+WINEPREFIX=/tmp/vd-test-prefix WINE=/tmp/vd-install/bin/wine \
+    ./resize.sh
+```
+
+`RESIZE_SECONDS` (fixture run time, default 30), `RESIZE_SHOTS` (default 18)
+and `RESIZE_PIXELS` tune the test.  The legacy composer (`VD_COMPOSITOR=legacy`
+exported to both processes) must also pass; it does not use the Metal host.
+
+The Cocoa **desktop** window's own resize/zoom is a separate path: the content
+scale is now derived synchronously from the new content size in
+`WineWindow -setFrame:` / `windowDidResize:` (see
+`docs/virtual-desktop-compositor.md` 3.10), so the guest content fills the
+window in the same frame instead of waiting for `WINDOW_FRAME_CHANGED`.  A
+manual check is: start a desktop, zoom with the green button or a title-bar
+double-click, drag a corner continuously, and compare the content bounding box
+with the window size; `VD_COMPOSITOR=legacy` must behave the same.
+
+## Display menu: MetalFX and HUD
+
+The desktop process's menu bar has a **显示** menu with two checkable items:
+
+* **MetalFX 空间超分** — render the desktop scene into a half-resolution
+  (configurable with `VD_UPSCALE_SCALE`) private texture and upscale it with
+  `MTLFXSpatialScaler`; the result is blitted into the drawable (the drawable
+  texture itself cannot be the scaler output).
+* **Metal HUD（仅桌面窗口）** — a small CoreText overlay drawn by the
+  compositor only inside the virtual desktop window.  It does not use
+  `MTL_HUD_ENABLED` and never appears in child processes.
+
+Selections persist in the `org.winehq.wine.virtualdesktop` NSUserDefaults
+suite.  When no choice was saved, `VD_UPSCALE=metalfx|off` and `VD_HUD=1|0`
+provide the defaults.  In `VD_COMPOSITOR=legacy` the menu is present but both
+items are disabled.
+
+Manual check: start a desktop, toggle both items, verify the HUD is confined to
+the desktop window, resize/zoom with MetalFX on, quit and restart to confirm
+the checkmarks persist.  `defaults delete org.winehq.wine.virtualdesktop`
+clears the saved choice for a fresh environment-variable test.
+
 ## Requirements
 
 * A Wine build from this tree (`WINE=/path/to/build/bin/wine`).
@@ -314,3 +407,28 @@ The layer producer prefers a `CAMetalLayer` root in the CAContext and uploads
 each window surface straight into the IOSurface backing the current drawable;
 `VD_LAYER_CPU=1` forces the old CGImage path (useful to compare both paths).
 `VD_LAYER_DEBUG=1` logs the chosen path and the geometry of each layer.
+
+## Dirty-upload benchmark
+
+`tools/vdtext.c` paints a static 400x300 window once and then only repaints a
+152xN text strip, so the window surface damage is small while the surface
+itself is not.  `tools/vdclear9.c` is a small D3D9 clear/present fixture used
+for the 32-bit and 64-bit client-surface screenshots.
+
+```sh
+i686-w64-mingw32-gcc -O2 -o build/vdtext.exe tools/vdtext.c -lgdi32 -luser32
+i686-w64-mingw32-gcc   -O2 -o build/vdclear9-32.exe tools/vdclear9.c -ld3d9 -lgdi32 -luser32
+x86_64-w64-mingw32-gcc -O2 -o build/vdclear9-64.exe tools/vdclear9.c -ld3d9 -lgdi32 -luser32
+
+# inside a virtual desktop, with VD_LAYER_DEBUG=1:
+WINEPREFIX=/tmp/vd-test-prefix WINE=/tmp/vd-install/bin/wine \
+VD_LAYER_DEBUG=1 /tmp/vd-install/bin/wine build/vdtext.exe 20 120 400 300 8
+```
+
+The producer prints the per-second upload rate and the partial/full split
+(`pace: ... uploads/s (N partial, M full), ... MB/s, dirty P%`).
+`VD_DIRTY_UPLOAD=0` restores the full-frame upload (the stage 1 behaviour) and
+`VD_DIRTY_FULL_INTERVAL=N` forces a full frame every N published frames
+(default 120, `0` disables it).  Both variables only affect the shared-surface
+Metal path.  The numbers and the correctness checks are recorded in
+`docs/virtual-desktop-compositor.md`, sections 3 and 4.
