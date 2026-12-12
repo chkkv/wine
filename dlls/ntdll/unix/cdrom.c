@@ -75,7 +75,7 @@
 # include <sys/scsiio.h>
 #endif
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 # include <libkern/OSByteOrder.h>
 # include <sys/disk.h>
 # include <IOKit/IOKitLib.h>
@@ -125,6 +125,10 @@ typedef struct
 #include "ntddscsi.h"
 #include "wine/server.h"
 #include "unix_private.h"
+
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+#include <TargetConditionals.h>
+#endif
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(cdrom);
@@ -340,7 +344,7 @@ static int CDROM_MediaChanged(int dev)
  * This is ugly and inefficient, but we have no choice since the partition fd doesn't
  * support the eject ioctl.
  */
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 static NTSTATUS get_parent_device( int fd, char *name, size_t len )
 {
     NTSTATUS status = STATUS_NO_SUCH_FILE;
@@ -706,7 +710,7 @@ static NTSTATUS CDROM_GetStatusCode(int io)
  */
 static NTSTATUS CDROM_GetControl(int dev, int fd, CDROM_AUDIO_CONTROL* cac)
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     uint16_t speed;
     int io = ioctl( fd, DKIOCCDGETSPEED, &speed );
     if (io != 0) return CDROM_GetStatusCode( io );
@@ -1480,7 +1484,7 @@ static NTSTATUS CDROM_RawRead(int fd, const RAW_READ_INFO* raw, void* buffer, DW
 {
     int         ret = STATUS_NOT_SUPPORTED;
     int         io = -1;
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     dk_cd_read_t cdrd;
 #endif
 
@@ -2915,7 +2919,7 @@ NTSTATUS cdrom_DeviceIoControl( HANDLE device, HANDLE event, PIO_APC_ROUTINE apc
         return status;
     }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     {
         char name[100];
 
