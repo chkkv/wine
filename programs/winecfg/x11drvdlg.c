@@ -31,6 +31,13 @@
 
 #include "resource.h"
 #include "winecfg.h"
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define WINE_IOS 1
+#endif
+
 
 WINE_DEFAULT_DEBUG_CHANNEL(winecfg);
 
@@ -131,6 +138,21 @@ static void init_dialog(HWND dialog)
         disable(IDC_ENABLE_DESKTOP);
 
     updating_ui = TRUE;
+
+#ifdef WINE_IOS
+    /* iOS has no window manager: these options do not apply and must be off. */
+    set_reg_key(config_key, keypath(L"X11 Driver"), L"Managed", L"N");
+    set_reg_key(config_key, keypath(L"X11 Driver"), L"Decorated", L"N");
+    ShowWindow(GetDlgItem(dialog, IDC_ENABLE_MANAGED), SW_HIDE);
+    ShowWindow(GetDlgItem(dialog, IDC_ENABLE_DECORATED), SW_HIDE);
+
+    /* A virtual desktop is the only sensible default on iOS. */
+    if (!reg_key_exists(config_key, keypath(L"Explorer"), L"Desktop"))
+    {
+        set_reg_key(config_key, L"Explorer\\Desktops", L"Default", L"1024x768");
+        set_reg_key(config_key, keypath(L"Explorer"), L"Desktop", L"Default");
+    }
+#endif
 
     if (enable_desktop)
     {

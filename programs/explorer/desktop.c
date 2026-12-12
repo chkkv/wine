@@ -33,6 +33,13 @@
 
 #include "wine/debug.h"
 #include "explorer_private.h"
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define WINE_IOS 1
+#endif
+
 #include "resource.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(explorer);
@@ -1526,6 +1533,20 @@ void manage_desktop( WCHAR *arg )
     {
         if (!get_default_desktop_size( name, &width, &height )) width = height = 0;
     }
+
+#ifdef WINE_IOS
+    if (!name)
+    {
+        /* iOS has no window manager: every process joins one virtual desktop. */
+        name = L"Default";
+        width = 1024;
+        height = 768;
+        RegSetKeyValueW( HKEY_CURRENT_USER, L"Software\\Wine\\Explorer", L"Desktop",
+                         REG_SZ, L"Default", sizeof(L"Default") );
+        RegSetKeyValueW( HKEY_CURRENT_USER, L"Software\\Wine\\Explorer\\Desktops", L"Default",
+                         REG_SZ, L"1024x768", sizeof(L"1024x768") );
+    }
+#endif
 
     enable_shell = name ? get_default_enable_shell( name ) : FALSE;
     enable_launchers = get_default_enable_launchers();
