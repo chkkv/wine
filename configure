@@ -6561,7 +6561,7 @@ esac
 
 
 case $host_os in
-  darwin*)
+  darwin*|ios*)
     with_fontconfig=${with_fontconfig:-no}
     ;;
   mingw32*|cygwin*)
@@ -11523,6 +11523,13 @@ then :
   DELAYLOADFLAG="-Wl,-delayload,"
 
 fi
+    ;;
+
+  ios*)
+    LIBEXT="dylib"
+    DLLFLAGS="$DLLFLAGS -fPIC"
+    LDDLLFLAGS="-fPIC"
+    UNIXLDFLAGS="-dynamiclib -install_name @rpath/\$(UNIXLIB) -Wl,-rpath,@loader_path\/"
     ;;
 
   darwin*)
@@ -17061,7 +17068,7 @@ fi
 
 fi
 case $host_os in
-  darwin*) ;;
+  darwin*|ios*) ;;
   *) if test "x$ac_cv_lib_soname_dbus_1" = "x"
 then :
   case "x$with_dbus" in
@@ -23656,7 +23663,7 @@ programs/winepath/winepath \
 server/wineserver"
 
     case $host_os in
-      cygwin*|mingw32*|darwin*|linux-android*) ;;
+      cygwin*|mingw32*|darwin*|ios*|linux-android*) ;;
       *) TOP_INSTALL_LIB="$TOP_INSTALL_LIB loader/wine.desktop" ;;
     esac
 fi
