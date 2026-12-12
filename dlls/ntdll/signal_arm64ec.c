@@ -1879,6 +1879,68 @@ static void __attribute__((naked)) arm64x_check_icall_early(void)
     asm( "ret" );
 }
 
+#ifdef __WINE_IOS__
+#include "delayloadhandler.h"
+extern void * WINAPI LdrResolveDelayLoadedAPI( void *, const IMAGE_DELAYLOAD_DESCRIPTOR *,
+                                               PDELAYLOAD_FAILURE_DLL_CALLBACK, PDELAYLOAD_FAILURE_SYSTEM_ROUTINE,
+                                               IMAGE_THUNK_DATA *, ULONG );
+/* Only recognize lld's x64 LEA/JMP delay thunk, and require the LEA to
+ * point at an actual delay IAT slot. Never execute the x64 instructions. */
+static void *WINAPI ios_delay_failure( ULONG reason, DELAYLOAD_INFO *info )
+{
+    WARN( "native delay import from %s failed: %#lx\n", info->TargetDllName, info->LastError );
+    return NULL;
+}
+
+static void * __attribute__((used)) ios_resolve_delay_thunk( const BYTE *thunk )
+{
+    const IMAGE_DELAYLOAD_DESCRIPTOR *desc, *end;
+    const IMAGE_ARM64EC_METADATA *metadata;
+    IMAGE_THUNK_DATA *slot;
+    IMAGE_NT_HEADERS *nt;
+    void *base, *target, *target_base;
+    ULONG size;
+    LONG delta;
+    ULONG_PTR rva;
+
+    if (!thunk || !RtlPcToFileHeader( (void *)thunk, &base ) || !(nt = RtlImageNtHeader( base ))) return NULL;
+    rva = thunk - (BYTE *)base;
+    if (rva > nt->OptionalHeader.SizeOfImage || nt->OptionalHeader.SizeOfImage - rva < 12 ||
+        thunk[0] != 0x48 || thunk[1] != 0x8d || thunk[2] != 0x05 || thunk[7] != 0xe9) return NULL;
+    memcpy( &delta, thunk + 3, sizeof(delta) );
+    rva += 7 + (LONG_PTR)delta;
+    if (rva & (sizeof(*slot) - 1) || rva >= nt->OptionalHeader.SizeOfImage) return NULL;
+    slot = get_rva( base, rva );
+    desc = RtlImageDirectoryEntryToData( base, TRUE, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, &size );
+    if (!desc) return NULL;
+    end = desc + size / sizeof(*desc);
+    for (; desc < end && desc->DllNameRVA; ++desc)
+    {
+        const IMAGE_THUNK_DATA *names;
+        ULONG_PTR index, count;
+
+        if (!(desc->Attributes.AllAttributes & 1) || rva < desc->ImportAddressTableRVA ||
+            !desc->ImportNameTableRVA || desc->ImportNameTableRVA >= nt->OptionalHeader.SizeOfImage) continue;
+        index = (rva - desc->ImportAddressTableRVA) / sizeof(*slot);
+        names = get_rva( base, desc->ImportNameTableRVA );
+        for (count = 0; count <= index; ++count)
+        {
+            if (count >= (nt->OptionalHeader.SizeOfImage - desc->ImportNameTableRVA) / sizeof(*names) ||
+                !names[count].u1.Ordinal) break;
+        }
+        if (count <= index) continue;
+        target = LdrResolveDelayLoadedAPI( base, desc, ios_delay_failure, NULL, slot, 0 );
+        if (!target || !RtlPcToFileHeader( target, &target_base )) return NULL;
+        if ((metadata = arm64ec_get_module_metadata( target_base )))
+            target = arm64ec_redirect_ptr( target_base, target, metadata );
+        if (!RtlIsEcCode( (ULONG_PTR)target )) return NULL;
+        TRACE( "resolved native delay thunk %p -> %p\n", thunk, target );
+        return target;
+    }
+    return NULL;
+}
+#endif
+
 /**************************************************************************
  *		arm64x_check_call
  *
@@ -1946,6 +2008,45 @@ static void __attribute__((naked)) arm64x_check_call(void)
          "b \"#arm64x_check_call\"\n"       /* restart checks with jump destination */
          /* not a special sequence, call the exit thunk */
          ".Lexit:\n\t"
+#ifdef __WINE_IOS__
+         "sub sp, sp, #0x110\n\t"
+         "stp x0, x1, [sp, #0x00]\n\t"
+         "stp x2, x3, [sp, #0x10]\n\t"
+         "stp x4, x5, [sp, #0x20]\n\t"
+         "stp x6, x7, [sp, #0x30]\n\t"
+         "stp x8, x10, [sp, #0x40]\n\t"
+         "stp x11, x12, [sp, #0x50]\n\t"
+         "stp x13, x14, [sp, #0x60]\n\t"
+         "stp x15, x30, [sp, #0x70]\n\t"
+         "stp q0, q1, [sp, #0x80]\n\t"
+         "stp q2, q3, [sp, #0xa0]\n\t"
+         "stp q4, q5, [sp, #0xc0]\n\t"
+         "stp q6, q7, [sp, #0xe0]\n\t"
+         "mrs x16, nzcv\n\t"
+         "str x16, [sp, #0x100]\n\t"
+         "mov x0, x11\n\t"
+         "bl \"#ios_resolve_delay_thunk\"\n\t"
+         "mov x17, x0\n\t"
+         "ldr x16, [sp, #0x100]\n\t"
+         "msr nzcv, x16\n\t"
+         "ldp q6, q7, [sp, #0xe0]\n\t"
+         "ldp q4, q5, [sp, #0xc0]\n\t"
+         "ldp q2, q3, [sp, #0xa0]\n\t"
+         "ldp q0, q1, [sp, #0x80]\n\t"
+         "ldp x15, x30, [sp, #0x70]\n\t"
+         "ldp x13, x14, [sp, #0x60]\n\t"
+         "ldp x11, x12, [sp, #0x50]\n\t"
+         "ldp x8, x10, [sp, #0x40]\n\t"
+         "ldp x6, x7, [sp, #0x30]\n\t"
+         "ldp x4, x5, [sp, #0x20]\n\t"
+         "ldp x2, x3, [sp, #0x10]\n\t"
+         "ldp x0, x1, [sp, #0x00]\n\t"
+         "add sp, sp, #0x110\n\t"
+         "cbz x17, 1f\n\t"
+         "mov x11, x17\n\t"
+         "ret\n\t"
+         "1:\n\t"
+#endif
          "mov x9, x11\n\t"
          "mov x11, x10\n\t"
          ".Ldone:\n\t"
